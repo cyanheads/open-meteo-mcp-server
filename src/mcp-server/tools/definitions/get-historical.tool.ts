@@ -414,10 +414,9 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     /*
      * Upstream renders every timestamp at the request-time offset; give each instant its
      * own before anything reads the blocks, so the notices, the inline budget, the
-     * records, and the staged rows all carry the same strings. answeredAt is when upstream
-     * applied that offset, the instant this server's zone data is checked against it.
+     * records, and the staged rows all carry the same strings.
      */
-    const { data, offsets } = applyInstantOffsets(response, { answeredAt: response.answeredAt });
+    const { data, offsets } = applyInstantOffsets(response);
 
     const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);

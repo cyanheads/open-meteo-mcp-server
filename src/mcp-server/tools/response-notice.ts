@@ -33,7 +33,8 @@
  *
  * {@link describeInstantOffsets} says what offset-suffixed timestamps cannot: which daily
  * aggregates upstream bounded at the request-time offset rather than local midnight, or
- * that this server could not resolve the zone's per-instant offsets at all.
+ * that every time is at that offset because this server cannot resolve the zone or its
+ * zone data disagrees with Open-Meteo's.
  *
  * {@link renderNotice} is how the composed notice reaches `content[]`: every weather tool
  * and `openmeteo_search_locations` set it as their `enrichmentTrailer.notice.render`.

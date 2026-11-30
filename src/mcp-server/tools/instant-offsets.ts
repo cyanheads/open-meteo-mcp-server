@@ -35,6 +35,12 @@ import type { ColumnarBlock, CurrentBlock, UnitsMap } from '@/services/open-mete
 
 /** The envelope fields {@link applyInstantOffsets} reads; it rewrites `hourly`, `daily`, and `current`. */
 export interface TimedEnvelope {
+  /**
+   * When Open-Meteo produced the response — not an upstream field: the service reads it
+   * from the `Date` header onto its `Answered` envelopes. Absent, the runtime's zone data
+   * is not checked against upstream's.
+   */
+  readonly answeredAt?: Date | undefined;
   current?: CurrentBlock;
   daily?: ColumnarBlock;
   daily_units?: UnitsMap;
@@ -88,15 +94,6 @@ export interface OffsetInstants<E extends TimedEnvelope> {
   readonly offsets: InstantOffsets;
 }
 
-/** What {@link applyInstantOffsets} knows about the response beyond its body. */
-export interface AnswerContext {
-  /**
-   * When Open-Meteo produced the response — the service reads it from the `Date` header.
-   * Absent, the runtime's zone data is not checked against upstream's.
-   */
-  readonly answeredAt?: Date | undefined;
-}
-
 const DAY_MS = 86_400_000;
 
 /** Upstream's instant shape: a wall clock at `utc_offset_seconds`, floored to the minute. */
@@ -117,23 +114,27 @@ const LONG_OFFSET = /^GMT(?:([+-])(\d{2}):(\d{2})(?::(\d{2}))?)?$/;
  * it once, on the success envelope, before anything reads the blocks — notices, the inline
  * budget, reshaping, canvas staging — so every surface carries the same strings.
  *
- * Given `answeredAt`, the runtime's offset for `timezone` at that instant is read once and
- * held against `utc_offset_seconds`; when they differ, every instant is rendered at
- * `utc_offset_seconds` instead (see {@link InstantOffsets}). Without it nothing is checked.
+ * When the envelope carries `answeredAt`, the runtime's offset for `timezone` at that
+ * instant is read once and held against `utc_offset_seconds`; when they differ, every
+ * instant is rendered at `utc_offset_seconds` instead (see {@link InstantOffsets}).
+ * Without it nothing is checked.
  *
- * Returns a new envelope and leaves `envelope` untouched; unconverted columns are shared,
- * not copied.
+ * Returns a new envelope and leaves `envelope` untouched; unconverted columns, and
+ * `answeredAt`, are shared, not copied.
  *
  * Throws when the envelope carries no `timezone` or `utc_offset_seconds` (`Intl` would
  * otherwise resolve a missing zone to the host's own), or when upstream sends an instant
  * outside `YYYY-MM-DDTHH:MM` or a daily date outside `YYYY-MM-DD` — contract changes no
  * offset can be read from.
  */
-export function applyInstantOffsets<E extends TimedEnvelope>(
-  envelope: E,
-  { answeredAt }: AnswerContext = {},
-): OffsetInstants<E> {
-  const { daily, daily_units: dailyUnits, timezone, utc_offset_seconds: fixed } = envelope;
+export function applyInstantOffsets<E extends TimedEnvelope>(envelope: E): OffsetInstants<E> {
+  const {
+    answeredAt,
+    daily,
+    daily_units: dailyUnits,
+    timezone,
+    utc_offset_seconds: fixed,
+  } = envelope;
   if (typeof timezone !== 'string' || !Number.isFinite(fixed)) {
     throw new Error(
       'Open-Meteo returned no timezone or utc_offset_seconds to read its timestamps against.',

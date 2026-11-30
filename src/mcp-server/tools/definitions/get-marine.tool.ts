@@ -559,10 +559,9 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
     /*
      * Upstream labels every time at the zone's request-time offset; each now carries the
      * offset its own instant observes. Once, here, so the notices, the inline budget, the
-     * records, and the staged rows below all read the same strings. answeredAt is when
-     * upstream applied that offset, the instant this server's zone data is checked against it.
+     * records, and the staged rows below all read the same strings.
      */
-    const { data, offsets } = applyInstantOffsets(response, { answeredAt: response.answeredAt });
+    const { data, offsets } = applyInstantOffsets(response);
 
     const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);

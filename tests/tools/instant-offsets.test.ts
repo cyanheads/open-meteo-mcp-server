@@ -439,7 +439,7 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
   } satisfies TimedEnvelope;
 
   it('renders every instant at utc_offset_seconds when the runtime disagrees then', () => {
-    const { data, offsets } = applyInstantOffsets(SUMMER_AT_PST, { answeredAt: JULY_ANSWER });
+    const { data, offsets } = applyInstantOffsets({ ...SUMMER_AT_PST, answeredAt: JULY_ANSWER });
 
     expect(offsets).toEqual({
       kind: 'fixed',
@@ -456,12 +456,12 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
   });
 
   it('converts per instant, as with no answering instant, when the runtime agrees then', () => {
-    const answered = applyInstantOffsets(SUMMER_AT_PST, {
-      answeredAt: new Date('2025-01-15T19:00:00Z'),
-    });
+    const answeredAt = new Date('2025-01-15T19:00:00Z');
+    const answered = applyInstantOffsets({ ...SUMMER_AT_PST, answeredAt });
     const unstamped = applyInstantOffsets(SUMMER_AT_PST);
 
-    expect(answered).toEqual(unstamped);
+    // The answering instant rides through untouched; everything else is the unstamped result.
+    expect(answered).toEqual({ ...unstamped, data: { ...unstamped.data, answeredAt } });
     expect(answered.offsets).toEqual({
       kind: 'per-instant',
       timezone: 'America/Los_Angeles',
@@ -472,15 +472,16 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
   });
 
   it('skips the check when no answering instant is given', () => {
-    const { offsets } = applyInstantOffsets(SUMMER_AT_PST, { answeredAt: undefined });
+    const { offsets } = applyInstantOffsets({ ...SUMMER_AT_PST, answeredAt: undefined });
     expect(offsets.kind).toBe('per-instant');
   });
 
   it('keeps a zone the runtime cannot resolve as that cause, answering instant or not', () => {
-    const { offsets } = applyInstantOffsets(
-      { ...SUMMER_AT_PST, timezone: 'Mars/Olympus' },
-      { answeredAt: JULY_ANSWER },
-    );
+    const { offsets } = applyInstantOffsets({
+      ...SUMMER_AT_PST,
+      timezone: 'Mars/Olympus',
+      answeredAt: JULY_ANSWER,
+    });
     expect(offsets).toEqual({
       kind: 'fixed',
       cause: 'unresolved-zone',
@@ -492,6 +493,7 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
   it('keeps Havana at Open-Meteo’s UTC-04:00 on any runtime (live capture, 2026-11-30)', () => {
     // Forecast, timezone America/Havana, answered with `Date: Mon, 30 Nov 2026 06:49:43 GMT`.
     const havana = {
+      answeredAt: new Date('Mon, 30 Nov 2026 06:49:43 GMT'),
       timezone: 'America/Havana',
       utc_offset_seconds: -14400,
       current: { time: '2026-11-30T02:45', interval: 900, temperature_2m: 23.1 },
@@ -500,9 +502,7 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
       daily: { time: ['2026-11-30'], sunrise: ['2026-11-30T07:53'], temperature_2m_max: [29.5] },
     } satisfies TimedEnvelope;
 
-    const { data, offsets } = applyInstantOffsets(havana, {
-      answeredAt: new Date('Mon, 30 Nov 2026 06:49:43 GMT'),
-    });
+    const { data, offsets } = applyInstantOffsets(havana);
 
     /*
      * A runtime whose tz data agrees renders each instant at its own offset, UTC-04:00 all
@@ -529,10 +529,10 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
     applyInstantOffsets(envelope);
     const unstamped = spy.mock.calls.length;
     spy.mockClear();
-    applyInstantOffsets(envelope, { answeredAt: new Date('2025-01-15T19:00:00Z') });
+    applyInstantOffsets({ ...envelope, answeredAt: new Date('2025-01-15T19:00:00Z') });
     const agreeing = spy.mock.calls.length;
     spy.mockClear();
-    applyInstantOffsets(envelope, { answeredAt: JULY_ANSWER });
+    applyInstantOffsets({ ...envelope, answeredAt: JULY_ANSWER });
     const disagreeing = spy.mock.calls.length;
 
     expect(agreeing).toBe(unstamped + 1);
