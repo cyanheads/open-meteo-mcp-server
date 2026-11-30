@@ -8,7 +8,7 @@
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { isDataframeDropEnabled } from '@/config/server-config.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
 
 /** Framework identifier-gate reasons for a table name that can never name a staged table. */
@@ -156,9 +156,10 @@ const openmeteoDataframeDropDefinition = tool('openmeteo_dataframe_drop', {
 /**
  * Listed in every configuration so operators see the capability exists; callable only
  * when the deployment opts in, since a drop is destructive and a no-auth canvas is
- * reachable by anyone holding its id.
+ * reachable by anyone holding its id. The gate runs at import, so it reads its one flag:
+ * an invalid value is rejected at startup, through the configuration banner.
  */
-export const openmeteoDataframeDropTool = getServerConfig().dataframeDropEnabled
+export const openmeteoDataframeDropTool = isDataframeDropEnabled()
   ? openmeteoDataframeDropDefinition
   : disabledTool(openmeteoDataframeDropDefinition, {
       reason: 'Dropping staged DataCanvas tables is turned off in this deployment.',

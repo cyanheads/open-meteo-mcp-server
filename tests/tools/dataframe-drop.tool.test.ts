@@ -380,4 +380,23 @@ describe('OPENMETEO_DATAFRAME_DROP_ENABLED gate', () => {
     expect(disabledMetadata(definition)).toBeUndefined();
     expect(definition.handler).toEqual(expect.any(Function));
   });
+
+  /**
+   * The gate runs at import, before `createApp()`'s startup boundary, so it reads only its
+   * own flag: an invalid value elsewhere in the server config is the full parse's to
+   * report at startup, through the configuration banner, never an import failure.
+   */
+  it('loads, reading its own flag, when another server variable is invalid', async () => {
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'maybe');
+    vi.stubEnv('OPEN_METEO_API_BASE_URL', 'not-a-url');
+    const definition = await loadTool('true');
+    expect(disabledMetadata(definition)).toBeUndefined();
+    expect(definition.handler).toEqual(expect.any(Function));
+  });
+
+  it('loads as disabled when its own flag is invalid, leaving the rejection to startup', async () => {
+    expect(disabledMetadata(await loadTool('maybe'))).toMatchObject({
+      hint: 'OPENMETEO_DATAFRAME_DROP_ENABLED=true',
+    });
+  });
 });

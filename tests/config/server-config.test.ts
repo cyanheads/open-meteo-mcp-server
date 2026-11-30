@@ -1,13 +1,12 @@
 /**
- * @fileoverview Tests for the server-specific env config: base-URL defaults and
- * overrides, the opt-in flag for openmeteo_dataframe_drop, the OPENMETEO_CLAMP_LIMITS
- * switch, and reading ./.env on the first parse.
+ * @fileoverview Tests for the server-specific env config: base-URL defaults, overrides,
+ * and validation, the opt-in flag for openmeteo_dataframe_drop, the OPENMETEO_CLAMP_LIMITS
+ * switch, and the one-flag read the drop tool's import-time gate makes. Reading `./.env`
+ * is the framework's once-per-process load, and the startup banner is `createApp()`'s, so
+ * those cases boot a fresh process each, in `tests/integration/index-env-file.int.test.ts`.
  * @module tests/config/server-config.test
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -69,6 +68,31 @@ describe('getServerConfig', () => {
     });
   });
 
+  // Requests append a path to the base URL, so an accepted value must come back unchanged.
+  it.each([
+    'http://127.0.0.1:9999',
+    'http://localhost:8080/',
+    'https://proxy.example.com/open-meteo',
+  ])('keeps the http(s) base URL %s exactly as given', async (value) => {
+    vi.stubEnv('OPEN_METEO_MARINE_BASE_URL', value);
+    expect((await loadConfig()).marineBaseUrl).toBe(value);
+  });
+
+  it.each([
+    'not-a-url',
+    'api.open-meteo.com',
+    'ftp://api.open-meteo.com',
+    'file:///tmp/open-meteo',
+  ])('rejects the base URL %s, naming the env var', async (value) => {
+    vi.stubEnv('OPEN_METEO_API_BASE_URL', value);
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining(
+        'OPEN_METEO_API_BASE_URL (apiBaseUrl): Expected an http:// or https:// URL',
+      ),
+    });
+  });
+
   describe('OPENMETEO_DATAFRAME_DROP_ENABLED', () => {
     it('defaults to off when unset', async () => {
       await expect(loadConfig()).resolves.toMatchObject({ dataframeDropEnabled: false });
@@ -122,51 +146,6 @@ describe('getServerConfig', () => {
     });
   });
 
-  /**
-   * A tool definition reads this config when its module is imported. Under Node that is
-   * before `createApp()` loads `./.env`, so the first parse loads it itself.
-   */
-  describe('./.env in the working directory', () => {
-    let previousCwd: string;
-    let dir: string;
-
-    beforeEach(() => {
-      previousCwd = process.cwd();
-      dir = mkdtempSync(join(tmpdir(), 'om-server-config-'));
-      process.chdir(dir);
-    });
-
-    afterEach(() => {
-      process.chdir(previousCwd);
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    it('reads values set only in ./.env', async () => {
-      writeFileSync(
-        join(dir, '.env'),
-        'OPENMETEO_CLAMP_LIMITS=false\nOPENMETEO_DATAFRAME_DROP_ENABLED=true\n',
-      );
-      await expect(loadConfig()).resolves.toMatchObject({
-        clampLimits: false,
-        dataframeDropEnabled: true,
-      });
-    });
-
-    it('never overrides a value already in the environment', async () => {
-      writeFileSync(join(dir, '.env'), 'OPENMETEO_CLAMP_LIMITS=false\n');
-      vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'true');
-      await expect(loadConfig()).resolves.toMatchObject({ clampLimits: true });
-    });
-
-    it('parses the environment as it stands when ./.env cannot be read', async () => {
-      mkdirSync(join(dir, '.env'));
-      await expect(loadConfig()).resolves.toMatchObject({
-        clampLimits: true,
-        dataframeDropEnabled: false,
-      });
-    });
-  });
-
   it('caches the first parse for the life of the module', async () => {
     vi.resetModules();
     const { getServerConfig } = await import('@/config/server-config.js');
@@ -174,5 +153,52 @@ describe('getServerConfig', () => {
     vi.stubEnv('OPEN_METEO_API_BASE_URL', 'http://127.0.0.1:1');
     expect(getServerConfig()).toBe(first);
     expect(getServerConfig().apiBaseUrl).toBe('https://api.open-meteo.com');
+  });
+});
+
+/**
+ * The drop tool's gate reads this at import, before `createApp()` can report a failure,
+ * so it parses one variable and never throws: what it falls back on, the full parse in
+ * `setup()` rejects at startup. It keeps no cache, so each case reads the stubbed
+ * environment as it stands.
+ */
+describe('isDataframeDropEnabled', () => {
+  beforeEach(() => {
+    for (const name of ENV_VARS) vi.stubEnv(name, undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function readFlag(value: string | undefined) {
+    vi.stubEnv('OPENMETEO_DATAFRAME_DROP_ENABLED', value);
+    const { isDataframeDropEnabled } = await import('@/config/server-config.js');
+    return isDataframeDropEnabled();
+  }
+
+  it.each([
+    ['unset', undefined, false],
+    ['blank', '', false],
+    ['an unsubstituted placeholder', `\${user_config.OPENMETEO_DATAFRAME_DROP_ENABLED}`, false],
+    ['"false"', 'false', false],
+    ['"true"', 'true', true],
+    ['"yes"', 'yes', true],
+  ])('reads the flag when it is %s', async (_label, value, expected) => {
+    expect(await readFlag(value)).toBe(expected);
+  });
+
+  it('reads an invalid value as off without throwing, while the full parse rejects it', async () => {
+    expect(await readFlag('maybe')).toBe(false);
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining('OPENMETEO_DATAFRAME_DROP_ENABLED'),
+    });
+  });
+
+  it('reads only its own variable, so an invalid value in another one does not throw', async () => {
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'maybe');
+    vi.stubEnv('OPEN_METEO_API_BASE_URL', 'not-a-url');
+    expect(await readFlag('true')).toBe(true);
   });
 });

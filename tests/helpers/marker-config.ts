@@ -23,3 +23,5 @@ export const getServerConfig = () => ({
   climateBaseUrl: MARKER_BASE,
   dataframeDropEnabled: false,
 });
+
+export const isDataframeDropEnabled = () => false;

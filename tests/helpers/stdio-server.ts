@@ -7,7 +7,7 @@
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -39,13 +39,19 @@ export interface StdioServer {
 /**
  * Boots the server with `env` laid over the test process's environment — a key set to
  * `undefined` is removed — and, when `envFile` is given, that text as `./.env` in its
- * working directory. Resolves once `initialize` is answered.
+ * working directory, or with `{ kind: 'directory' }` a directory there: a `.env` that
+ * exists but cannot be loaded. Resolves once `initialize` is answered; rejects with the
+ * exit code and everything the server wrote to stderr when it exits before answering.
  */
 export async function bootStdioServer(
-  options: { env?: Record<string, string | undefined>; envFile?: string } = {},
+  options: {
+    env?: Record<string, string | undefined>;
+    envFile?: string | { kind: 'directory' };
+  } = {},
 ): Promise<StdioServer> {
   const cwd = await mkdtemp(join(tmpdir(), 'om-stdio-boot-'));
-  if (options.envFile !== undefined) await writeFile(join(cwd, '.env'), options.envFile);
+  if (typeof options.envFile === 'string') await writeFile(join(cwd, '.env'), options.envFile);
+  else if (options.envFile) await mkdir(join(cwd, '.env'));
   const env: NodeJS.ProcessEnv = { ...process.env, MCP_TRANSPORT_TYPE: 'stdio' };
   for (const [name, value] of Object.entries(options.env ?? {})) {
     if (value === undefined) delete env[name];
@@ -66,8 +72,9 @@ export async function bootStdioServer(
     const message = JSON.parse(line) as JsonRpcResponse;
     if (message.id !== undefined) pending.get(message.id)?.(message);
   });
+  // `close`, not `exit`: it fires once stdio has drained, so `stderr` holds all of it.
   const exited = new Promise<never>((_, reject) =>
-    child.once('exit', (code) =>
+    child.once('close', (code) =>
       reject(new Error(`server exited (${code}) before answering:\n${stderr.join('')}`)),
     ),
   );

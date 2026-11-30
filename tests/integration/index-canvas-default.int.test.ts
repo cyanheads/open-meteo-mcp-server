@@ -13,11 +13,18 @@ import { bootStdioServer } from '../helpers/stdio-server.js';
 /**
  * Boots the server over stdio with `CANVAS_PROVIDER_TYPE` set to `canvasProviderType`
  * (deleted when `undefined`) from an empty working directory, so neither Bun's nor the
- * framework's `.env` loading reaches a developer's `.env`. Returns the `data.reason` of
- * a describe call against a canvas that does not exist.
+ * framework's `.env` loading reaches a developer's `.env`; `envFile`, when given, is the
+ * text of that directory's own `./.env`. Returns the `data.reason` of a describe call
+ * against a canvas that does not exist.
  */
-async function describeReasonAtBoot(canvasProviderType: string | undefined): Promise<string> {
-  const server = await bootStdioServer({ env: { CANVAS_PROVIDER_TYPE: canvasProviderType } });
+async function describeReasonAtBoot(
+  canvasProviderType: string | undefined,
+  envFile?: string,
+): Promise<string> {
+  const server = await bootStdioServer({
+    env: { CANVAS_PROVIDER_TYPE: canvasProviderType },
+    ...(envFile !== undefined && { envFile }),
+  });
   try {
     const response = await server.request('tools/call', {
       name: 'openmeteo_dataframe_describe',
@@ -43,5 +50,12 @@ describe('DataCanvas default at boot', () => {
 
   it('leaves the canvas off when CANVAS_PROVIDER_TYPE is none', async () => {
     expect(await describeReasonAtBoot('none')).toBe('canvas_not_enabled');
+  });
+
+  // The default is seeded only after ./.env has loaded, so a value kept in the file holds.
+  it('leaves the canvas off when CANVAS_PROVIDER_TYPE=none is set only in ./.env', async () => {
+    expect(await describeReasonAtBoot(undefined, 'CANVAS_PROVIDER_TYPE=none\n')).toBe(
+      'canvas_not_enabled',
+    );
   });
 });
