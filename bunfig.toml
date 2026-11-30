@@ -10,3 +10,8 @@ minimumReleaseAgeExcludes = ["@cyanheads/mcp-ts-core"]
 [install.security]
 # Scan every package for malware, typosquats, and known CVEs before install.
 scanner = "@socketsecurity/bun-security-scanner"
+
+[run]
+# When true, scripts running 'node' (e.g., from a dependency) will transparently use 'bun' instead.
+# Set to false if you need to enforce a strict Node.js runtime for a specific script.
+bun = true
