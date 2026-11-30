@@ -36,13 +36,13 @@ Global weather from Open-Meteo: forecasts, history back to 1940, marine conditio
 | Tool | Description |
 |:---|:---|
 | `openmeteo_search_locations` | Resolve a place name to ranked coordinates with country, region, timezone, and population |
-| `openmeteo_get_forecast` | Current conditions and hourly/daily forecast up to 16 days, with up to 92 past days, from best match or chosen models side by side |
+| `openmeteo_get_forecast` | Current conditions and hourly/daily forecast up to 16 days, with up to 92 past days or a `start_date` / `end_date` range inside that window, from best match or chosen models side by side |
 | `openmeteo_get_historical` | Hourly/daily history from the reanalysis archive, 1940 to present |
 | `openmeteo_get_marine` | Wave, swell, and sea-surface conditions: current, up to 16 forecast days from the default blend or chosen wave models, or an archive range, in metric or imperial units |
 | `openmeteo_get_air_quality` | Modeled CAMS pollutants, pollen, and AQI: current, up to 7 forecast days, or an archive range |
 | `openmeteo_get_elevation` | Copernicus DEM terrain elevation: up to 1,000 coordinate pairs, the first 100 sampled per call with the rest reported for resubmission |
 | `openmeteo_get_ensemble` | Per-member ensemble forecast (up to 64 members, up to 35 days) for exceedance and uncertainty |
-| `openmeteo_get_flood` | GloFAS river discharge: a ~6-month forecast or a date range (accepted from 1984-01-01; discharge begins 1997-01-01), from seamless or chosen v4 models |
+| `openmeteo_get_flood` | GloFAS river discharge: a ~6-month forecast or a date range (accepted from 1984-01-01; discharge begins 1997-01-01), from seamless or chosen v4 models, with the 50 ensemble members per model on request |
 | `openmeteo_get_climate` | Bias-corrected daily CMIP6 projections, 1950–2050, across up to 7 models |
 | `openmeteo_dataframe_describe` | List the tables and columns staged on a DataCanvas |
 | `openmeteo_dataframe_query` | Run a read-only SQL `SELECT` against staged tables |
@@ -55,7 +55,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 ### `openmeteo_search_locations` <sub>tool</sub>
 
 - A bare place `name` ("Paris", not "Paris, France"), with optional `country` (ISO 3166-1 alpha-2: two letters, any case, never a country name) and `language` (default `en`); `count` default 5, up to 100. A larger value is lowered to 100 with a notice, or rejected when `OPENMETEO_CLAMP_LIMITS=false`
-- Each result carries coordinates, an IANA `timezone`, `country` / `country_code`, `admin1` / `admin2`, `population`, and `feature_code`; no match fails as `no_results`
+- Each result carries coordinates, an IANA `timezone`, `country` / `country_code`, `admin1` / `admin2`, `population`, and `feature_code`; no match fails as `no_results`, and an input the geocoder rejects with HTTP 400 fails as `input_rejected`, quoting Open-Meteo's reason
 - A `notice` flags a top match with null or sub-100,000 population, which often means a historic exonym ("Bangalore", "Calcutta")
 - A native-script query that misses under `en` is retried once in the language its script implies; `effective_language` names it when the retry succeeds (`上海` → `zh`), and results come back localized
 
@@ -63,13 +63,14 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 
 ### `openmeteo_get_forecast` <sub>tool</sub>
 
-- At least one of `current_variables`, `hourly_variables`, or `daily_variables` (up to 50 each), each also accepted as one comma-joined string and under Open-Meteo's own keys `current`, `hourly`, `daily`; `forecast_days` 1–16 (default 7), `past_days` 0–92 (default 0)
+- At least one of `current_variables`, `hourly_variables`, or `daily_variables` (up to 50 each), each also accepted as one comma-joined string and under Open-Meteo's own keys `current`, `hourly`, `daily`; `forecast_days` 1–16 (7 when omitted), `past_days` 0–92 (default 0), or `start_date` / `end_date` (YYYY-MM-DD) for specific dates inside the window Open-Meteo serves, about 92 days back to 16 ahead
+- One window per call: a date range beside `forecast_days` or a non-zero `past_days` fails as `forecast_window_conflict`, a lone date as `date_range_incomplete`, a reversed pair as `date_order_invalid`, and a date outside the window as `date_out_of_range` (upstream's reason names the window; older dates belong to `openmeteo_get_historical`). `current_variables` combines with a range, and the output echoes the `start_date` / `end_date` sent
 - `cell_selection` (`land`, `sea`, `nearest`) picks the grid cell that answers: omitted, Open-Meteo answers from a land cell, so a point offshore reads on-shore conditions. Set `sea` for a point on the water (wind for sailing, surf, or offshore wind); a point on land keeps the default. The response `latitude` / `longitude` name the cell that answered
 - Per-timestamp `hourly` / `daily` records with `hourly_units` / `daily_units`; `current_variables` adds a `current` object from 15-minute data (`interval` 900) plus `current_units`, and takes the hourly names: a daily-only name there fails as `variable_wrong_cadence`
 - `tilt` (0–90°, from horizontal) and `azimuth` (−180 to 180°: 0 south, −90 east, 90 west, ±180 north) set the panel plane for `global_tilted_irradiance` and `global_tilted_irradiance_instant`, in hourly and `current_variables`. They are sent only when set. With `tilt` omitted, Open-Meteo computes a horizontal surface, the same irradiance as `shortwave_radiation`, and the `notice` says so; with `tilt` but no `azimuth`, the panel faces south and the `notice` says so
 - Omitting `models` reads Open-Meteo `best_match`; `models` compares deterministic models (e.g. `ncep_gfs_seamless`, `ecmwf_ifs025`, `dwd_icon_seamless`; older spellings like `gfs_seamless` still resolve). With 2+ models each hourly and daily column carries a model-name suffix, and `models` is echoed. `current_variables` takes at most one model (`current_multi_model`)
 - A regional model with no data at the point is dropped from a multi-model response: the `notice` names it, or, when one model is left with unsuffixed columns, says the values cannot be attributed to a model; when every requested model misses, the call fails as `coverage_gap`
-- Prefer `past_days` over `openmeteo_get_historical` for the last week, where the archive's ERA5 components lag
+- Prefer `past_days` or a date range over `openmeteo_get_historical` for the last week, where the archive's ERA5 components lag
 
 ---
 
@@ -79,7 +80,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 - `cell_selection` (`land`, `sea`, `nearest`) works as on the forecast tool: omitted, a land cell answers, so a point offshore reads on-shore conditions; `sea` moves it onto the water
 - `tilt` and `azimuth` work as on the forecast tool, in `hourly_variables` only
 - Omitting `models` reads Best Match (IFS HRES + ERA5 + ERA5-Land, source varies by date); up to 8 `models` pin a source. The ERA5 family runs about a week behind, `ecmwf_ifs` has no delay, and `cerra` covers Europe only
-- Output echoes `models` and the returned `date_range`; with 2+ models each column carries a model-name suffix. A model with no data at the point (`cerra` outside Europe) is dropped from a multi-model response; the `notice` names it, or, when one model is left with unsuffixed columns (`era5,cerra`), says the values cannot be attributed to a model
+- Output echoes `models` and the returned `date_range`, which spans the hourly timestamps (offset-suffixed) when hourly rows came back and the daily dates otherwise; with 2+ models each column carries a model-name suffix. A model with no data at the point (`cerra` outside Europe) is dropped from a multi-model response; the `notice` names it, or, when one model is left with unsuffixed columns (`era5,cerra`), says the values cannot be attributed to a model
 
 ---
 
@@ -112,7 +113,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 ### `openmeteo_get_ensemble` <sub>tool</sub>
 
 - At least one of `hourly_variables` / `daily_variables`; `forecast_days` 1–35 (default 7), `past_days` 0–92. Most models end within 16 days (`ncep_gefs05` runs to about day 34); past that, columns are null and the `notice` says where data ends
-- `models` takes one ensemble name or several, comma-separated (e.g. `ecmwf_ifs025_ensemble`, 51 members; `gem_global_ensemble`, 21); omitted or blank selects `ecmwf_ifs025_ensemble`, echoed in `model`. With several, every column ends in `_<model>` (`<variable>_<model>` for a control run, `<variable>_memberNN_<model>` for a member), `model` lists the names comma-joined, `member_count` sums their members, and the `notice` gives each model's member count. Blank segments drop and a repeated name counts once
+- `models` takes one ensemble name or several as an array, with no item cap (one comma-joined string also works; e.g. `ecmwf_ifs025_ensemble`, 51 members; `gem_global_ensemble`, 21); omitted or empty selects `ecmwf_ifs025_ensemble`, echoed in `model`. With several, every column ends in `_<model>` (`<variable>_<model>` for a control run, `<variable>_memberNN_<model>` for a member), `model` lists the names comma-joined, `member_count` sums their members, and the `notice` gives each model's member count. Blank segments drop and a repeated name counts once
 - `cell_selection` (`land`, `sea`, `nearest`) works as on the forecast tool: omitted, a land cell answers; the response `latitude` / `longitude` name the cell that answered
 - `tilt` and `azimuth` work as on the forecast tool, in `hourly_variables` only; every member column moves with them
 - Each variable returns per-member columns (`temperature_2m_member01`, …) across up to 64 members; `member_count` excludes the control run. When no named model covers the point (a regional model alone outside its area), the call fails as a non-retryable input error (`coverage_gap`); switch to a global model. A regional model named beside one that does cover the point is left out of the response and the `notice` reports it; when only one model is left, Open-Meteo returns its columns without a model suffix and the `notice` says the values cannot be attributed to a model
@@ -124,6 +125,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 - `daily_variables` required (up to 20), all in m³/s: `river_discharge` plus the statistics `river_discharge_mean` / `_median` / `_min` / `_max` / `_p25` / `_p75`, which carry ensemble spread on forecast-run days and repeat `river_discharge` on reanalysis days
 - One mode per call: `forecast_days` 1–210 (the current GloFAS run reaches about six months; later days are null), or a `start_date` / `end_date` range accepted from 1984-01-01, though discharge begins 1997-01-01 and earlier days are null. Mixing them fails as `forecast_days_conflict`, a lone date as `date_range_incomplete`, a date outside the range upstream accepts as `date_out_of_range`
 - Omitting `models` reads `seamless_v4`: `consolidated_v4` reanalysis before 2023-08-05, `forecast_v4` runs from then on. `models: ["consolidated_v4"]` reads the reanalysis from 1997-01-01 through 2025-05-31 (null outside that span, and on `forecast_days`); `forecast_v4` starts 2023-06-01. Output echoes `models`; with 2+ models each column carries a model-name suffix, and the `notice` names null spans
+- `ensemble: true` (default `false`) adds `river_discharge_member01` … `river_discharge_member50` per model beside `river_discharge`, their control run, for the odds of an arbitrary discharge threshold the fixed statistics cannot answer. `member_count` is 50 per model, summed across models. Only `river_discharge` fans out, so it is added to `daily_variables` when missing and the `notice` says so; a member column is never requested by name (`river_discharge_member01` fails as `invalid_variable`). Read members with `forecast_days`: on a date range they carry spread only on days of the current GloFAS run, and are null on reanalysis days and track `river_discharge` on past forecast-run days
 - Discharge comes from the GloFAS 0.05° grid cell nearest the coordinate, not reliably the cell on the river you mean; when the value is far below what the river carries, step the coordinate 0.05° across the channel and compare. Null outside GloFAS coverage
 
 ---
@@ -172,8 +174,9 @@ Open-Meteo-specific:
 Agent-friendly output:
 
 - Location-first workflow: `openmeteo_search_locations` returns the IANA `timezone` alongside coordinates, ready for any weather tool's `timezone` input (default `auto`)
-- Variable and model lists take an array or one comma-joined string (`"temperature_2m,precipitation"`), and a comma inside an array element splits the same way; the `*_variables` fields also answer to Open-Meteo's own `current`, `hourly`, and `daily` keys where the tool has the field
-- Typed rejections: `variable_wrong_cadence` (names the correct field), `request_too_large` (names the inputs to narrow), `coverage_gap` (a coordinate outside the dataset's grid or the model's domain), `date_out_of_range` (a date outside the range the archive, marine, air-quality, climate, or flood endpoint accepts), and `rate_limited`; only `Too many concurrent requests` is retried first. An outage that outlasts three attempts fails as `upstream_unavailable`, or `upstream_timeout` when the last attempt timed out. `upstream_rejected` is a 4xx from the configured endpoint, or a layer in front of it, that is not an input rejection; it fails on the first attempt and is not retried
+- Variable and model lists take an array or one comma-joined string (`"temperature_2m,precipitation"`), and a comma inside an array element splits the same way; the `*_variables` fields also answer to Open-Meteo's own `current`, `hourly`, and `daily` keys where the tool has the field, and `forecast_days` to `days` on the forecast tool
+- Offset-suffixed times: hourly `time`, `current.time`, and daily `sunrise` / `sunset` are ISO 8601 with the UTC offset their own instant observes in the response `timezone` (`2026-11-01T01:00-08:00`), so a daylight-saving change inside the window reads correctly and a repeated fall-back hour stays two distinct rows. The forecast, historical, marine, air-quality, and ensemble tools return `utc_offset_seconds`, the offset Open-Meteo applied when it answered, at which it bounds every daily row, so the `notice` names the dates whose daily aggregates do not run midnight to midnight local time. Daily `time` stays `YYYY-MM-DD`. A time zone the runtime cannot resolve (`EST5EDT`), or one this server's time-zone data gives another offset than Open-Meteo applied when it answered, renders every time at `utc_offset_seconds`, and the `notice` says so
+- Typed rejections: `variable_wrong_cadence` (names the correct field), `request_too_large` (names the inputs to narrow), `request_too_long` (HTTP 414: the URL built from a call's text inputs is longer than Open-Meteo accepts; the recovery names the inputs to shorten), `input_rejected` (Open-Meteo's HTTP 400 on the geocoding or elevation endpoint, quoting its reason), `coverage_gap` (a coordinate outside the dataset's grid or the model's domain), `date_out_of_range` (a date outside the range the forecast, archive, marine, air-quality, climate, or flood endpoint accepts), and `rate_limited`; only `Too many concurrent requests` is retried first. An outage that outlasts three attempts fails as `upstream_unavailable`, or `upstream_timeout` when the last attempt timed out. `upstream_rejected` is a 4xx from the configured endpoint, or a layer in front of it, that is not an input rejection, an over-long request, or a request timeout; it fails on the first attempt and is not retried. A text input holding a lone UTF-16 surrogate is rejected before any request, naming the field
 - Request URLs never appear in error data or client-visible logs
 - One `notice` per response for what the data alone won't show: unserved variable names, nulls outside a dataset's coverage, and where spilled rows went
 
@@ -208,7 +211,7 @@ No API key is required for non-commercial use; commercial use requires [Open-Met
 
 ## Configuration
 
-Every variable is optional.
+Every variable is optional. A `*_BASE_URL` must be an `http://` or `https://` URL, and an invalid value in any variable stops startup with a message naming it.
 
 | Variable | Description | Default |
 |:---|:---|:---|
@@ -228,7 +231,7 @@ Every variable is optional.
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `stateless` |
 | `MCP_AUTH_MODE` | Authentication: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `notice`, `warning`, `error`). | `info` |
-| `LOGS_DIR` | Directory for log files (Node.js only). | `<project-root>/logs` |
+| `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `STORAGE_PROVIDER_TYPE` | Storage backend: `in-memory`, `filesystem`, `supabase`, `cloudflare-kv/r2/d1`. | `in-memory` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 
@@ -282,7 +285,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 | `src/index.ts` | `createApp()` entry point — registers tools, initializes the Open-Meteo service and DataCanvas. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools/definitions` | Tool definitions (`*.tool.ts`), one file per tool. |
-| `src/mcp-server/tools` | Shared tool helpers — model catalog, cadence validation, columnar reshape, spillover, response notices. |
+| `src/mcp-server/tools` | Shared tool helpers — model catalog, cadence validation, columnar reshape, offset-suffixed instants, spillover, response notices. |
 | `src/services/open-meteo` | HTTP client for the Open-Meteo APIs — retry, error classification, coverage-gap rejection. |
 | `src/services/canvas-accessor.ts` | DataCanvas accessor shared by the spill-capable tools. |
 | `skills/` | Agent skill published over MCP and in the npm package, Docker image, and `.mcpb` bundle (`open-meteo-guide`). |

@@ -4,7 +4,7 @@ description: Tool choice, gates, and workflows for the openmeteo_* weather tools
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.0.2"
+  version: "1.0.3"
 ---
 
 ## Scope
@@ -41,7 +41,7 @@ Modeled, gridded data from Open-Meteo, keyless: deterministic and ensemble forec
 
 ### Exceedance odds ("chance of more than 20 mm on Saturday", "will it freeze")
 
-Call `openmeteo_get_ensemble` with only the daily variable you need (`precipitation_sum`, `temperature_2m_min`) and `forecast_days` that reach the day. Each row carries the unsuffixed control column plus `_member01` and up: the default `ecmwf_ifs025_ensemble` gives 51 values per row, and `member_count` reports 50 because it leaves out the control. Naming several comma-separated `models` ends every column in its model (control `<variable>_<model>`, members `<variable>_memberNN_<model>`) and makes `member_count` the sum across models, so count each model's values separately. Probability = values past the threshold ÷ non-null values in that row. A small pull returns inline, so count it yourself. For a staged table, the `sql` parameter of `openmeteo_dataframe_query` describes a member-count pattern; it matches `_member` columns only, so its denominator leaves out the control (50 where this count uses 51).
+Call `openmeteo_get_ensemble` with only the daily variable you need (`precipitation_sum`, `temperature_2m_min`) and `forecast_days` that reach the day. Each row carries the unsuffixed control column plus `_member01` and up: the default `ecmwf_ifs025_ensemble` gives 51 values per row, and `member_count` reports 50 because it leaves out the control. Naming several `models` (an array) ends every column in its model (control `<variable>_<model>`, members `<variable>_memberNN_<model>`) and makes `member_count` the sum across models, so count each model's values separately. Probability = values past the threshold ÷ non-null values in that row. A small pull returns inline, so count it yourself. For a staged table, the `sql` parameter of `openmeteo_dataframe_query` describes a member-count pattern; it matches `_member` columns only, so its denominator leaves out the control (50 where this count uses 51).
 
 ### Anomaly against a normal ("how does this October compare")
 
@@ -58,6 +58,7 @@ Run `openmeteo_get_climate` twice with the same models and variables: once for a
 1. Find the cell (Gate 6), then reuse its served coordinate.
 2. Climatology: a date range with `models: ["consolidated_v4"]`, which holds 1997-01-01 to 2025-05-31; earlier days, which the endpoint accepts back to 1984-01-01, and later days are null. It spills; take quantiles in SQL (`quantile_cont(river_discharge, 0.9)`), or the median of annual maxima.
 3. Outlook: `forecast_days`, with `river_discharge_p75` and `river_discharge_max` beside `river_discharge`. `river_discharge` is one value, not the ensemble centre, and it can fall below `river_discharge_p25`. Judge the risk from the upper statistics against the cell's own quantiles, and report how many days ahead the exceedance appears.
+4. Odds of a threshold ("the chance the river tops 3,500 m³/s next week"): the statistics are fixed quantiles and cannot answer it, so set `ensemble: true` on the `forecast_days` call. It adds `river_discharge_member01` to `_member50` beside `river_discharge` (the control run) and reports `member_count` (50 per model); `river_discharge` is added to the request when missing. Probability = members past the threshold ÷ non-null members in that row, counted inline or with the member-count pattern in the `sql` description of `openmeteo_dataframe_query` on a staged table (counts come back as strings). Members carry spread only on days of the current GloFAS run: on a date range they are null on reanalysis days and track `river_discharge` on past forecast-run days, so they give no odds there.
 
 ### Surf session at a named beach
 
@@ -65,7 +66,8 @@ Geocode the town, then move the coordinate offshore of the break (Gate 5). Read 
 
 ### Conventions
 
-- Daily rows aggregate the local calendar day in the response `timezone` (the default `auto` is the location's zone). Daily sums match the hourly rows carrying that date, so "Saturday" means the location's Saturday; daily minima and maxima can differ from the hourly extremes by a few tenths of a degree.
+- Hourly `time`, `current.time`, and daily `sunrise` / `sunset` carry the UTC offset their own instant observes in the response `timezone` (the default `auto` is the location's zone), so they are right in either daylight-saving season. Daily rows are not recomputed: Open-Meteo bounds each at the response's `utc_offset_seconds`, the offset it answered at. Daily sums match the hourly rows carrying that date only on dates at that offset, and "Saturday" is still the location's Saturday; on a date in the other season the day runs an hour off local midnight, and the notice names those dates. Sum the hourly rows over the local day where it matters. The hourly window is bounded at `utc_offset_seconds` as well, so on such dates the first or last local day of the range comes up an hour short: widen the requested range by a day at each end and sum only the days you need. Daily minima and maxima can differ from the hourly extremes by a few tenths of a degree.
+- In polar day or night, `sunrise` and `sunset` are Open-Meteo's day-boundary markers, not events, and after the offset conversion they can sit off local midnight: McMurdo on 2025-06-18 returned sunrise = sunset = `2025-06-17T23:00+12:00`. Read `daylight_duration` to tell the two apart: 86,400 s is polar day, 0 is polar night.
 - Daily `weather_code` is the most severe condition of the day, not its prevailing weather. Codes: [references/weather-codes.md](references/weather-codes.md).
 
 ### DataCanvas
