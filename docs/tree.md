@@ -1,6 +1,6 @@
 # open-meteo-mcp-server - Directory Structure
 
-Generated on: 2026-11-18 06:44:00
+Generated on: 2026-11-30 06:05:59
 
 ```text
 open-meteo-mcp-server/
@@ -171,7 +171,9 @@ open-meteo-mcp-server/
 │   │       │   └── search-locations.tool.ts
 │   │       ├── current-input.ts
 │   │       ├── date-input.ts
+│   │       ├── instant-offsets.ts
 │   │       ├── integer-check.ts
+│   │       ├── member-columns.ts
 │   │       ├── model-catalog.ts
 │   │       ├── name-input.ts
 │   │       ├── reshape-utils.ts
@@ -198,6 +200,7 @@ open-meteo-mcp-server/
 │   │   ├── commonmark.ts
 │   │   ├── content.ts
 │   │   ├── cpu-time.ts
+│   │   ├── fixed-offset-hours.ts
 │   │   ├── gfm-table.ts
 │   │   ├── inline-surface.ts
 │   │   ├── marker-config.ts
@@ -240,6 +243,8 @@ open-meteo-mcp-server/
 │       ├── get-forecast.tool.test.ts
 │       ├── get-historical.tool.test.ts
 │       ├── get-marine.tool.test.ts
+│       ├── instant-offsets.test.ts
+│       ├── member-columns.test.ts
 │       ├── model-catalog.test.ts
 │       ├── name-input.test.ts
 │       ├── name-list-input.test.ts
