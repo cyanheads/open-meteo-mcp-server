@@ -46,6 +46,7 @@ import {
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -133,6 +134,7 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    REQUEST_TOO_LONG_ERROR,
   ],
 
   // Open-Meteo's own parameter name for the variable list.

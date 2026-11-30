@@ -79,13 +79,14 @@ describe('openmeteoGetMarineTool', () => {
     const result = await openmeteoGetMarineTool.handler(input, ctx);
 
     expect(result.hourly).toHaveLength(2);
+    // At utc_offset_seconds, upstream's wall clock gains the suffix.
     expect(result.hourly![0]).toEqual({
-      time: '2026-05-30T00:00',
+      time: '2026-05-30T00:00-07:00',
       wave_height: 0.5,
       wave_period: 8.0,
     });
     expect(result.hourly![1]).toEqual({
-      time: '2026-05-30T01:00',
+      time: '2026-05-30T01:00-07:00',
       wave_height: 0.6,
       wave_period: 8.5,
     });
@@ -375,10 +376,11 @@ describe('openmeteoGetMarineTool', () => {
       latitude: 47.8,
       longitude: -122.5,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       record_count: 3,
       hourly: [
-        { time: '2026-05-30T00:00', wave_height: 0.5, wave_period: 8.0 },
-        { time: '2026-05-30T01:00', wave_height: 0.6, wave_period: 8.5 },
+        { time: '2026-05-30T00:00-07:00', wave_height: 0.5, wave_period: 8.0 },
+        { time: '2026-05-30T01:00-07:00', wave_height: 0.6, wave_period: 8.5 },
       ],
       daily: [{ time: '2026-05-30', wave_height_max: 1.2 }],
       hourly_units: { time: 'iso8601', wave_height: 'm', wave_period: 's' },
@@ -388,7 +390,7 @@ describe('openmeteoGetMarineTool', () => {
     expect(firstText(result.content)).toBe(
       [
         '## Marine conditions',
-        '**Location:** 47.8, -122.5 | **Timezone:** America/Los_Angeles',
+        '**Location:** 47.8, -122.5 | **Timezone:** America/Los_Angeles | **utc_offset_seconds:** -25200',
         '**Records:** 3 | **Truncated:** false',
         '',
         '**Hourly units:** time: iso8601 | wave_height: m | wave_period: s',
@@ -398,8 +400,8 @@ describe('openmeteoGetMarineTool', () => {
         '**2026-05-30** — wave_height_max: 1.2',
         '',
         '### Hourly marine (2 records)',
-        '**2026-05-30T00:00** — wave_height: 0.5 | wave_period: 8',
-        '**2026-05-30T01:00** — wave_height: 0.6 | wave_period: 8.5',
+        '**2026-05-30T00:00-07:00** — wave_height: 0.5 | wave_period: 8',
+        '**2026-05-30T01:00-07:00** — wave_height: 0.6 | wave_period: 8.5',
         '',
         '_Weather data by Open-Meteo.com_',
       ].join('\n'),
@@ -650,7 +652,7 @@ describe('openmeteoGetMarineTool', () => {
     expect(result.record_count).toBe(rows + 1); // full staged total, not the preview length
     // The preview is bounded from the source records rather than read off
     // spillover()'s previewRows: both cadences carry rows, inside one budget.
-    expect(result.hourly?.[0]).toMatchObject({ time: time[0] });
+    expect(result.hourly?.[0]).toMatchObject({ time: `${time[0]}-07:00` });
     expect(result.daily).toEqual([{ time: '2026-04-30', wave_height_max: 2.4 }]);
     expect(
       JSON.stringify(result.hourly ?? []).length + JSON.stringify(result.daily ?? []).length,
@@ -913,6 +915,7 @@ describe('openmeteoGetMarineTool', () => {
       latitude: 47.8,
       longitude: -122.5,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       record_count: 1,
       hourly: [{ time: '2026-05-30T00:00', wave_height: 0.5 }],
       hourly_units: { wave_height: 'm' },
@@ -930,6 +933,7 @@ describe('openmeteoGetMarineTool', () => {
         latitude: 47.8,
         longitude: -122.5,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 2232,
         hourly: [{ time: '2026-04-30T00:00', wave_height: 1 }],
         hourly_units: { wave_height: 'm' },
@@ -949,6 +953,7 @@ describe('openmeteoGetMarineTool', () => {
         latitude: 47.8,
         longitude: -122.5,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 2232,
         hourly: [{ time: '2026-04-30T00:00', wave_height: 1 }],
         hourly_units: { wave_height: 'm' },
@@ -978,6 +983,7 @@ describe('openmeteoGetMarineTool', () => {
         latitude: 47.8,
         longitude: -122.5,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 50,
         hourly,
         hourly_units: { wave_height: 'm' },
@@ -1397,13 +1403,15 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
     expect(params.daily).toBeUndefined();
     expect(result.hourly).toBeUndefined();
     expect(result.daily).toBeUndefined();
+    // Etc/GMT+8 holds −08:00 all year: upstream's wall clock plus the suffix.
+    const current = { ...CURRENT_BLOCK.current, time: '2026-10-23T23:15-08:00' };
     expect(result.record_count).toBe(0);
     expect(result.truncated).toBe(false);
-    expect(result.current).toEqual(CURRENT_BLOCK.current);
+    expect(result.current).toEqual(current);
     expect(result.current_units).toEqual(CURRENT_BLOCK.current_units);
     // The output schema carries the requested variables through, not just time/interval.
     const parsed = openmeteoGetMarineTool.output.parse(result);
-    expect(parsed.current).toEqual(CURRENT_BLOCK.current);
+    expect(parsed.current).toEqual(current);
     expect(parsed.current?.interval).toBe(900);
   });
 
@@ -1453,7 +1461,7 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
       },
     );
     expect(params).toMatchObject({ current: ['wave_height'], past_days: 2 });
-    expect(result.current?.time).toBe('2026-10-23T23:15');
+    expect(result.current?.time).toBe('2026-10-23T23:15-08:00');
     expect(result.daily).toHaveLength(3);
   });
 
@@ -1478,7 +1486,7 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
     });
     expect(params).not.toHaveProperty('past_days');
     // Upstream answers the present instant alongside the archive rows.
-    expect(result.current?.time).toBe('2026-10-23T23:15');
+    expect(result.current?.time).toBe('2026-10-23T23:15-08:00');
     expect(result.daily?.map((row) => row.time)).toEqual(['2024-07-01', '2024-07-02']);
   });
 
@@ -1490,7 +1498,7 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
     const text = firstText(openmeteoGetMarineTool.format!(result));
     expect(text).toContain('### Current conditions');
     expect(text).toContain(
-      '**2026-10-23T23:15** (interval: 900s) — wave_height: 1.86 | wave_period: 9.3 | sea_surface_temperature: 12.2',
+      '**2026-10-23T23:15-08:00** (interval: 900s) — wave_height: 1.86 | wave_period: 9.3 | sea_surface_temperature: 12.2',
     );
     expect(text).toContain(
       '**Current units:** time: iso8601 | interval: seconds | wave_height: m | wave_period: s | sea_surface_temperature: °C',
@@ -1556,7 +1564,10 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
       ...CURRENT_ONLY,
       latitude: 46.041664,
       longitude: -119.04166,
+      // A current block is answered in the season it was asked in: PDT for this October call.
+      utc_offset_seconds: -25200,
       timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-7',
       current_units: {
         time: 'iso8601',
         interval: 'seconds',
@@ -1581,7 +1592,7 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
       'No current value for wave_height, sea_surface_temperature — the values are null even though the units are real',
     );
     expect(structured.notice).not.toContain('interval');
-    expect(structured.current).toEqual(current);
+    expect(structured.current).toEqual({ ...current, time: '2026-10-24T00:15-07:00' });
     const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(allText).toContain('No current value for wave_height, sea_surface_temperature');
     expect(allText).toContain('wave_height: null | sea_surface_temperature: null');
@@ -1626,8 +1637,10 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
       },
     );
 
+    // The block the handler budgets is the converted one: PDT, upstream's wall clock plus the suffix.
+    const convertedCurrent = { ...wideCurrent, time: '2026-10-23T23:15-07:00' };
     expect(result.truncated).toBe(true);
-    expect(result.current).toEqual(wideCurrent);
+    expect(result.current).toEqual(convertedCurrent);
     expect(result.current_units).toEqual(wideCurrentUnits);
     expect(structuredSize(result, ctx)).toBeLessThanOrEqual(INLINE_CHARS);
     expect(firstText(openmeteoGetMarineTool.format!(result)).length).toBeLessThanOrEqual(
@@ -1639,7 +1652,7 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
      * leaves the block uncounted sizes the rows thousands of characters larger. Rows are
      * measured as the budget measures them: serialized length plus one per key, plus one.
      */
-    const { rowBudget } = inlineBudget(wideCurrent, hourlyUnits, undefined, wideCurrentUnits);
+    const { rowBudget } = inlineBudget(convertedCurrent, hourlyUnits, undefined, wideCurrentUnits);
     const rowCost = (result.hourly ?? []).reduce(
       (chars, row) => chars + JSON.stringify(row).length + Object.keys(row).length + 1,
       0,
@@ -1767,7 +1780,7 @@ describe('openmeteoGetMarineTool unit inputs (#81)', () => {
     expect(structured.current_units).toEqual(upstream.current_units);
     expect(structured.hourly_units).toEqual(upstream.hourly_units);
     expect(structured.daily_units).toEqual(upstream.daily_units);
-    expect(structured.current).toEqual(upstream.current);
+    expect(structured.current).toEqual({ ...upstream.current, time: '2026-10-23T23:15-07:00' });
     expect((structured.hourly as Record<string, unknown>[])[0]?.wave_height).toBe(6.168);
     expect((structured.daily as Record<string, unknown>[])[0]?.wave_height_max).toBe(10.171);
     const text = firstText(result.content);
@@ -1885,7 +1898,9 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
       ...MOCK_RESPONSE,
       latitude: 45.041664,
       longitude: -30.041656,
+      utc_offset_seconds: 0,
       timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
       hourly_units: { time: 'iso8601', wave_height: 'm' },
       hourly: { time, wave_height: time.map((_, i) => (i < 216 ? 6.24 - (i % 30) / 10 : null)) },
       daily_units: { time: 'iso8601', wave_height_max: 'm' },
@@ -1894,7 +1909,7 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
   };
 
   const SIXTEEN_DAY_NOTICE =
-    'Partial hourly coverage for wave_height: data runs 2026-11-18T00:00 to 2026-11-26T23:00, and 168 of 384 rows are null. Partial daily coverage for wave_height_max: data runs 2026-11-18 to 2026-11-26, and 7 of 16 rows are null.';
+    'Partial hourly coverage for wave_height: data runs 2026-11-18T00:00+00:00 to 2026-11-26T23:00+00:00, and 168 of 384 rows are null. Partial daily coverage for wave_height_max: data runs 2026-11-18 to 2026-11-26, and 7 of 16 rows are null.';
 
   it('reports the default blend’s null tail past its horizon on both surfaces, through the existing coverage notice', async () => {
     mockGetMarine.mockResolvedValue(sixteenDayBlend());
@@ -1963,7 +1978,9 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
     ...MOCK_RESPONSE,
     latitude: 44.956062,
     longitude: -29.99997,
+    utc_offset_seconds: 0,
     timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
     hourly_units: {
       time: 'iso8601',
       wave_height_ecmwf_wam: 'm',
@@ -2008,14 +2025,14 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
     expect(structured.latitude).toBe(44.956062);
     expect(structured.hourly).toEqual([
       {
-        time: '2026-11-18T00:00',
+        time: '2026-11-18T00:00+00:00',
         wave_height_ecmwf_wam: 6.48,
         swell_wave_height_ecmwf_wam: null,
         wave_height_ncep_gfswave016: 6.28,
         swell_wave_height_ncep_gfswave016: 0.88,
       },
       {
-        time: '2026-11-18T01:00',
+        time: '2026-11-18T01:00+00:00',
         wave_height_ecmwf_wam: 6.58,
         swell_wave_height_ecmwf_wam: null,
         wave_height_ncep_gfswave016: 6.44,
@@ -2470,5 +2487,245 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
     });
     expect(sentParams().models).toBeUndefined();
     expect(JSON.stringify(result.structuredContent)).not.toContain('"models"');
+  });
+});
+
+describe('openmeteoGetMarineTool times and utc_offset_seconds (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  /**
+   * Live capture at 47.6, −124.9 for past_days 31, timezone America/Los_Angeles, answered on
+   * 2026-11-29 (PST): upstream labels every time at the request-time offset, −28800, so the
+   * rows around the 2026-11-01 fall-back change carry no repeated hour.
+   */
+  const FALL_BACK = {
+    latitude: 47.625,
+    longitude: -124.87499,
+    generationtime_ms: 0.18,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    elevation: 0,
+    current_units: { time: 'iso8601', interval: 'seconds', wave_height: 'm' },
+    current: { time: '2026-11-29T20:45', interval: 900, wave_height: 2.16 },
+    hourly_units: { time: 'iso8601', wave_height: 'm' },
+    hourly: {
+      time: [
+        '2026-10-31T23:00',
+        '2026-11-01T00:00',
+        '2026-11-01T01:00',
+        '2026-11-01T02:00',
+        '2026-11-01T03:00',
+      ],
+      wave_height: [1.1, 1.08, 1.08, 1.08, 1.1],
+    },
+    daily_units: { time: 'iso8601', wave_height_max: 'm' },
+    daily: {
+      time: ['2026-10-29', '2026-10-30', '2026-10-31', '2026-11-01', '2026-11-02'],
+      wave_height_max: [2.26, 1.66, 1.48, 2.36, 3.02],
+    },
+  };
+
+  const FALL_BACK_INPUT = {
+    latitude: 47.6,
+    longitude: -124.9,
+    current_variables: ['wave_height'],
+    hourly_variables: ['wave_height'],
+    daily_variables: ['wave_height_max'],
+    past_days: 31,
+    forecast_days: 1,
+    timezone: 'America/Los_Angeles',
+  };
+
+  interface TimedPayload {
+    current: Record<string, unknown>;
+    current_units: Record<string, string>;
+    daily: Record<string, unknown>[];
+    daily_units: Record<string, string>;
+    hourly: Record<string, unknown>[];
+    hourly_units: Record<string, string>;
+    notice?: string;
+    utc_offset_seconds?: number;
+  }
+
+  /** The daily-boundary sentence for FALL_BACK: 10-29 through 11-01 start at PDT, not −08:00. */
+  const FALL_BACK_DAILY_NOTICE =
+    'Daily values for 4 dates (2026-10-29 to 2026-11-01) are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset those dates observe, so their aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.';
+
+  it('renders hourly and current times at the offset each instant observes, daily time as sent', async () => {
+    mockGetMarine.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetMarineTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as TimedPayload;
+    // The repeated fall-back hour is two strings; the rows before the change move an hour.
+    expect(structured.hourly.map((row) => row.time)).toEqual([
+      '2026-11-01T00:00-07:00',
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T02:00-08:00',
+      '2026-11-01T03:00-08:00',
+    ]);
+    expect(structured.hourly.map((row) => row.wave_height)).toEqual(FALL_BACK.hourly.wave_height);
+    // In the request-time season: upstream's wall clock plus the suffix.
+    expect(structured.current.time).toBe('2026-11-29T20:45-08:00');
+    expect(structured.daily.map((row) => row.time)).toEqual(FALL_BACK.daily.time);
+    expect(structured.hourly_units).toEqual(FALL_BACK.hourly_units);
+    expect(structured.daily_units).toEqual(FALL_BACK.daily_units);
+    expect(structured.current_units).toEqual(FALL_BACK.current_units);
+    expect(structured.notice).toBe(FALL_BACK_DAILY_NOTICE);
+
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain('**2026-11-01T01:00-07:00** — wave_height: 1.08');
+    expect(text).toContain('**2026-11-01T01:00-08:00** — wave_height: 1.08');
+    expect(text).toContain('**2026-11-29T20:45-08:00** (interval: 900s) — wave_height: 2.16');
+    expect(text).toContain('**2026-11-01** — wave_height_max: 2.36');
+    expect(text).toContain(renderNotice(FALL_BACK_DAILY_NOTICE));
+  });
+
+  it('reads coverage notices off the converted times, and the daily-boundary sentence after them', async () => {
+    mockGetMarine.mockResolvedValue({
+      ...FALL_BACK,
+      current: undefined,
+      current_units: undefined,
+      hourly: { ...FALL_BACK.hourly, wave_height: [null, 1.08, 1.08, 1.08, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetMarineTool, {
+      ...FALL_BACK_INPUT,
+      current_variables: undefined,
+    });
+
+    const { notice } = result.structuredContent as unknown as TimedPayload;
+    expect(notice).toBe(
+      `Partial hourly coverage for wave_height: data runs 2026-11-01T01:00-07:00 to 2026-11-01T02:00-08:00, and 2 of 5 rows are null. ${FALL_BACK_DAILY_NOTICE}`,
+    );
+  });
+
+  it('stages the converted times on the canvas', async () => {
+    // 2026-03-08 is the spring-forward night: upstream's 02:00 at −08:00 is 03:00 PDT.
+    const time = hourlyTimes(2400, '2026-02-01T00:00');
+    mockGetMarine.mockResolvedValue({
+      ...FALL_BACK,
+      current: undefined,
+      current_units: undefined,
+      hourly: { time, wave_height: time.map((_, i) => 1 + (i % 30) / 10) },
+      daily: undefined,
+      daily_units: undefined,
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_offsets' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offsets' }) };
+
+    const result = await runToolContract(openmeteoGetMarineTool, {
+      latitude: 47.6,
+      longitude: -124.9,
+      hourly_variables: ['wave_height'],
+      start_date: '2026-02-01',
+      end_date: '2026-05-11',
+      timezone: 'America/Los_Angeles',
+    });
+
+    const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+    const staged = source.map((row) => row.time);
+    expect(staged).toHaveLength(2400);
+    expect(staged[0]).toBe('2026-02-01T00:00-08:00');
+    expect(staged).toContain('2026-03-08T01:00-08:00');
+    expect(staged.filter((time) => String(time).startsWith('2026-03-08T02:'))).toEqual([]);
+    expect(staged).toContain('2026-03-08T03:00-07:00');
+    // Upstream's last label, 2026-05-11T23:00 at −08:00, is local midnight under PDT.
+    expect(staged.at(-1)).toBe('2026-05-12T00:00-07:00');
+    const structured = result.structuredContent as unknown as TimedPayload & { truncated: boolean };
+    expect(structured.truncated).toBe(true);
+    expect(structured.hourly[0]?.time).toBe('2026-02-01T00:00-08:00');
+  });
+
+  it('renders at utc_offset_seconds and says so when the runtime cannot resolve the echoed zone', async () => {
+    // Stands in for a zone Open-Meteo accepts and this runtime's Intl rejects (Bun rejects
+    // PST8PDT and EST5EDT); a name no runtime resolves keeps the case runtime-independent.
+    mockGetMarine.mockResolvedValue({ ...FALL_BACK, timezone: 'Zone/NotInIntl' });
+
+    const result = await runToolContract(openmeteoGetMarineTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.current.time).toBe('2026-11-29T20:45-08:00');
+    expect(structured.notice).toBe(
+      'This server cannot resolve the time zone Zone/NotInIntl, so per-instant offsets are unavailable and every time in this response is given at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.',
+    );
+    expect(firstText(result.content)).toContain('**2026-11-01T01:00-08:00** — wave_height: 1.08');
+  });
+
+  it('keeps utc_offset_seconds on every time when this server’s zone data disagrees at the answering instant (F-1)', async () => {
+    // Every runtime gives Seattle −07:00 in July, so a July stamp on a −08:00 answer disagrees.
+    mockGetMarine.mockResolvedValue({ ...FALL_BACK, answeredAt: new Date('2026-07-01T19:00:00Z') });
+
+    const result = await runToolContract(openmeteoGetMarineTool, FALL_BACK_INPUT);
+
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.notice).toBe(
+      "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00 (utc_offset_seconds -28800), so per-instant offsets are not applied and every time in this response is given at UTC-08:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.",
+    );
+    expect(firstText(result.content)).toContain('**2026-11-01T01:00-08:00** — wave_height: 1.08');
+  });
+
+  it('returns upstream utc_offset_seconds on both surfaces', async () => {
+    mockGetMarine.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetMarineTool, FALL_BACK_INPUT);
+
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.utc_offset_seconds).toBe(-28800);
+    expect(firstText(result.content)).toContain(
+      '**Location:** 47.625, -124.87499 | **Timezone:** America/Los_Angeles | **utc_offset_seconds:** -28800\n',
+    );
+    expect(openmeteoGetMarineTool.output.shape.utc_offset_seconds.description).toMatch(
+      /window and each daily row/,
+    );
+  });
+
+  it.each([
+    ['canvas enabled', true],
+    ['canvas disabled', false],
+  ])('returns utc_offset_seconds on a spilled response — %s', async (_label, canvasEnabled) => {
+    const time = hourlyTimes(2400);
+    mockGetMarine.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      hourly: { time, wave_height: time.map((_, i) => 1 + (i % 30) / 10) },
+    });
+    if (canvasEnabled) {
+      mockSpillover.mockResolvedValue({
+        spilled: true,
+        handle: { rowCount: time.length, tableName: 'spilled_offset' },
+        previewRows: [],
+      });
+      mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offset' }) };
+    }
+
+    const result = await runToolContract(openmeteoGetMarineTool, {
+      latitude: 47.8,
+      longitude: -122.5,
+      hourly_variables: ['wave_height'],
+      past_days: 92,
+    });
+
+    const structured = result.structuredContent as unknown as TimedPayload & { truncated: boolean };
+    expect(structured.truncated).toBe(true);
+    expect(structured.utc_offset_seconds).toBe(-25200);
+    expect(firstText(result.content)).toContain('**utc_offset_seconds:** -25200');
   });
 });

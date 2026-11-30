@@ -31,6 +31,10 @@
  * variable ({@link describeModelUnserved}), and a model that returned nothing for a
  * variable another selected model served ({@link findCoverageGaps}) get named.
  *
+ * {@link describeInstantOffsets} says what offset-suffixed timestamps cannot: which daily
+ * aggregates upstream bounded at the request-time offset rather than local midnight, or
+ * that this server could not resolve the zone's per-instant offsets at all.
+ *
  * {@link renderNotice} is how the composed notice reaches `content[]`: every weather tool
  * and `openmeteo_search_locations` set it as their `enrichmentTrailer.notice.render`.
  *
@@ -39,6 +43,7 @@
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import type { ColumnarBlock, UnitsMap } from '@/services/open-meteo/types.js';
+import { formatUtcOffset, type InstantOffsets } from './instant-offsets.js';
 
 /** The slice of the handler `Context` {@link composeNotice} writes through. */
 interface NoticeSink {
@@ -505,6 +510,57 @@ export function describeCurrentGaps(variables: readonly string[]): string | unde
     `No current value for ${nameList(variables)} — the ${value} null even though the ${unit} ` +
     `real, so ${it} no coverage at this location and time rather than the ${name} being unserved.`
   );
+}
+
+/**
+ * The sentence an {@link InstantOffsets} result calls for, or `undefined` when it calls for
+ * none, so it composes straight into {@link NoticeComposer.add}.
+ *
+ * Upstream bounds every daily row at `utc_offset_seconds`, the zone's offset when it
+ * answered, so on a date observing another offset a daily aggregate covers 01:00 to 01:00
+ * local time (23:00 to 23:00 east of UTC, and an off-midnight start or end on a transition
+ * day) while every timestamp beside it now carries its own instant's offset. That is said
+ * once per response, naming how many dates it touches and the first and last; a response
+ * whose daily block holds no aggregate — sunrise and sunset are instants — says nothing.
+ *
+ * A response rendered at the request-time offset throughout gets the other sentence, by
+ * cause: a zone the runtime cannot resolve, where a region-based name is the remedy, or
+ * time-zone data that disagrees with Open-Meteo's when it answered, where no name the
+ * caller can send helps, so that sentence names both offsets and offers none. Either way
+ * every time is the exact instant but not the local clock on dates in the other season.
+ */
+export function describeInstantOffsets(offsets: InstantOffsets): string | undefined {
+  const atFixed = `UTC${formatUtcOffset(offsets.utcOffsetSeconds)}`;
+  const applied = `${atFixed}, the offset Open-Meteo applied when it answered (utc_offset_seconds ${offsets.utcOffsetSeconds})`;
+  const clock =
+    'each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.';
+  switch (offsets.kind) {
+    case 'fixed':
+      switch (offsets.cause) {
+        case 'unresolved-zone':
+          return `This server cannot resolve the time zone ${offsets.timezone}, so per-instant offsets are unavailable and every time in this response is given at ${applied}: ${clock} A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.`;
+        case 'zone-data-disagrees':
+          return `This server's time-zone data gives ${offsets.timezone} UTC${formatUtcOffset(offsets.runtimeOffsetSeconds)} at the moment Open-Meteo answered, where Open-Meteo applied ${atFixed} (utc_offset_seconds ${offsets.utcOffsetSeconds}), so per-instant offsets are not applied and every time in this response is given at ${atFixed}: ${clock}`;
+        default: {
+          const unreachable: never = offsets;
+          return unreachable;
+        }
+      }
+    case 'per-instant': {
+      const dates = offsets.unalignedDailyDates;
+      const [first] = dates;
+      if (first === undefined) return;
+      const [which, observe, their] =
+        dates.length === 1
+          ? [first, 'that date observes', 'its']
+          : [`${dates.length} dates (${first} to ${dates.at(-1)})`, 'those dates observe', 'their'];
+      return `Daily values for ${which} are bounded at ${applied}, not at the offset ${observe}, so ${their} aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.`;
+    }
+    default: {
+      const unreachable: never = offsets;
+      return unreachable;
+    }
+  }
 }
 
 /** What a multi-model request asked for: the models, and the variables they fan out over. */

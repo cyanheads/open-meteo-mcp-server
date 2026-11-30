@@ -32,6 +32,16 @@ export function toUnitsMap(u: Record<string, unknown> | undefined): UnitsMap | u
   return u as UnitsMap;
 }
 
+/**
+ * A time-series endpoint's response as the service returns it: upstream's body, plus when
+ * Open-Meteo produced it. Not an upstream field — the service reads `answeredAt` from the
+ * response's `Date` header, and leaves it off when the header is missing or unparseable.
+ */
+export type Answered<E> = E & {
+  /** When Open-Meteo answered: the instant its `utc_offset_seconds` is the zone's offset at. */
+  readonly answeredAt?: Date;
+};
+
 /** Shared envelope for forecast, historical, marine, and air-quality responses. */
 export interface WeatherEnvelope {
   /** Present only when the request asked for `current` variables. */
@@ -73,20 +83,19 @@ export interface GeocodingResult {
   timezone?: string | null;
 }
 
-/** Top-level geocoding response — results key is ABSENT on no-match. */
+/**
+ * Top-level geocoding response — results key is ABSENT on no-match. Success only: the
+ * service throws this endpoint's enveloped 400 as `input_rejected`.
+ */
 export interface GeocodingResponse {
-  error?: boolean;
   generationtime_ms: number;
-  reason?: string;
   results?: GeocodingResult[];
 }
 
-/** Elevation API response. */
+/** Elevation API response. Success only, as {@link GeocodingResponse} is. */
 export interface ElevationResponse {
   /** Meters, in input order; `null` where the DEM has no value for the point (upstream `nan`). */
   elevation: (number | null)[];
-  error?: boolean;
-  reason?: string;
 }
 
 /** Per-timestamp record — one entry per time step in the reshaped output. */

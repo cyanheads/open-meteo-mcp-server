@@ -33,6 +33,15 @@ export const openmeteoGetElevationTool = tool('openmeteo_get_elevation', {
       recovery: 'Provide equal-length latitude and longitude arrays.',
       retryable: false,
     },
+    {
+      reason: 'input_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Open-Meteo answered HTTP 400 with its error envelope, rejecting a coordinate this call sent.',
+      recovery:
+        "The message quotes Open-Meteo's reason when it gave one. Correct the latitudes or longitudes it points to and call again; the same coordinates are rejected the same way.",
+      retryable: false,
+      thrownBy: 'service',
+    },
     RATE_LIMITED_ERROR,
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,

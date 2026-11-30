@@ -5,10 +5,12 @@
  * historical, forecast, climate, marine, and ensemble hand the caller's model selection to the
  * coverage analysis, so a model that returned nothing for a variable another selected model
  * served is named instead of the location or window, and climate hands over its closed model
- * set, so a call naming every model is offered no other; and a horizon or archive-start gap
- * under six null rows reaches the notice through each tool it was measured on. The full
- * value tables live in `response-notice.test.ts`; this file proves one case per side of
- * each branch, per tool.
+ * set, so a call naming every model is offered no other; a horizon or archive-start gap
+ * under six null rows reaches the notice through each tool it was measured on; and the
+ * daily-boundary and unresolvable-zone sentences of offset-suffixed timestamps reach it
+ * through each tool that renders them. The full value tables live in
+ * `response-notice.test.ts` and `instant-offsets.test.ts`; this file proves one case per
+ * side of each branch, per tool.
  * @module tests/tools/notice-wiring.test
  */
 
@@ -934,5 +936,91 @@ describe('the plane of a tilted variable (#101)', () => {
 
     expect(noticeOf(result)).toBe(HORIZONTAL);
     expect(renderedText(trailerOf(result))).toBe(HORIZONTAL);
+  });
+});
+
+// --- offset-suffixed timestamps (#109) -----------------------------------------
+
+describe('daily boundaries and unresolvable zones of offset-suffixed timestamps (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Seattle answered in PST, as the archive returns it for a request made in winter. */
+  const SEATTLE_PST = {
+    ...ENVELOPE,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+  };
+  const october = dates(31, '2025-10-01');
+
+  it('openmeteo_get_historical: names the PDT dates of an aggregate answered in PST, on both surfaces', async () => {
+    service.getHistorical.mockResolvedValue({
+      ...SEATTLE_PST,
+      daily_units: { time: 'iso8601', precipitation_sum: 'mm' },
+      daily: { time: october, precipitation_sum: october.map((_, i) => i / 10) },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '2025-10-01',
+      end_date: '2025-10-31',
+      daily_variables: ['precipitation_sum'],
+      timezone: 'America/Los_Angeles',
+    });
+
+    expect(noticeOf(result)).toBe(
+      'Daily values for 31 dates (2025-10-01 to 2025-10-31) are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset those dates observe, so their aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.',
+    );
+    expect(renderedText(trailerOf(result))).toBe(noticeOf(result));
+  });
+
+  it('openmeteo_get_historical: says nothing for sunrise and sunset on those dates', async () => {
+    service.getHistorical.mockResolvedValue({
+      ...SEATTLE_PST,
+      daily_units: { time: 'iso8601', sunrise: 'iso8601', sunset: 'iso8601' },
+      daily: {
+        time: october,
+        sunrise: october.map((d) => `${d}T06:12`),
+        sunset: october.map((d) => `${d}T17:45`),
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '2025-10-01',
+      end_date: '2025-10-31',
+      daily_variables: ['sunrise', 'sunset'],
+      timezone: 'America/Los_Angeles',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('openmeteo_get_historical: renders at utc_offset_seconds and says so for a zone Intl cannot resolve', async () => {
+    // A name neither runtime's Intl knows stands in for EST5EDT on Bun, on either lane.
+    service.getHistorical.mockResolvedValue({
+      ...ENVELOPE,
+      utc_offset_seconds: -18000,
+      timezone: 'Mars/Olympus',
+      daily_units: { time: 'iso8601', sunrise: 'iso8601', precipitation_sum: 'mm' },
+      daily: { time: ['2025-07-04'], sunrise: ['2025-07-04T04:30'], precipitation_sum: [0] },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '2025-07-04',
+      end_date: '2025-07-04',
+      daily_variables: ['sunrise', 'precipitation_sum'],
+    });
+
+    const notice = noticeOf(result);
+    expect(notice).toContain('This server cannot resolve the time zone Mars/Olympus');
+    expect(notice).toContain('utc_offset_seconds -18000');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+    const daily = (result.structuredContent as { daily: Record<string, unknown>[] }).daily;
+    expect(daily[0]?.sunrise).toBe('2025-07-04T04:30-05:00');
   });
 });

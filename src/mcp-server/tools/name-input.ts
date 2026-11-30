@@ -37,23 +37,22 @@ function notANameList(value: unknown): string {
 }
 
 /**
- * An optional list of at most `maxNames` variable or model names, also accepted as one
- * comma-joined string. Advertises exactly `z.array(z.string()).max(maxNames).optional()`:
- * `tools/list` emits only the inner schema of a preprocess, so the string form is
- * accepted without being offered. Put the field's `.describe()` on the result. The cap
- * counts array elements and the segments of a joined string, blank ones included; an
- * array element holding a comma counts once however many names it joins.
+ * An optional list of variable or model names, also accepted as one comma-joined string,
+ * of at most `maxNames` when given. Advertises exactly
+ * `z.array(z.string()).max(maxNames).optional()`, or the array with no `maxItems` when
+ * `maxNames` is omitted: `tools/list` emits only the inner schema of a preprocess, so the
+ * string form is accepted without being offered. Put the field's `.describe()` on the
+ * result. The cap counts array elements and the segments of a joined string, blank ones
+ * included; an array element holding a comma counts once however many names it joins.
  * {@link cleanNames} splits those elements and drops the blank names.
  */
-export function nameList(maxNames: number) {
+export function nameList(maxNames?: number) {
+  const names = z.array(z.string(), {
+    error: (issue) => (issue.code === 'invalid_type' ? notANameList(issue.input) : undefined),
+  });
   return z.preprocess(
     splitJoinedNames,
-    z
-      .array(z.string(), {
-        error: (issue) => (issue.code === 'invalid_type' ? notANameList(issue.input) : undefined),
-      })
-      .max(maxNames)
-      .optional(),
+    (maxNames === undefined ? names : names.max(maxNames)).optional(),
   );
 }
 

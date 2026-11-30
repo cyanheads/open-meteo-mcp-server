@@ -17,6 +17,7 @@ import {
   describeCoverageGaps,
   describeCurrentGaps,
   describeDroppedModels,
+  describeInstantOffsets,
   describeModelUnserved,
   describeUnservedColumns,
   findCoverageGaps,
@@ -1287,6 +1288,104 @@ describe('describeCurrentGaps (#63)', () => {
 
   it('returns undefined when there is nothing to report', () => {
     expect(describeCurrentGaps([])).toBeUndefined();
+  });
+});
+
+describe('describeInstantOffsets (#109)', () => {
+  it('names the dates a request-time boundary misplaces: count, first, last, and the offset', () => {
+    const october = Array.from(
+      { length: 31 },
+      (_, i) => `2025-10-${String(i + 1).padStart(2, '0')}`,
+    );
+    expect(
+      describeInstantOffsets({
+        kind: 'per-instant',
+        timezone: 'America/Los_Angeles',
+        unalignedDailyDates: october,
+        utcOffsetSeconds: -28800,
+      }),
+    ).toBe(
+      'Daily values for 31 dates (2025-10-01 to 2025-10-31) are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset those dates observe, so their aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.',
+    );
+  });
+
+  it('agrees in number for one date', () => {
+    expect(
+      describeInstantOffsets({
+        kind: 'per-instant',
+        timezone: 'America/Los_Angeles',
+        unalignedDailyDates: ['2024-03-10'],
+        utcOffsetSeconds: -28800,
+      }),
+    ).toBe(
+      'Daily values for 2024-03-10 are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset that date observes, so its aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.',
+    );
+  });
+
+  it.each([
+    ['east of UTC', 'Australia/Sydney', 39600, 'UTC+11:00', 'utc_offset_seconds 39600'],
+    ['a half-hour offset', 'Australia/Adelaide', 37800, 'UTC+10:30', 'utc_offset_seconds 37800'],
+  ])('names the request-time offset %s', (_label, timezone, seconds, offset, field) => {
+    const text = describeInstantOffsets({
+      kind: 'per-instant',
+      timezone,
+      unalignedDailyDates: ['2024-06-01', '2024-06-02'],
+      utcOffsetSeconds: seconds,
+    });
+    expect(text).toContain(
+      `Daily values for 2 dates (2024-06-01 to 2024-06-02) are bounded at ${offset}`,
+    );
+    expect(text).toContain(`(${field})`);
+  });
+
+  it('is silent when no daily date is misplaced', () => {
+    expect(
+      describeInstantOffsets({
+        kind: 'per-instant',
+        timezone: 'America/Los_Angeles',
+        unalignedDailyDates: [],
+        utcOffsetSeconds: -28800,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('says per-instant offsets were unavailable for a zone the runtime cannot resolve', () => {
+    expect(
+      describeInstantOffsets({
+        kind: 'fixed',
+        cause: 'unresolved-zone',
+        timezone: 'EST5EDT',
+        utcOffsetSeconds: -18000,
+      }),
+    ).toBe(
+      'This server cannot resolve the time zone EST5EDT, so per-instant offsets are unavailable and every time in this response is given at UTC-05:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -18000): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.',
+    );
+  });
+
+  it('names both offsets when this server’s zone data disagrees with Open-Meteo’s, with no zone-name advice', () => {
+    const notice = describeInstantOffsets({
+      kind: 'fixed',
+      cause: 'zone-data-disagrees',
+      runtimeOffsetSeconds: -18000,
+      timezone: 'America/Havana',
+      utcOffsetSeconds: -14400,
+    });
+    expect(notice).toBe(
+      "This server's time-zone data gives America/Havana UTC-05:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-04:00 (utc_offset_seconds -14400), so per-instant offsets are not applied and every time in this response is given at UTC-04:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.",
+    );
+    expect(notice).not.toContain('Continent/City');
+  });
+
+  it.each([
+    ['an unresolved zone', { cause: 'unresolved-zone', timezone: 'PST8PDT' }],
+    [
+      'zone data that disagrees',
+      { cause: 'zone-data-disagrees', runtimeOffsetSeconds: -25200, timezone: 'America/Havana' },
+    ],
+  ] as const)('reads back exactly through renderNotice for %s', (_label, fields) => {
+    const notice = describeInstantOffsets({ kind: 'fixed', utcOffsetSeconds: -28800, ...fields });
+    expect(notice).toBeDefined();
+    expect(renderedText(renderNotice(notice ?? ''))).toBe(notice);
   });
 });
 

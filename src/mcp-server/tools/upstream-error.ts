@@ -3,9 +3,9 @@
  * Open-Meteo error `reason` strings.
  *
  * The entries cover the failures `OpenMeteoService` raises below every handler and tags
- * with `data.reason` — a 429, a coverage gap, a retry ladder that runs out, and a 4xx
- * that is not an input rejection — so the handler boundary fills each declaring tool's
- * `recovery` onto the wire.
+ * with `data.reason` — a 429, a coverage gap, a retry ladder that runs out, a 414 for an
+ * over-long request, and a 4xx that is not an input rejection — so the handler boundary
+ * fills each declaring tool's `recovery` onto the wire.
  *
  * The framing covers the rejections a time-series tool has to tell apart: an unknown
  * variable or model name, a request whose sheer volume upstream refuses, and — for the
@@ -57,16 +57,36 @@ export const UPSTREAM_UNAVAILABLE_ERROR = {
 } as const;
 
 /**
- * The `upstream_rejected` entry every upstream-calling tool declares: a 4xx that is neither
- * one of Open-Meteo's input rejections nor a request timeout, so the configured endpoint,
- * not the call, is at fault. Thrown on the first attempt and never retried.
+ * The `upstream_rejected` entry every upstream-calling tool declares: a 4xx that is not one
+ * of Open-Meteo's input rejections, an over-long request, or a request timeout, so the
+ * configured endpoint, not the call, is at fault. Thrown on the first attempt and never
+ * retried.
  */
 export const UPSTREAM_REJECTED_ERROR = {
   reason: 'upstream_rejected',
   code: JsonRpcErrorCode.ServiceUnavailable,
-  when: "The configured Open-Meteo endpoint, or a layer in front of it, answered with an HTTP 4xx that is neither an input rejection nor a request timeout — an error page, a body without Open-Meteo's error envelope, or an envelope on a status other than 400, such as a 404 for a path it does not serve.",
+  when: "The configured Open-Meteo endpoint, or a layer in front of it, answered with an HTTP 4xx that is not an input rejection, an over-long request, or a request timeout — an error page, a body without Open-Meteo's error envelope, or an envelope on a status other than 400, such as a 404 for a path it does not serve.",
   recovery:
     "Nothing in this call's arguments caused this, and retrying will not clear it: the server's Open-Meteo endpoint, or a proxy or access layer in front of it, refused the request. Report it to whoever operates this server.",
+  retryable: false,
+  thrownBy: 'service',
+} as const;
+
+/**
+ * The `request_too_long` entry of the seven time-series tools: Open-Meteo's front refused
+ * the request target as too long (HTTP 414), whatever the body. The URL is built from the
+ * call's own text inputs, so the recovery names them — every name list and `timezone` —
+ * and says nothing of whether the names are valid: a 414 is decided before Open-Meteo
+ * reads them. `openmeteo_search_locations` spreads this with a recovery naming its own
+ * lever, `language`; `openmeteo_get_elevation` sends only bounded numbers and cannot
+ * build such a URL, so it does not declare it.
+ */
+export const REQUEST_TOO_LONG_ERROR = {
+  reason: 'request_too_long',
+  code: JsonRpcErrorCode.ValidationError,
+  when: "Open-Meteo answered HTTP 414: the request URL built from this call's arguments is longer than its server accepts.",
+  recovery:
+    'The URL this call builds is longer than Open-Meteo accepts, and the same arguments are refused the same way. Shorten the text inputs: send fewer names in each list (or split them across calls), check that no list entry is a pasted or malformed string rather than a name, and set timezone to "auto" or one IANA name such as "Europe/Berlin".',
   retryable: false,
   thrownBy: 'service',
 } as const;
@@ -198,7 +218,8 @@ export function isRequestTooLargeReason(upstreamReason: string | undefined): boo
 /**
  * Upstream's date rejections — HTTP 400 with `Parameter 'start_date' is out of allowed
  * range from <first> to <last>` (or `'end_date'`), and `Invalid date`, verified against
- * `/v1/archive`, `/v1/climate`, `/v1/flood`, `/v1/marine`, and `/v1/air-quality`.
+ * `/v1/archive`, `/v1/climate`, `/v1/flood`, `/v1/marine`, `/v1/air-quality`, and
+ * `/v1/forecast`.
  * Anchored at the head for the reason {@link TOO_MUCH_DATA_REASON} is: an unknown-name
  * rejection quotes the caller's name, so a name such as `temperature_2m_range` or
  * `era5_update` puts "range" or "date" in a reason that is not about dates at all.

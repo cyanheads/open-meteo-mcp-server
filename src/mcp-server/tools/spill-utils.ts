@@ -249,7 +249,7 @@ export function exceedsInlineBudget(records: readonly TimeRecord[], budget: numb
  * Rows may be ragged: the appender walks the schema's columns and treats a key
  * missing from a row exactly like an explicit null, so one union schema covers
  * concatenated hourly + daily records in a single table. Callers separate the two
- * cadences by timestamp shape — hourly is `YYYY-MM-DDTHH:MM`, daily is `YYYY-MM-DD`.
+ * cadences by timestamp shape — hourly is `YYYY-MM-DDTHH:MM±HH:MM`, daily is `YYYY-MM-DD`.
  *
  * @throws {McpError} ValidationError when `records` is empty — callers only reach a
  * spill once the budget above is exceeded, which implies at least one record.

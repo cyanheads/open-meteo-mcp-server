@@ -11,6 +11,7 @@ import { ARCHIVE_MODELS } from '@/mcp-server/tools/model-catalog.js';
 import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
 import { renderedText } from '../helpers/commonmark.js';
 import { firstText, trailerOf } from '../helpers/content.js';
+import { fixedOffsetHours } from '../helpers/fixed-offset-hours.js';
 import { rowBudgetFor, structuredSize } from '../helpers/inline-surface.js';
 import { expectNoCanvasDisclosureOnce } from '../helpers/no-canvas.js';
 import { wireError } from '../helpers/wire-error.js';
@@ -701,6 +702,7 @@ describe('openmeteoGetHistoricalTool', () => {
       longitude: -122.3,
       elevation: 59,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       date_range: { start: '2024-07-01', end: '2024-07-02' },
       record_count: 2,
       daily: [{ time: '2024-07-01', temperature_2m_max: 22.5 }],
@@ -720,6 +722,7 @@ describe('openmeteoGetHistoricalTool', () => {
       longitude: -122.3,
       elevation: 59,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       date_range: { start: '2020-01-01', end: '2025-12-31' },
       record_count: 43800,
       daily: [{ time: '2020-01-01', temperature_2m_max: 5.0 }],
@@ -745,6 +748,7 @@ describe('openmeteoGetHistoricalTool', () => {
       longitude: -122.3,
       elevation: 59,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       date_range: { start: '2024-01-01', end: '2024-03-31' },
       record_count: 2184,
       hourly: [
@@ -775,6 +779,7 @@ describe('openmeteoGetHistoricalTool', () => {
         longitude: -122.3,
         elevation: 59,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         date_range: { start: '2024-07-01', end: '2024-07-03' },
         record_count: 60,
         hourly,
@@ -805,6 +810,7 @@ describe('openmeteoGetHistoricalTool', () => {
         longitude: -122.3,
         elevation: 59,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         date_range: { start: '2024-01-01', end: '2024-12-31' },
         record_count: 5000,
         hourly,
@@ -886,6 +892,7 @@ describe('openmeteoGetHistoricalTool', () => {
         longitude: -122.3,
         elevation: 59,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         date_range: { start: '2020-01-01', end: '2024-12-31' },
         record_count: 43_848,
         hourly: [{ time: '2020-01-01T00:00', temperature_2m: 5.2 }],
@@ -1349,9 +1356,15 @@ describe('openmeteoGetHistoricalTool archive model selection (#37)', () => {
     }
   });
 
-  /** Live archive shape for era5,cerra at Seattle: cerra dropped, plain column names. */
+  /**
+   * Live archive shape for era5,cerra at Seattle: cerra dropped, plain column names.
+   * Answered in PST, the offset its January dates observe, so no daily-boundary sentence
+   * joins the notice these cases pin.
+   */
   const ERA5_CERRA_SEATTLE = {
     ...MOCK_RESPONSE,
+    utc_offset_seconds: -28800,
+    timezone_abbreviation: 'GMT-8',
     latitude: 47.5,
     longitude: -122.25,
     daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
@@ -1656,8 +1669,9 @@ describe('openmeteoGetHistoricalTool tilt and azimuth (#101)', () => {
     expect(result.isError).toBeFalsy();
     expect(sentParams()).toMatchObject({ tilt: 34, azimuth: 180 });
     expect(noticeOf(result)).toBeUndefined();
+    // Captured at +11 (AEDT) for an AEST date: the instant reads at its own +10:00.
     expect(hourlyOf(result)[1]).toEqual({
-      time: '2025-06-21T13:00',
+      time: '2025-06-21T12:00+10:00',
       shortwave_radiation: 514,
       global_tilted_irradiance: 830.1,
       global_tilted_irradiance_instant: 841.6,
@@ -1778,5 +1792,183 @@ describe('openmeteoGetHistoricalTool tilt and azimuth (#101)', () => {
     const notice = noticeOf(result) ?? '';
     expect(notice.startsWith(`${HORIZONTAL_ONE} `)).toBe(true);
     expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+});
+
+/*
+ * Wiring only: the conversion's value table (both DST directions, the repeated hour,
+ * GMT, zones the runtime cannot resolve, sub-minute offsets, the lookup bound) lives in
+ * tests/tools/instant-offsets.test.ts, and the notice's in tests/tools/response-notice.test.ts.
+ */
+describe('openmeteoGetHistoricalTool offset-suffixed instants (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.6062, longitude: -122.3321, timezone: 'America/Los_Angeles' };
+
+  /** Live archive, Seattle 2025-07-04, requested in PST: upstream renders the PDT day at −08:00. */
+  const STEP_1 = {
+    latitude: 47.627415,
+    longitude: -122.32291,
+    generationtime_ms: 0.01,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    elevation: 59,
+    daily_units: { time: 'iso8601', sunrise: 'iso8601', sunset: 'iso8601' },
+    daily: { time: ['2025-07-04'], sunrise: ['2025-07-04T04:17'], sunset: ['2025-07-04T20:09'] },
+  };
+
+  /** Live archive, Seattle 2024-03-09..11 across the spring-forward, requested in PST. */
+  const STEP_3 = {
+    ...STEP_1,
+    hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+    hourly: {
+      time: fixedOffsetHours(72, '2024-03-09T00:00'),
+      temperature_2m: [
+        5.9, 5.8, 5.3, 5.4, 5.5, 6.4, 6.3, 7.1, 8.0, 7.2, 8.4, 9.7, 9.8, 10.1, 10.3, 10.4, 8.0, 8.0,
+        7.5, 7.0, 7.2, 7.6, 8.0, 8.1, 7.4, 7.5, 7.1, 6.7, 6.4, 6.9, 6.7, 6.6, 6.9, 7.4, 8.2, 8.3,
+        8.7, 8.1, 8.3, 8.9, 8.2, 8.1, 7.1, 7.8, 7.6, 7.2, 7.1, 7.3, 7.0, 6.4, 6.2, 6.2, 6.0, 5.6,
+        5.4, 5.2, 6.2, 6.9, 7.5, 8.4, 9.8, 9.4, 9.6, 8.4, 8.1, 7.8, 7.4, 7.2, 7.4, 7.5, 7.4, 7.7,
+      ],
+    },
+    daily_units: { time: 'iso8601', sunrise: 'iso8601' },
+    daily: {
+      time: ['2024-03-09', '2024-03-10', '2024-03-11'],
+      sunrise: ['2024-03-09T06:32', '2024-03-10T06:30', '2024-03-11T06:28'],
+    },
+  };
+
+  const STEP_3_CALL = {
+    ...SEATTLE,
+    start_date: '2024-03-09',
+    end_date: '2024-03-11',
+    hourly_variables: ['temperature_2m'],
+    daily_variables: ['sunrise'],
+  };
+
+  type Result = Awaited<ReturnType<typeof runToolContract>>;
+  interface Structured {
+    daily?: Record<string, unknown>[];
+    daily_units?: Record<string, string>;
+    date_range: { start: string; end: string };
+    hourly?: Record<string, unknown>[];
+    hourly_units?: Record<string, string>;
+    notice?: string;
+    utc_offset_seconds?: number;
+  }
+  const structuredOf = (result: Result) => result.structuredContent as unknown as Structured;
+  const allText = (result: Result) =>
+    result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+  it('keeps daily time as YYYY-MM-DD and every units map as upstream sent it', async () => {
+    mockGetHistorical.mockResolvedValue(STEP_3);
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, STEP_3_CALL);
+
+    const structured = structuredOf(result);
+    expect(structured.daily?.map((row) => row.time)).toEqual([
+      '2024-03-09',
+      '2024-03-10',
+      '2024-03-11',
+    ]);
+    expect(structured.daily_units).toEqual({ time: 'iso8601', sunrise: 'iso8601' });
+    expect(structured.hourly_units).toEqual({ time: 'iso8601', temperature_2m: '°C' });
+  });
+
+  it('gives sunrise and sunset the offset their own instant observes (step 1)', async () => {
+    mockGetHistorical.mockResolvedValue(STEP_1);
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2025-07-04',
+      end_date: '2025-07-04',
+      daily_variables: ['sunrise', 'sunset'],
+    });
+
+    const structured = structuredOf(result);
+    expect(structured.daily).toEqual([
+      { time: '2025-07-04', sunrise: '2025-07-04T05:17-07:00', sunset: '2025-07-04T21:09-07:00' },
+    ]);
+    expect(structured.utc_offset_seconds).toBe(-28800);
+    // Sunrise and sunset are instants, not aggregates: no daily-boundary notice.
+    expect(structured.notice).toBeUndefined();
+    const text = allText(result);
+    expect(text).toContain('sunrise: 2025-07-04T05:17-07:00 | sunset: 2025-07-04T21:09-07:00');
+    expect(text).toContain('**utc_offset_seconds:** -28800');
+  });
+
+  it('keeps utc_offset_seconds on every time when this server’s zone data disagrees at the answering instant (F-1)', async () => {
+    // An archive answer carries the zone's offset when it was answered; every runtime gives
+    // Seattle −07:00 in July, so a July stamp on this −08:00 answer disagrees.
+    mockGetHistorical.mockResolvedValue({
+      ...STEP_1,
+      answeredAt: new Date('2026-07-01T19:00:00Z'),
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2025-07-04',
+      end_date: '2025-07-04',
+      daily_variables: ['sunrise', 'sunset'],
+    });
+
+    const structured = structuredOf(result);
+    expect(structured.daily).toEqual([
+      { time: '2025-07-04', sunrise: '2025-07-04T04:17-08:00', sunset: '2025-07-04T20:09-08:00' },
+    ]);
+    expect(structured.notice).toBe(
+      "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00 (utc_offset_seconds -28800), so per-instant offsets are not applied and every time in this response is given at UTC-08:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.",
+    );
+    expect(allText(result)).toContain(
+      'sunrise: 2025-07-04T04:17-08:00 | sunset: 2025-07-04T20:09-08:00',
+    );
+  });
+
+  it('renders the spring-forward window without the hour that never occurred (step 3)', async () => {
+    mockGetHistorical.mockResolvedValue(STEP_3);
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, STEP_3_CALL);
+
+    const structured = structuredOf(result);
+    const times = structured.hourly?.map((row) => row.time) ?? [];
+    expect(times).toHaveLength(72);
+    expect(times.slice(24, 28)).toEqual([
+      '2024-03-10T00:00-08:00',
+      '2024-03-10T01:00-08:00',
+      '2024-03-10T03:00-07:00',
+      '2024-03-10T04:00-07:00',
+    ]);
+    expect(times.some((time) => String(time).startsWith('2024-03-10T02:00'))).toBe(false);
+    // The window upstream bounded at −08:00 ends at the next PDT midnight's 01:00 — 00:00 at −07:00.
+    expect(times.at(-1)).toBe('2024-03-12T00:00-07:00');
+    expect(structured.hourly?.[26]).toEqual({
+      time: '2024-03-10T03:00-07:00',
+      temperature_2m: 7.1,
+    });
+    expect(structured.daily?.map((row) => row.sunrise)).toEqual([
+      '2024-03-09T06:32-08:00',
+      '2024-03-10T07:30-07:00',
+      '2024-03-11T07:28-07:00',
+    ]);
+    expect(structured.date_range).toEqual({
+      start: '2024-03-09T00:00-08:00',
+      end: '2024-03-12T00:00-07:00',
+    });
+    const text = allText(result);
+    expect(text).toContain('**2024-03-10T03:00-07:00** — temperature_2m: 7.1');
+    expect(text).toContain('**Date range:** 2024-03-09T00:00-08:00 → 2024-03-12T00:00-07:00');
+  });
+
+  it('describes date_range as the first and last timestamp or date of the returned rows', () => {
+    const { start, end } = openmeteoGetHistoricalTool.output.shape.date_range.shape;
+    expect(start.description).toMatch(/timestamp/i);
+    expect(end.description).toMatch(/timestamp/i);
+    expect(openmeteoGetHistoricalTool.output.shape.utc_offset_seconds.description).toMatch(
+      /daily/i,
+    );
   });
 });

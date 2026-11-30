@@ -14,6 +14,7 @@ import { integerCheck } from '../integer-check.js';
 import { composeNotice, renderNotice } from '../response-notice.js';
 import {
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -117,10 +118,25 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
         'If a region or country qualifier was folded into name, drop it and search the bare place name ("Baoding", not "Baoding Hebei") — use the country input or read admin1 on the results to disambiguate. A one- or two-character native-script name ("서울", "大阪", "東京") is matched only against an index entry of exactly that length, so retry with the full administrative name ("서울특별시", "大阪市", "東京都") or the romanized name ("Seoul", "Osaka", "Tokyo") — setting language alone will not resolve it. The index covers populated places only: a physical feature or landmark ("Sahara Desert") often will not resolve, so search the nearest town or city instead. Otherwise check the spelling.',
       retryable: false,
     },
+    {
+      reason: 'input_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Open-Meteo answered HTTP 400 with its error envelope, rejecting a value this call sent.',
+      recovery:
+        "The message quotes Open-Meteo's reason when it gave one. Correct the input it points to — name, count, country, or language — and call again; the same arguments are rejected the same way.",
+      retryable: false,
+      thrownBy: 'service',
+    },
     RATE_LIMITED_ERROR,
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    {
+      ...REQUEST_TOO_LONG_ERROR,
+      // name and country are bounded, so language is the one input that can lengthen the URL.
+      recovery:
+        'The URL this call builds is longer than Open-Meteo accepts, and the same arguments are refused the same way. Set language to a short ISO 639-1 code such as "en" or "de", or omit it to use "en".',
+    },
   ],
 
   input: z.object({

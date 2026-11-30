@@ -3,13 +3,24 @@
  * @module tests/tools/get-flood.tool.test
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  CanvasRegistry,
+  DataCanvas,
+  DEFAULT_CANVAS_REGISTRY_OPTIONS,
+  DuckdbProvider,
+} from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openmeteoDataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { openmeteoGetFloodTool } from '@/mcp-server/tools/definitions/get-flood.tool.js';
 import { FLOOD_MODELS } from '@/mcp-server/tools/model-catalog.js';
 import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
-import { firstText } from '../helpers/content.js';
+import { renderedText } from '../helpers/commonmark.js';
+import { firstText, trailerOf } from '../helpers/content.js';
 import { rowBudgetFor, structuredSize } from '../helpers/inline-surface.js';
 import { expectNoCanvasDisclosureOnce } from '../helpers/no-canvas.js';
 import { wireError } from '../helpers/wire-error.js';
@@ -1092,6 +1103,7 @@ describe('openmeteoGetFloodTool river-selection wording (#43)', () => {
       'upstream_unavailable',
       'upstream_timeout',
       'upstream_rejected',
+      'request_too_long',
     ]);
   });
 });
@@ -1588,5 +1600,428 @@ describe('openmeteoGetFloodTool discharge start (#92)', () => {
     const text = openmeteoGetFloodTool.enrichment?.notice?.description ?? '';
     expect(text).toContain('before GloFAS discharge begins on 1997-01-01');
     expect(text).not.toContain("coordinate's discharge record");
+  });
+});
+
+describe('openmeteoGetFloodTool ensemble members (#111)', () => {
+  /** Live GloFAS members of river_discharge on 2026-12-20 at the Columbia cell 45.625, -121.175. */
+  const DEC_20_MEMBERS = [
+    2778.71, 3212.66, 3032.89, 3039.89, 3212.66, 2850.02, 2923.15, 3220.07, 2950.21, 4007.67,
+    3132.29, 2991.27, 2876.4, 3068.02, 3025.91, 2998.16, 3110.72, 3490.4, 3257.37, 3110.72, 3498.45,
+    3039.89, 2936.65, 3146.75, 3482.37, 3722.92, 3154.01, 2804.43, 2856.59, 2843.46, 3075.1,
+    2765.94, 2936.65, 3498.45, 3227.49, 2883.03, 3060.96, 2791.54, 3168.57, 2936.65, 2817.38,
+    2957.01, 2843.46, 2909.72, 3482.37, 3740.11, 3060.96, 3279.95, 3264.88, 2916.43,
+  ];
+  const DEC_20_CONTROL = 2903.02;
+  const COLUMBIA = { latitude: 45.6, longitude: -121.18 };
+
+  /** The date-range notice: members carry spread only on the current run's days. */
+  const RANGE_NOTICE =
+    'A date range with ensemble: true carries outlook spread only on the days of the current GloFAS run, the days forecast_days returns. On earlier days the members carry none: they are null on reanalysis days (seamless_v4 before 2023-08-05, consolidated_v4 through 2025-05-31) and track river_discharge closely on past forecast-run days, so they give no exceedance odds there.';
+
+  /**
+   * river_discharge and its 50 members over `time` — the columns GloFAS returns under
+   * ensemble=true, each ending in `model` when the call named several. Member 0 is the
+   * control run.
+   */
+  const memberColumns = (
+    time: readonly string[],
+    valueAt: (row: number, member: number) => number | null,
+    model?: string,
+  ): Record<string, (number | null)[]> => {
+    const suffix = model ? `_${model}` : '';
+    const block: Record<string, (number | null)[]> = {};
+    for (let m = 0; m <= 50; m++) {
+      const member = m === 0 ? '' : `_member${String(m).padStart(2, '0')}`;
+      block[`river_discharge${member}${suffix}`] = time.map((_, row) => valueAt(row, m));
+    }
+    return block;
+  };
+
+  /** A flood envelope at the Columbia cell carrying `columns` over `time`, every unit m³/s. */
+  const envelope = (time: readonly string[], columns: Record<string, (number | null)[]>) => ({
+    latitude: 45.625,
+    longitude: -121.17499,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    generationtime_ms: 1.2,
+    daily_units: {
+      time: 'iso8601',
+      ...Object.fromEntries(Object.keys(columns).map((column) => [column, 'm³/s'])),
+    },
+    daily: { time: [...time], ...columns },
+  });
+
+  /** `count` consecutive calendar dates from `from`, stepped in UTC so no DST change skips one. */
+  const calendarDays = (count: number, from: string): string[] => {
+    const start = Date.parse(`${from}T00:00:00Z`);
+    return Array.from({ length: count }, (_, i) =>
+      new Date(start + i * 86_400_000).toISOString().slice(0, 10),
+    );
+  };
+
+  /** A 30-day outlook from 2026-11-29 with the live 2026-12-20 row. */
+  const outlook = (extra: Record<string, (number | null)[]> = {}) => {
+    const time = calendarDays(30, '2026-11-29');
+    const dec20 = time.indexOf('2026-12-20');
+    const columns = memberColumns(time, (row, m) =>
+      row === dec20 ? (m === 0 ? DEC_20_CONTROL : (DEC_20_MEMBERS[m - 1] ?? null)) : 2900 + row + m,
+    );
+    return envelope(time, { ...columns, ...extra });
+  };
+
+  /** The upstream params the handler sent on its one call. */
+  const sentParams = () => mockGetFlood.mock.calls[0]?.[2] as Record<string, unknown>;
+
+  /** The notice a successful `runToolContract` result carries in `structuredContent`. */
+  const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>): string | undefined => {
+    expect(result.isError).toBeFalsy();
+    return (result.structuredContent as { notice?: string }).notice;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+  });
+
+  it('answers ensemble: false exactly as an omitted ensemble, with no member_count anywhere', async () => {
+    mockGetFlood.mockResolvedValue(MOCK_RESPONSE);
+    const args = {
+      latitude: 47.6,
+      longitude: -122.3,
+      daily_variables: ['river_discharge', 'river_discharge_p25'],
+      forecast_days: 2,
+    };
+
+    const omitted = await runToolContract(openmeteoGetFloodTool, args);
+    const off = await runToolContract(openmeteoGetFloodTool, { ...args, ensemble: false });
+
+    expect(off.isError).toBeFalsy();
+    expect(off).toEqual(omitted);
+    expect(mockGetFlood.mock.calls[1]?.[2]).toEqual(mockGetFlood.mock.calls[0]?.[2]);
+    expect(sentParams().ensemble).not.toBe(true);
+    expect(sentParams().daily).toEqual(['river_discharge', 'river_discharge_p25']);
+    expect(JSON.stringify(off.structuredContent)).not.toContain('member_count');
+    expect(firstText(off.content)).not.toContain('Members');
+  });
+
+  it('sends ensemble and returns 50 member columns and member_count 50 on both surfaces', async () => {
+    mockGetFlood.mockResolvedValue(outlook());
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge'],
+      forecast_days: 30,
+      ensemble: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject({ ensemble: true, daily: ['river_discharge'] });
+    const structured = result.structuredContent as {
+      daily: Record<string, unknown>[];
+      member_count?: number;
+      truncated: boolean;
+    };
+    expect(structured.truncated).toBe(false);
+    expect(structured.member_count).toBe(50);
+    expect(Object.keys(structured.daily[0] ?? {})).toHaveLength(52);
+    expect(structured.daily.find((row) => row.time === '2026-12-20')).toMatchObject({
+      river_discharge: 2903.02,
+      river_discharge_member10: 4007.67,
+      river_discharge_member50: 2916.43,
+    });
+    // Every value carries data and nothing was added, so there is nothing to say.
+    expect(noticeOf(result)).toBeUndefined();
+
+    const text = firstText(result.content);
+    expect(text).toContain(
+      '**Model:** seamless_v4 (default — consolidated_v4 reanalysis before 2023-08-05, forecast_v4 runs from 2023-08-05 into the live forecast) | **Members:** 50\n',
+    );
+    expect(text).toContain('river_discharge_member10: 4007.67');
+  });
+
+  it('counts 50 members per model across two models and names the column scheme', async () => {
+    const time = calendarDays(3, '2026-11-29');
+    mockGetFlood.mockResolvedValue(
+      envelope(time, {
+        ...memberColumns(time, (row, m) => 2900 + row + m, 'seamless_v4'),
+        ...memberColumns(time, (row, m) => 3000 + row + m, 'forecast_v4'),
+      }),
+    );
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge'],
+      forecast_days: 3,
+      models: ['seamless_v4', 'forecast_v4'],
+      ensemble: true,
+    });
+
+    const structured = result.structuredContent as {
+      daily: Record<string, unknown>[];
+      member_count?: number;
+    };
+    expect(structured.member_count).toBe(100);
+    expect(Object.keys(structured.daily[0] ?? {})).toHaveLength(103);
+    const notice = noticeOf(result);
+    expect(notice).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model: river_discharge_seamless_v4 is the control run of seamless_v4 and river_discharge_member01_seamless_v4 its member 01. Members per model, control runs not counted: seamless_v4 50, forecast_v4 50; member_count is their sum.',
+    );
+    expect(renderedText(trailerOf(result))).toBe(notice);
+    expect(firstText(result.content)).toContain(
+      '**Models:** seamless_v4, forecast_v4 | **Members:** 100\n',
+    );
+  });
+
+  it('adds river_discharge to a statistics-only request and says so on both surfaces', async () => {
+    const time = calendarDays(30, '2026-11-29');
+    mockGetFlood.mockResolvedValue(outlook({ river_discharge_p75: time.map(() => 3216.36) }));
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge_p75'],
+      forecast_days: 30,
+      ensemble: true,
+    });
+
+    expect(sentParams().daily).toEqual(['river_discharge_p75', 'river_discharge']);
+    const notice = noticeOf(result);
+    expect(notice).toBe(
+      'river_discharge was added to daily_variables: GloFAS fans ensemble members out from river_discharge alone (river_discharge_member01 … river_discharge_member50), never from its statistics, and river_discharge is their control run.',
+    );
+    expect(renderedText(trailerOf(result))).toBe(notice);
+    expect((result.structuredContent as { member_count?: number }).member_count).toBe(50);
+  });
+
+  it('leaves a statistics-only request without ensemble as sent', async () => {
+    mockGetFlood.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      daily_units: { time: 'iso8601', river_discharge_p75: 'm³/s' },
+      daily: { time: ['2026-11-29'], river_discharge_p75: [3216.36] },
+    });
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge_p75'],
+      forecast_days: 1,
+    });
+
+    expect(sentParams().daily).toEqual(['river_discharge_p75']);
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it('names river_discharge once, not its members, when the run ends inside the window', async () => {
+    // Live 210-day shape: the run's data ends 2027-06-04 for the control run and every
+    // member, so the last 22 rows are null.
+    const time = calendarDays(210, '2026-11-29');
+    const last = time.indexOf('2027-06-04');
+    mockGetFlood.mockResolvedValue(
+      envelope(
+        time,
+        memberColumns(time, (row, m) => (row <= last ? 2900 + row + m : null)),
+      ),
+    );
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge'],
+      forecast_days: 210,
+      ensemble: true,
+    });
+
+    const notice = noticeOf(result) ?? '';
+    expect(notice.match(/Partial daily coverage for [^:]+:[^.]+\./g)).toEqual([
+      'Partial daily coverage for river_discharge: data runs 2026-11-29 to 2027-06-04, and 22 of 210 rows are null.',
+    ]);
+    expect(notice).not.toContain('river_discharge_member01');
+    // The member fan-out is what made this spill: the levers name the days and the members.
+    expectNoCanvasDisclosureOnce(
+      result,
+      'fewer forecast_days or a shorter start_date–end_date range, or ensemble: false',
+    );
+  });
+
+  it.each([
+    {
+      label: 'consolidated_v4 reanalysis',
+      models: ['consolidated_v4'],
+      start: '2020-06-01',
+      nullMembers: (_row: number): boolean => true,
+    },
+    {
+      label: 'a seamless_v4 range crossing its switch date',
+      models: undefined,
+      start: '2023-08-01',
+      nullMembers: (row: number): boolean => row < 4,
+    },
+  ])(
+    'carries the date-range notice and reports no gap for null members on $label',
+    async ({ models, start, nullMembers }) => {
+      const time = calendarDays(30, start);
+      mockGetFlood.mockResolvedValue(
+        envelope(
+          time,
+          memberColumns(time, (row, m) => (m > 0 && nullMembers(row) ? null : 3000 + row + m)),
+        ),
+      );
+      const end = time.at(-1);
+
+      const result = await runToolContract(openmeteoGetFloodTool, {
+        ...COLUMBIA,
+        daily_variables: ['river_discharge'],
+        start_date: start,
+        end_date: end,
+        ...(models && { models }),
+        ensemble: true,
+      });
+
+      expect(sentParams()).toMatchObject({ ensemble: true, start_date: start, end_date: end });
+      const notice = noticeOf(result);
+      expect(notice).toBe(RANGE_NOTICE);
+      expect(renderedText(trailerOf(result))).toBe(notice);
+      expect((result.structuredContent as { member_count?: number }).member_count).toBe(50);
+    },
+  );
+
+  it('carries no date-range notice on a date range without ensemble', async () => {
+    const time = calendarDays(3, '2020-06-01');
+    mockGetFlood.mockResolvedValue(
+      envelope(time, { river_discharge: time.map((_, row) => 3000 + row) }),
+    );
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge'],
+      start_date: '2020-06-01',
+      end_date: '2020-06-03',
+    });
+
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it('names ensemble: true in the recovery for a member name sent as a variable', async () => {
+    // Live: GloFAS rejects a member column requested by name.
+    mockGetFlood.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      error: true,
+      reason:
+        'Invalid value: Cannot initialize ForecastVariableDaily from invalid String value river_discharge_member01',
+    });
+
+    const error = await wireError(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge_member01'],
+      forecast_days: 7,
+    });
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_variable' },
+    });
+    expect(error.message).toMatch(/^Unknown discharge variable name: river_discharge_member01\./);
+    expect(error.data?.recovery?.hint).toMatch(/^Valid variables: river_discharge, /);
+    expect(error.data?.recovery?.hint).toContain('set ensemble: true');
+  });
+
+  it('offers the member levers when upstream refuses an ensemble request as too large', async () => {
+    mockGetFlood.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      error: true,
+      reason:
+        'Your API call requests too much data. Please reduce the number of variables, locations and/or weather models.',
+    });
+
+    const error = await wireError(openmeteoGetFloodTool, {
+      ...COLUMBIA,
+      daily_variables: ['river_discharge'],
+      start_date: '1997-01-01',
+      end_date: '2026-11-28',
+      models: ['seamless_v4', 'forecast_v4'],
+      ensemble: true,
+    });
+
+    expect(error.data?.reason).toBe('request_too_large');
+    expect(error.message).toContain(
+      'fewer forecast_days or a shorter start_date–end_date range, fewer models, or ensemble: false',
+    );
+  });
+
+  describe('against a real DuckDB canvas', () => {
+    const TENANT = 'tenant-flood-members';
+    let canvas: DataCanvas;
+    let exportRoot: string;
+
+    beforeAll(() => {
+      exportRoot = mkdtempSync(join(tmpdir(), 'openmeteo-flood-members-'));
+      const provider = new DuckdbProvider({
+        defaultRowLimit: 10_000,
+        exportRootPath: exportRoot,
+        memoryLimitMb: 256,
+        schemaSniffRows: 100,
+      });
+      canvas = new DataCanvas(
+        provider,
+        new CanvasRegistry(provider, { ...DEFAULT_CANVAS_REGISTRY_OPTIONS, sweeperIntervalMs: 0 }),
+      );
+    });
+
+    afterAll(async () => {
+      await canvas.shutdown(createMockContext({ tenantId: TENANT }));
+      rmSync(exportRoot, { recursive: true, force: true });
+    });
+
+    it('stages every member column and answers the documented member-count SQL', async () => {
+      const actual = await vi.importActual<typeof import('@cyanheads/mcp-ts-core/canvas')>(
+        '@cyanheads/mcp-ts-core/canvas',
+      );
+      mockSpillover.mockImplementation(actual.spillover);
+      mockCanvasInstance = canvas;
+      const time = calendarDays(210, '2026-11-29');
+      const dec20 = time.indexOf('2026-12-20');
+      const last = time.indexOf('2027-06-04');
+      mockGetFlood.mockResolvedValue(
+        envelope(
+          time,
+          memberColumns(time, (row, m) => {
+            if (row > last) return null;
+            if (row === dec20) return m === 0 ? DEC_20_CONTROL : (DEC_20_MEMBERS[m - 1] ?? null);
+            return 2500 + m;
+          }),
+        ),
+      );
+
+      const flood = await runToolContract(
+        openmeteoGetFloodTool,
+        { ...COLUMBIA, daily_variables: ['river_discharge'], forecast_days: 210, ensemble: true },
+        { context: { tenantId: TENANT } },
+      );
+      const staged = flood.structuredContent as {
+        canvas_id: string;
+        member_count?: number;
+        table_name: string;
+        truncated: boolean;
+      };
+      expect(staged.truncated).toBe(true);
+      expect(staged.canvas_id).toEqual(expect.any(String));
+      expect(staged.member_count).toBe(50);
+
+      const query = await runToolContract(
+        openmeteoDataframeQueryTool,
+        {
+          canvas_id: staged.canvas_id,
+          sql: `SELECT time, list_count(list_filter([*COLUMNS('^river_discharge_member\\d+$')], lambda x: x > 3500)) AS members_over, list_count([*COLUMNS('^river_discharge_member\\d+$')]) AS members_reporting FROM ${staged.table_name} WHERE time IN ('2026-12-20', '2027-06-04', '2027-06-05') ORDER BY time`,
+        },
+        { context: { tenantId: TENANT } },
+      );
+
+      // list_count is BIGINT, which the query tool returns as a decimal string.
+      expect(query.isError).toBeFalsy();
+      expect((query.structuredContent as { rows: unknown[] }).rows).toEqual([
+        { time: '2026-12-20', members_over: '3', members_reporting: '50' },
+        { time: '2027-06-04', members_over: '0', members_reporting: '50' },
+        { time: '2027-06-05', members_over: '0', members_reporting: '0' },
+      ]);
+    });
   });
 });

@@ -19,6 +19,7 @@ import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { coverageGapRecovery, isModelCapable, type OpenMeteoOperation } from './coverage-gap.js';
 import type {
+  Answered,
   ElevationResponse,
   EnsembleEnvelope,
   FloodEnvelope,
@@ -168,11 +169,15 @@ function rateLimitError(text: string): McpError {
 
   let message = `Open-Meteo rate limit reached (HTTP 429). ${RATE_LIMIT_WINDOWS} ${RATE_LIMIT_RETRY}`;
   if (reason) {
-    const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`;
     const next = CONCURRENCY_REASON.test(reason) ? CONCURRENCY_RETRY : RATE_LIMIT_RETRY;
-    message = `Open-Meteo rate limit reached: ${sentence} ${next}`;
+    message = `Open-Meteo rate limit reached: ${asSentence(reason)} ${next}`;
   }
   return rateLimited(message, { reason: 'rate_limited' });
+}
+
+/** An upstream reason closed with a full stop when it carries no ending of its own. */
+function asSentence(reason: string): string {
+  return /[.!?]$/.test(reason) ? reason : `${reason}.`;
 }
 
 /**
@@ -197,11 +202,10 @@ function isConcurrencyLimit(error: unknown): error is McpError {
  * the configured endpoint or a proxy or access layer in front of it, so no change to the
  * arguments clears it.
  *
- * A 429 and a 408 are classified before this. A 414 is left to the checks after it: an
- * over-long request is reachable from the caller's own arguments.
+ * A 429, a 408, and a 414 are classified before this, each by its status alone.
  */
 function isUpstreamRejection(status: number, text: string): boolean {
-  if (status < 400 || status > 499 || status === 414) return false;
+  if (status < 400 || status > 499) return false;
   if (status !== 400) return true;
   try {
     const body: unknown = JSON.parse(text);
@@ -224,6 +228,47 @@ function upstreamRejectedError(status: number): McpError {
   return serviceUnavailable(
     `Open-Meteo answered HTTP ${status} without an input rejection, so the request's arguments did not cause this.`,
     { reason: 'upstream_rejected', status, retryable: false },
+  );
+}
+
+/**
+ * The rejection for HTTP 414. Open-Meteo's nginx front refuses every request target past
+ * its request-line buffer with its own HTML page, on every host, before the request reaches
+ * the API — so the status, not the body, classifies it. The call's own arguments built the
+ * URL, so it is a `ValidationError`, which {@link isRetryable} never admits. `data.reason`
+ * names the `request_too_long` entry the tools that can build such a URL declare. Neither
+ * the URL nor the body is carried: the page names neither, and the URL is never reported.
+ */
+function requestTooLongError(): McpError {
+  return validationError(
+    "Open-Meteo refused the request as too long (HTTP 414): the URL built from this call's arguments is longer than its server accepts.",
+    { reason: 'request_too_long' },
+  );
+}
+
+/**
+ * The operations whose enveloped 400 the service throws rather than hands back. Geocoding
+ * and elevation take no variables, time zones, or dates, so none of the time-series
+ * handlers' classifications fits them, and both handlers would otherwise read the envelope
+ * as data — geocoding as no match, elevation as a missing array.
+ */
+const INPUT_REJECTING_OPERATIONS: ReadonlySet<OpenMeteoOperation> = new Set([
+  'geocode',
+  'elevation',
+]);
+
+/**
+ * The rejection for an enveloped 400 on {@link INPUT_REJECTING_OPERATIONS}, quoting
+ * upstream's reason — the part that says which value it refused. `data.reason` names the
+ * `input_rejected` entry both tools declare.
+ */
+function inputRejectedError(reported: unknown): McpError {
+  const reason = typeof reported === 'string' ? reported.trim() : '';
+  return validationError(
+    reason
+      ? `Open-Meteo rejected the request: ${asSentence(reason)}`
+      : 'Open-Meteo rejected the request with HTTP 400 and gave no reason.',
+    { reason: 'input_rejected' },
   );
 }
 
@@ -274,13 +319,36 @@ function transportError(err: unknown, ctx: Context, phase: 'request' | 'body'): 
   return serviceUnavailable(message, undefined, { cause: err });
 }
 
+/** A parsed response body, and the instant its `Date` header names, when it names one. */
+interface Fetched<T> {
+  readonly answeredAt: Date | undefined;
+  readonly body: T;
+}
+
+/** The instant an HTTP `Date` header names, or `undefined` for none or an unparseable one. */
+function answeredAtOf(response: Response): Date | undefined {
+  const header = response.headers.get('date');
+  if (header === null) return;
+  const answeredAt = new Date(header);
+  return Number.isNaN(answeredAt.getTime()) ? undefined : answeredAt;
+}
+
+/** A time-series body with the instant it was answered at, when the response gave one. */
+function answered<E extends object>({ answeredAt, body }: Fetched<E>): Answered<E> {
+  return answeredAt === undefined ? body : { ...body, answeredAt };
+}
+
 /**
  * One request and the classification of its response. Request URLs never appear in
  * error data or logs: the URL is built on an operator-configured base and reaches only
  * `fetch`, while every error carries the message alone or a field the caller can act
  * on (`status`, `reason`, `retryable`, `retryAttempts`).
  */
-async function openMeteoFetch<T>(url: string, ctx: Context, origin: RequestOrigin): Promise<T> {
+async function openMeteoFetch<T>(
+  url: string,
+  ctx: Context,
+  origin: RequestOrigin,
+): Promise<Fetched<T>> {
   const signal = AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), ctx.signal]);
   let response: Response;
   let text: string;
@@ -306,6 +374,12 @@ async function openMeteoFetch<T>(url: string, ctx: Context, origin: RequestOrigi
   // the body: retried, as a 5xx is, rather than read as a refusal or an input rejection.
   if (response.status === 408) {
     throw serviceUnavailable(`Open-Meteo API returned ${response.status}.`);
+  }
+
+  // An over-long request target — refused with an HTML page the HTML guard would retry.
+  // See requestTooLongError.
+  if (response.status === 414) {
+    throw requestTooLongError();
   }
 
   // Every other 4xx is classified by status too, ahead of the HTML guard that would retry
@@ -340,14 +414,26 @@ async function openMeteoFetch<T>(url: string, ctx: Context, origin: RequestOrigi
     throw serviceUnavailable('Open-Meteo API returned unparseable response.');
   }
 
-  // Open-Meteo error envelope: { "error": true, "reason": "..." }
-  // 5xx envelopes are transient — throw immediately so the retry loop fires.
-  // A 400 envelope carries input-error context that tool handlers need to classify;
-  // return the body so handlers can call ctx.fail() with the correct contract reason.
+  /*
+   * Open-Meteo error envelope: { "error": true, "reason": "..." }. A 5xx envelope is
+   * transient — thrown so the retry loop fires. A 400 envelope is an input rejection: on
+   * geocoding and elevation it is thrown as one (see INPUT_REJECTING_OPERATIONS); on the
+   * time-series endpoints it carries the context their handlers classify — an unknown
+   * name, a zone, a date, too much data — so the body is returned for them to call
+   * ctx.fail() with the right contract reason.
+   */
   const asRecord = body as Record<string, unknown>;
   if (asRecord.error === true && response.status >= 500) {
     const reason = typeof asRecord.reason === 'string' ? asRecord.reason : 'Unknown error';
     throw serviceUnavailable(`Open-Meteo API error: ${reason}`, { status: response.status });
+  }
+
+  if (
+    asRecord.error === true &&
+    response.status === 400 &&
+    INPUT_REJECTING_OPERATIONS.has(origin.operation)
+  ) {
+    throw inputRejectedError(asRecord.reason);
   }
 
   // See NO_DATA_REASON — the envelope half of the out-of-domain regional-model shape.
@@ -359,17 +445,21 @@ async function openMeteoFetch<T>(url: string, ctx: Context, origin: RequestOrigi
     if (response.status >= 500) {
       throw serviceUnavailable(`Open-Meteo API returned ${response.status}.`);
     }
-    // Of the 4xx, only a 400 envelope and a 414 get past isUpstreamRejection. A 414
-    // without an envelope throws as a validation error; an envelope returns for the handler.
+    // Below 500, an enveloped 400 and a 3xx fetch did not follow — one without a Location
+    // header — reach here. The envelope returns for the handler; the redirect throws.
     if (!(asRecord.error === true)) {
       throw validationError(`Open-Meteo API returned ${response.status}.`);
     }
   }
 
-  return body;
+  return { answeredAt: answeredAtOf(response), body };
 }
 
-function withOpenMeteoRetry<T>(url: string, ctx: Context, origin: RequestOrigin): Promise<T> {
+function withOpenMeteoRetry<T>(
+  url: string,
+  ctx: Context,
+  origin: RequestOrigin,
+): Promise<Fetched<T>> {
   let attempts = 0;
   return withRetry(
     async () => {
@@ -440,6 +530,12 @@ export interface ForecastParams {
   /** Variables to return at the current instant, forwarded as the upstream `current`. */
   current?: string[] | undefined;
   daily?: string[] | undefined;
+  /**
+   * Last day of a date range, inclusive. A range (`start_date` + `end_date`) replaces
+   * `forecast_days` + `past_days`: upstream rejects the two windows together, so the
+   * handler sends one set.
+   */
+  end_date?: string | undefined;
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
   /**
@@ -450,6 +546,8 @@ export interface ForecastParams {
   models?: string[] | undefined;
   past_days?: number | undefined;
   precipitation_unit?: string | undefined;
+  /** First day of a date range; see {@link ForecastParams.end_date}. */
+  start_date?: string | undefined;
   temperature_unit?: string | undefined;
   /**
    * Panel tilt for `global_tilted_irradiance` in degrees from horizontal (0–90). Omitted
@@ -550,6 +648,12 @@ export interface EnsembleParams {
 export interface FloodParams {
   daily: string[];
   end_date?: string | undefined;
+  /**
+   * Adds the 50 GloFAS members of `river_discharge` per model as `river_discharge_memberNN`
+   * columns. Sent as `ensemble=true` only when true: `false` leaves the parameter off, the
+   * request every flood call made before members were offered.
+   */
+  ensemble?: boolean | undefined;
   forecast_days?: number | undefined;
   models?: string[] | undefined;
   start_date?: string | undefined;
@@ -579,7 +683,7 @@ export class OpenMeteoService {
    * `country` is an optional ISO 3166-1 alpha-2 code (uppercase) mapped to the upstream
    * `countryCode` filter — narrows matches to that country; omit for a global search.
    */
-  getGeocode(
+  async getGeocode(
     name: string,
     count: number,
     language: string,
@@ -595,40 +699,49 @@ export class OpenMeteoService {
       format: 'json',
     });
     ctx.log.info('Geocoding place', { name, count, language, country });
-    return withOpenMeteoRetry<GeocodingResponse>(url, ctx, { operation: 'geocode' });
+    return (await withOpenMeteoRetry<GeocodingResponse>(url, ctx, { operation: 'geocode' })).body;
   }
 
-  /** Forecast endpoint — hourly/daily for up to 16 days forward, 92 days back. */
-  getForecast(
+  /**
+   * Forecast endpoint — hourly/daily for up to 16 days forward, 92 days back, as
+   * `forecast_days` + `past_days` or a `start_date` + `end_date` range inside that window.
+   * The five time-series methods return {@link Answered} bodies, which carry the instant
+   * their `utc_offset_seconds` was read at.
+   */
+  async getForecast(
     lat: number,
     lon: number,
     params: ForecastParams,
     ctx: Context,
-  ): Promise<WeatherEnvelope> {
+  ): Promise<Answered<WeatherEnvelope>> {
     const { apiBaseUrl } = getServerConfig();
     const url = buildWeatherUrl(`${apiBaseUrl}/v1/forecast`, lat, lon, params);
     ctx.log.info('Fetching forecast', {
       lat,
       lon,
       forecast_days: params.forecast_days,
+      start_date: params.start_date,
+      end_date: params.end_date,
       models: params.models,
     });
-    return withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
-      operation: 'forecast',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return answered(
+      await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
+        operation: 'forecast',
+        coordinate: { latitude: lat, longitude: lon },
+      }),
+    );
   }
 
   /**
    * Historical archive endpoint — date range required. Omitting `models` selects
    * Open-Meteo's Best Match blend (IFS HRES + ERA5 + ERA5-Land), not pure ERA5.
    */
-  getHistorical(
+  async getHistorical(
     lat: number,
     lon: number,
     params: HistoricalParams,
     ctx: Context,
-  ): Promise<WeatherEnvelope> {
+  ): Promise<Answered<WeatherEnvelope>> {
     const { archiveBaseUrl } = getServerConfig();
     const url = buildWeatherUrl(`${archiveBaseUrl}/v1/archive`, lat, lon, params);
     ctx.log.info('Fetching historical', {
@@ -638,19 +751,21 @@ export class OpenMeteoService {
       end: params.end_date,
       models: params.models,
     });
-    return withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
-      operation: 'historical',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return answered(
+      await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
+        operation: 'historical',
+        coordinate: { latitude: lat, longitude: lon },
+      }),
+    );
   }
 
   /** Marine endpoint — wave, swell, ocean variables; forecast window or archive range. */
-  getMarine(
+  async getMarine(
     lat: number,
     lon: number,
     params: MarineParams,
     ctx: Context,
-  ): Promise<WeatherEnvelope> {
+  ): Promise<Answered<WeatherEnvelope>> {
     const { marineBaseUrl } = getServerConfig();
     const url = buildWeatherUrl(`${marineBaseUrl}/v1/marine`, lat, lon, params);
     ctx.log.info('Fetching marine data', {
@@ -662,20 +777,22 @@ export class OpenMeteoService {
       end_date: params.end_date,
       models: params.models,
     });
-    return withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
-      operation: 'marine',
-      coordinate: { latitude: lat, longitude: lon },
-      models: params.models,
-    });
+    return answered(
+      await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
+        operation: 'marine',
+        coordinate: { latitude: lat, longitude: lon },
+        models: params.models,
+      }),
+    );
   }
 
   /** CAMS Air Quality endpoint — forecast window or archive range. */
-  getAirQuality(
+  async getAirQuality(
     lat: number,
     lon: number,
     params: AirQualityParams,
     ctx: Context,
-  ): Promise<WeatherEnvelope> {
+  ): Promise<Answered<WeatherEnvelope>> {
     const { airQualityBaseUrl } = getServerConfig();
     const url = buildWeatherUrl(`${airQualityBaseUrl}/v1/air-quality`, lat, lon, params);
     ctx.log.info('Fetching air quality', {
@@ -686,19 +803,21 @@ export class OpenMeteoService {
       start_date: params.start_date,
       end_date: params.end_date,
     });
-    return withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
-      operation: 'air-quality',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return answered(
+      await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
+        operation: 'air-quality',
+        coordinate: { latitude: lat, longitude: lon },
+      }),
+    );
   }
 
   /** Ensemble forecast endpoint — per-member hourly/daily time series up to 35 days. */
-  getEnsemble(
+  async getEnsemble(
     lat: number,
     lon: number,
     params: EnsembleParams,
     ctx: Context,
-  ): Promise<EnsembleEnvelope> {
+  ): Promise<Answered<EnsembleEnvelope>> {
     const { ensembleBaseUrl } = getServerConfig();
     const url = openMeteoUrl(`${ensembleBaseUrl}/v1/ensemble`, {
       latitude: lat,
@@ -723,23 +842,31 @@ export class OpenMeteoService {
       models: params.models,
       forecast_days: params.forecast_days,
     });
-    return withOpenMeteoRetry<EnsembleEnvelope>(url, ctx, {
-      operation: 'ensemble',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return answered(
+      await withOpenMeteoRetry<EnsembleEnvelope>(url, ctx, {
+        operation: 'ensemble',
+        coordinate: { latitude: lat, longitude: lon },
+      }),
+    );
   }
 
   /**
    * GloFAS Flood endpoint — daily river discharge. An omitted `models` reads upstream's
    * `seamless_v4`; with 2+ models every daily column comes back suffixed with the model name.
    */
-  getFlood(lat: number, lon: number, params: FloodParams, ctx: Context): Promise<FloodEnvelope> {
+  async getFlood(
+    lat: number,
+    lon: number,
+    params: FloodParams,
+    ctx: Context,
+  ): Promise<FloodEnvelope> {
     const { floodBaseUrl } = getServerConfig();
     const url = openMeteoUrl(`${floodBaseUrl}/v1/flood`, {
       latitude: lat,
       longitude: lon,
       daily: params.daily,
       models: params.models,
+      ensemble: params.ensemble ? 'true' : undefined,
       forecast_days: params.forecast_days,
       start_date: params.start_date,
       end_date: params.end_date,
@@ -750,14 +877,17 @@ export class OpenMeteoService {
       lat,
       lon,
       models: params.models,
+      ensemble: params.ensemble,
       forecast_days: params.forecast_days,
       start_date: params.start_date,
       end_date: params.end_date,
     });
-    return withOpenMeteoRetry<FloodEnvelope>(url, ctx, {
-      operation: 'flood',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return (
+      await withOpenMeteoRetry<FloodEnvelope>(url, ctx, {
+        operation: 'flood',
+        coordinate: { latitude: lat, longitude: lon },
+      })
+    ).body;
   }
 
   /**
@@ -766,7 +896,7 @@ export class OpenMeteoService {
    * (e.g. temperature_2m_max_CMCC_CM2_VHR4); a single or omitted model returns
    * unsuffixed columns. Daily-only — the API has no hourly resolution.
    */
-  getClimate(
+  async getClimate(
     lat: number,
     lon: number,
     params: ClimateParams,
@@ -794,10 +924,12 @@ export class OpenMeteoService {
       end: params.end_date,
       models: params.models,
     });
-    return withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
-      operation: 'climate',
-      coordinate: { latitude: lat, longitude: lon },
-    });
+    return (
+      await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
+        operation: 'climate',
+        coordinate: { latitude: lat, longitude: lon },
+      })
+    ).body;
   }
 
   /**
@@ -805,7 +937,7 @@ export class OpenMeteoService {
    * DEM has no value for comes back `null`. Longitude 180 is sent as -180: the same
    * meridian, which the DEM answers where it has no value at 180.
    */
-  getElevation(
+  async getElevation(
     latitudes: number[],
     longitudes: number[],
     ctx: Context,
@@ -816,7 +948,7 @@ export class OpenMeteoService {
       longitude: longitudes.map((lon) => String(lon === 180 ? -180 : lon)),
     });
     ctx.log.info('Fetching elevation', { count: latitudes.length });
-    return withOpenMeteoRetry<ElevationResponse>(url, ctx, { operation: 'elevation' });
+    return (await withOpenMeteoRetry<ElevationResponse>(url, ctx, { operation: 'elevation' })).body;
   }
 }
 
@@ -865,6 +997,11 @@ type QueryValue = string | number | string[] | undefined;
  * what is an empty field. A schema that admits an empty string (a form-based client
  * sending a blank field) therefore has to reach the wire as an absent parameter, not an
  * empty one.
+ *
+ * A string `encodeURIComponent` cannot encode — one holding a lone UTF-16 surrogate, which
+ * a JSON string escape such as `"\ud800"` delivers — throws a `ValidationError` naming the
+ * tool input it came from, before any request is sent. Replacing the surrogate with U+FFFD
+ * would send a value the caller never wrote.
  */
 function openMeteoUrl(base: string, params: Record<string, QueryValue>): string {
   const parts: string[] = [];
@@ -872,12 +1009,34 @@ function openMeteoUrl(base: string, params: Record<string, QueryValue>): string 
     if (value === undefined || value === '') continue;
     if (Array.isArray(value)) {
       if (value.length === 0) continue;
-      parts.push(`${key}=${value.map(encodeURIComponent).join(',')}`);
+      parts.push(`${key}=${value.map((element) => encodeValue(key, element)).join(',')}`);
     } else {
-      parts.push(`${key}=${encodeURIComponent(value)}`);
+      parts.push(`${key}=${encodeValue(key, value)}`);
     }
   }
   return `${base}?${parts.join('&')}`;
+}
+
+/**
+ * The tool input an upstream list parameter is filled from, where the two names differ —
+ * every time-series tool takes `hourly_variables` for `hourly`, and so on. Every other
+ * parameter a caller's text can reach (`name`, `language`, `timezone`, `models`) keeps
+ * its tool input's name.
+ */
+const INPUT_FIELD: Readonly<Record<string, string>> = {
+  current: 'current_variables',
+  daily: 'daily_variables',
+  hourly: 'hourly_variables',
+};
+
+/** One scalar or list element of {@link openMeteoUrl}, percent-encoded. */
+function encodeValue(key: string, value: string | number): string {
+  if (typeof value === 'string' && !value.isWellFormed()) {
+    throw validationError(
+      `${INPUT_FIELD[key] ?? key} contains a lone UTF-16 surrogate (half of a surrogate pair), which cannot be sent in a request URL. Remove it, or send the whole character.`,
+    );
+  }
+  return encodeURIComponent(value);
 }
 
 /**

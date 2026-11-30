@@ -5,9 +5,10 @@
  * `seamless_v4`, which stitches `consolidated_v4` reanalysis to `forecast_v4` run data at
  * a fixed switch date, so a date range is reanalysis only up to that date; a `models`
  * selection pins the source. Coordinate-based — discharge comes from the GloFAS 0.05° grid
- * cell nearest the point, which is not reliably the cell on the river intended. Wide ranges spill to
- * DataCanvas when canvas is enabled, and return a bounded preview with truncated: true when
- * it is not.
+ * cell nearest the point, which is not reliably the cell on the river intended. `ensemble`
+ * adds the 50 GloFAS members of river_discharge per model, counted into `member_count` by
+ * the reader `openmeteo_get_ensemble` uses. Wide ranges spill to DataCanvas when canvas is
+ * enabled, and return a bounded preview with truncated: true when it is not.
  * @module mcp-server/tools/definitions/get-flood
  */
 
@@ -18,6 +19,7 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { countMembers, describeModelColumns, membersByModel } from '../member-columns.js';
 import {
   DEFAULT_FLOOD_MODEL,
   FLOOD_CONSOLIDATED_END_DATE,
@@ -29,6 +31,7 @@ import {
 import { cleanNames, nameList } from '../name-input.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
+  byEnsembleVariable,
   composeNotice,
   describeCoverageGaps,
   findCoverageGaps,
@@ -59,6 +62,7 @@ import {
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -73,15 +77,42 @@ import { undefinedUnitColumns } from '../variable-cadence.js';
  */
 const PAYLOAD_NARROWING = 'a shorter start_date–end_date range, or fewer daily_variables';
 
+/**
+ * {@link PAYLOAD_NARROWING} for the call: the levers of a response or request that carries
+ * ensemble members, whose 50 columns per model beside river_discharge make the days and
+ * the members what sizes it, not the statistics; otherwise the plain levers, with fewer
+ * models wherever several were sent.
+ */
+function payloadNarrowing(models: readonly string[] | undefined, members: boolean): string {
+  if (!members) return narrowingWithModels(PAYLOAD_NARROWING, models);
+  const fewerModels = models && models.length > 1 ? 'fewer models, ' : '';
+  return `fewer forecast_days or a shorter start_date–end_date range, ${fewerModels}or ensemble: false`;
+}
+
 /** The variable half of the `invalid_variable` recovery; see {@link variableOrModelRecovery}. */
 const VARIABLE_RECOVERY =
-  'Valid variables: river_discharge, river_discharge_mean, river_discharge_min, river_discharge_max, river_discharge_median, river_discharge_p25, river_discharge_p75.';
+  'Valid variables: river_discharge, river_discharge_mean, river_discharge_min, river_discharge_max, river_discharge_median, river_discharge_p25, river_discharge_p75. A member column such as river_discharge_member01 is not requested by name: set ensemble: true to get river_discharge_member01 … river_discharge_member50 beside river_discharge.';
 
 /** Where the statistics carry spread and where they only repeat river_discharge. */
 const STATISTICS_SPANS = `on forecast-run days — the forecast_days outlook, and date-range days from ${FLOOD_SEAMLESS_SWITCH_DATE} under seamless_v4 or forecast_v4. On reanalysis days (seamless_v4 before ${FLOOD_SEAMLESS_SWITCH_DATE}, consolidated_v4 through ${FLOOD_CONSOLIDATED_END_DATE}) they repeat river_discharge and are not uncertainty estimates`;
 
+/** The one variable GloFAS fans out into `_memberNN` columns under `ensemble: true`. */
+const MEMBER_VARIABLE = 'river_discharge';
+
+/** Said when {@link MEMBER_VARIABLE} was added to a request that left it out. */
+const MEMBER_VARIABLE_ADDED = `${MEMBER_VARIABLE} was added to daily_variables: GloFAS fans ensemble members out from ${MEMBER_VARIABLE} alone (${MEMBER_VARIABLE}_member01 … ${MEMBER_VARIABLE}_member50), never from its statistics, and ${MEMBER_VARIABLE} is their control run.`;
+
+/**
+ * What the members of a date range hold, measured upstream: no outlook spread before the
+ * current run. Reanalysis days carry no members at all — every member column is null
+ * while river_discharge has values, which the coverage analysis groups away — and past
+ * forecast-run days carry each run's first lead day, within about 1% of river_discharge.
+ * Static, like {@link STATISTICS_SPANS}: no date arithmetic against today.
+ */
+const RANGE_MEMBERS_NOTICE = `A date range with ensemble: true carries outlook spread only on the days of the current GloFAS run, the days forecast_days returns. On earlier days the members carry none: they are null on reanalysis days (seamless_v4 before ${FLOOD_SEAMLESS_SWITCH_DATE}, consolidated_v4 through ${FLOOD_CONSOLIDATED_END_DATE}) and track river_discharge closely on past forecast-run days, so they give no exceedance odds there.`;
+
 export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
-  description: `GloFAS (Global Flood Awareness System) daily river discharge (m³/s) from the GloFAS 0.05° grid cell nearest the given coordinates — no river ID needed. The response's latitude and longitude name that cell. It is not reliably on the river intended: a point near a confluence, a pair of parallel channels, or a bank can resolve to a cell with little flow. When the value is far below what the named river carries, step the coordinate 0.05° across the channel and compare the values. One mode per call: forecast_days for the outlook, or start_date and end_date together for a date range. A date range accepts dates from 1984-01-01, but GloFAS discharge begins ${FLOOD_DISCHARGE_START_DATE} — every model returns null before it. The two modes are mutually exclusive, and a date range needs both ends — a lone start_date or end_date is rejected. forecast_days accepts up to 210, but the current GloFAS run sets how far the data reaches (about six months ahead); later days come back null and the notice names where the data ends. What a date range holds depends on the model. Omitting models reads seamless_v4: consolidated_v4 reanalysis before ${FLOOD_SEAMLESS_SWITCH_DATE}, then forecast-run discharge from ${FLOOD_SEAMLESS_SWITCH_DATE} on, so a range crossing that date changes source mid-series. Set models to pin a source: ${FLOOD_MODEL_LIST}. consolidated_v4 is the only way to read reanalysis for ${FLOOD_SEAMLESS_SWITCH_DATE} through ${FLOOD_CONSOLIDATED_END_DATE}. With 2+ models every daily column is suffixed with the model name (river_discharge_consolidated_v4). Available daily variables: "river_discharge" (the daily discharge value; the mean across ensemble members is "river_discharge_mean"), and the ensemble statistics "river_discharge_mean", "river_discharge_median", "river_discharge_min", "river_discharge_max", "river_discharge_p25" (25th percentile), and "river_discharge_p75" (75th percentile). The statistics carry spread across ensemble members ${STATISTICS_SPANS}. Returns null for coordinates far from any river or in areas without GloFAS coverage. A wide date range produces thousands of daily records and spills to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. With canvas disabled it returns a bounded preview instead.`,
+  description: `GloFAS (Global Flood Awareness System) daily river discharge (m³/s) from the GloFAS 0.05° grid cell nearest the given coordinates — no river ID needed. The response's latitude and longitude name that cell. It is not reliably on the river intended: a point near a confluence, a pair of parallel channels, or a bank can resolve to a cell with little flow. When the value is far below what the named river carries, step the coordinate 0.05° across the channel and compare the values. One mode per call: forecast_days for the outlook, or start_date and end_date together for a date range. A date range accepts dates from 1984-01-01, but GloFAS discharge begins ${FLOOD_DISCHARGE_START_DATE} — every model returns null before it. The two modes are mutually exclusive, and a date range needs both ends — a lone start_date or end_date is rejected. forecast_days accepts up to 210, but the current GloFAS run sets how far the data reaches (about six months ahead); later days come back null and the notice names where the data ends. What a date range holds depends on the model. Omitting models reads seamless_v4: consolidated_v4 reanalysis before ${FLOOD_SEAMLESS_SWITCH_DATE}, then forecast-run discharge from ${FLOOD_SEAMLESS_SWITCH_DATE} on, so a range crossing that date changes source mid-series. Set models to pin a source: ${FLOOD_MODEL_LIST}. consolidated_v4 is the only way to read reanalysis for ${FLOOD_SEAMLESS_SWITCH_DATE} through ${FLOOD_CONSOLIDATED_END_DATE}. With 2+ models every daily column is suffixed with the model name (river_discharge_consolidated_v4). Available daily variables: "river_discharge" (the daily discharge value; the mean across ensemble members is "river_discharge_mean"), and the ensemble statistics "river_discharge_mean", "river_discharge_median", "river_discharge_min", "river_discharge_max", "river_discharge_p25" (25th percentile), and "river_discharge_p75" (75th percentile). The statistics carry spread across ensemble members ${STATISTICS_SPANS}. For the odds of crossing a threshold the fixed statistics cannot answer, set ensemble: true: every model then also returns its 50 members as river_discharge_member01 … river_discharge_member50 beside river_discharge, their control run, and member_count gives the total. Members carry outlook spread only on the days of the current GloFAS run, so read them with forecast_days. Returns null for coordinates far from any river or in areas without GloFAS coverage. A wide date range produces thousands of daily records and spills to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. With canvas disabled it returns a bounded preview instead.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -142,7 +173,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Open-Meteo refused the request as asking for too much data in one call.',
-      recovery: `Narrow the request and retry: ${PAYLOAD_NARROWING}, or fewer models when several were requested. Every requested name is valid and the dates are in range — the size of the request is what was rejected.`,
+      recovery: `Narrow the request and retry: ${PAYLOAD_NARROWING}, or fewer models when several were requested; with ensemble: true, fewer forecast_days or ensemble: false. Every requested name is valid and the dates are in range — the size of the request is what was rejected.`,
       retryable: false,
     },
     coverageGapContract('flood'),
@@ -150,6 +181,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    REQUEST_TOO_LONG_ERROR,
   ],
 
   // Open-Meteo's own parameter name for the variable list.
@@ -171,7 +203,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
         'Longitude in decimal degrees. With latitude it selects the nearest GloFAS 0.05° grid cell, which is not reliably on the river intended.',
       ),
     daily_variables: nameList(20).describe(
-      `Daily discharge variables to fetch (e.g., ["river_discharge", "river_discharge_p25", "river_discharge_p75", "river_discharge_min", "river_discharge_max"]). Required. river_discharge is the daily discharge value; the _mean, _median, _min, _max, _p25, and _p75 statistics span the ensemble members ${STATISTICS_SPANS}.`,
+      `Daily discharge variables to fetch (e.g., ["river_discharge", "river_discharge_p25", "river_discharge_p75", "river_discharge_min", "river_discharge_max"]). Required. river_discharge is the daily discharge value; the _mean, _median, _min, _max, _p25, and _p75 statistics span the ensemble members ${STATISTICS_SPANS}. Member columns are not named here — set ensemble: true.`,
     ),
     forecast_days: z
       .number()
@@ -192,6 +224,12 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     models: nameList(6).describe(
       `GloFAS models to read from: ${FLOOD_MODEL_LIST}. Omit to use Open-Meteo's seamless_v4 default. With 2+ models each daily column and unit key is suffixed with the model name (river_discharge_consolidated_v4); one model keeps plain names. A model with no data for the requested days answers with null values rather than an error, and the notice names those columns. A name outside this list (the GloFAS v3 selectors included) is sent upstream rather than rejected here.`,
     ),
+    ensemble: z
+      .boolean()
+      .default(false)
+      .describe(
+        `Also return the GloFAS ensemble members: 50 per model, as ${MEMBER_VARIABLE}_member01 … ${MEMBER_VARIABLE}_member50 (river_discharge_member01_forecast_v4 with 2+ models) beside ${MEMBER_VARIABLE}, their control run — river_discharge_mean averages the control run and the members. Use them for the odds of an arbitrary discharge threshold, which the fixed statistics cannot answer: count the members above it per day. Only ${MEMBER_VARIABLE} fans out, so it is added to daily_variables when missing, and the notice says so. Members carry outlook spread only on the days of the current GloFAS run (the forecast_days outlook); on earlier days of a date range they are null on reanalysis days and track ${MEMBER_VARIABLE} closely on past forecast-run days. Wide member pulls spill to a DataCanvas, where openmeteo_dataframe_query counts members per row. Default false.`,
+      ),
     timezone: z.string().default('auto').describe('IANA timezone or "auto". Default "auto".'),
     canvas_id: CanvasIdSchema.optional().describe(
       'DataCanvas token for wide date-range queries. When a result is too large to return inline — driven by total payload size, so a multi-variable pull can spill at any row count — it spills to this canvas: pass the returned token to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it. Omit to create a fresh canvas.',
@@ -212,6 +250,12 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .describe(
         `GloFAS models requested — echoes the models parameter. Absent when models was omitted, which means the data came from seamless_v4: consolidated_v4 reanalysis before ${FLOOD_SEAMLESS_SWITCH_DATE}, forecast_v4 runs from ${FLOOD_SEAMLESS_SWITCH_DATE} on.`,
       ),
+    member_count: z
+      .number()
+      .optional()
+      .describe(
+        `Number of distinct ensemble members in the response, counted from the _memberNN in the column names — 50 per model, summed across models, with the notice giving each model its own count when several answered. The ${MEMBER_VARIABLE} control run is not counted, and a member column counts whether or not it carries values. Present only when ensemble was true and the response carried member columns.`,
+      ),
     record_count: z
       .number()
       .describe(
@@ -220,7 +264,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     daily: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable containing discharge in m³/s — per model, suffixed with the model name (river_discharge_consolidated_v4), when 2+ models were requested — or null for coordinates outside GloFAS coverage and days the selected model does not serve. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable containing discharge in m³/s — per model, suffixed with the model name (river_discharge_consolidated_v4), when 2+ models were requested — or null for coordinates outside GloFAS coverage and days the selected model does not serve. With ensemble: true, also river_discharge_member01 … river_discharge_member50 per model. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     daily_units: z
       .record(z.string(), z.string())
@@ -252,21 +296,29 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .string()
       .optional()
       .describe(
-        `Everything this response needs to say beyond the data, composed into one advisory: columns GloFAS returned with the unit "undefined" (a name it parsed but does not serve); recognized columns that come back null for requested days — days before GloFAS discharge begins on ${FLOOD_DISCHARGE_START_DATE}, days outside the selected model's span, or a cell GloFAS carries no discharge for — with the dates that do carry values; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.`,
+        `Everything this response needs to say beyond the data, composed into one advisory: with ensemble: true, how the member columns of several models are named and how many members each returned, ${MEMBER_VARIABLE} when it was added to daily_variables for its members, and, on a date range, that the members carry no outlook spread before the current GloFAS run; columns GloFAS returned with the unit "undefined" (a name it parsed but does not serve); recognized columns that come back null for requested days — days before GloFAS discharge begins on ${FLOOD_DISCHARGE_START_DATE}, days outside the selected model's span, or a cell GloFAS carries no discharge for — with the dates that do carry values; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.`,
       ),
   },
 
   enrichmentTrailer: { notice: { render: renderNotice } },
 
   async handler(input, ctx) {
-    const dailyVariables = cleanNames(input.daily_variables);
+    const requested = cleanNames(input.daily_variables);
     const models = cleanNames(input.models);
-    if (!dailyVariables) {
+    if (!requested) {
       throw ctx.fail(
         'no_variables_requested',
         'Provide daily_variables with at least one discharge variable — blank or whitespace-only entries do not count.',
       );
     }
+
+    /*
+     * GloFAS fans members out from river_discharge alone: ensemble=true beside the
+     * statistics only returns no member column at all. A member request has one reading,
+     * so the variable is added rather than the call refused, and the notice says so.
+     */
+    const addsMemberVariable = input.ensemble && !requested.includes(MEMBER_VARIABLE);
+    const dailyVariables = addsMemberVariable ? [...requested, MEMBER_VARIABLE] : requested;
 
     /**
      * GloFAS takes the forecast window or a historical range, never both, and rejects
@@ -325,6 +377,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       {
         daily: dailyVariables,
         models,
+        ensemble: input.ensemble,
         forecast_days: input.forecast_days,
         start_date: input.start_date,
         end_date: input.end_date,
@@ -347,7 +400,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       if (isRequestTooLargeReason(reason)) {
         throw ctx.fail(
           'request_too_large',
-          frameRequestTooLargeMessage(reason, narrowingWithModels(PAYLOAD_NARROWING, models)),
+          frameRequestTooLargeMessage(reason, payloadNarrowing(models, input.ensemble)),
         );
       }
       if (isDateOutOfRangeReason(reason)) {
@@ -389,6 +442,19 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     const notice = composeNotice(ctx);
 
     /*
+     * Members, counted from the column names as openmeteo_get_ensemble counts them: the
+     * envelope carries no member metadata, and with several models every column ends in
+     * its model's name, which the shared reader strips before counting. Only an ensemble
+     * call is read — a multi-model response without members would otherwise report each
+     * model with zero.
+     */
+    const members = input.ensemble ? membersByModel(models ?? [], data.daily) : undefined;
+    const memberCount = members && countMembers(members);
+    if (members) notice.add(describeModelColumns(members, [MEMBER_VARIABLE]));
+    if (addsMemberVariable) notice.add(MEMBER_VARIABLE_ADDED);
+    if (input.ensemble && input.start_date) notice.add(RANGE_MEMBERS_NOTICE);
+
+    /*
      * Backstop for a name GloFAS parses but does not serve: it shares the forecast
      * API's variable parser, so a weather name such as precipitation_sum comes back as
      * HTTP 200 with an all-null column whose unit is the literal string "undefined".
@@ -411,8 +477,18 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
      * entirely. GloFAS never drops a requested model — one with nothing for the window
      * still returns its suffixed column, null — so the per-column gap names it, and no
      * dropped-model notice is needed here.
+     *
+     * Member columns group back to river_discharge, per model, and are judged with it: a
+     * run's horizon is named once rather than once per member, and members that are null
+     * where river_discharge carries values — every reanalysis day — are no gap at all.
+     * Columns without a member token group as themselves, so a call without ensemble is
+     * analysed exactly as before.
      */
-    notice.add(describeCoverageGaps(findCoverageGaps('daily', data.daily, rawDailyUnits)));
+    notice.add(
+      describeCoverageGaps(
+        findCoverageGaps('daily', data.daily, rawDailyUnits, byEnsembleVariable),
+      ),
+    );
     notice.add(
       unitsTrimmedNotice(omittedUnits, narrowingWithModels('fewer daily_variables', models)),
     );
@@ -432,6 +508,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
           longitude: data.longitude,
           timezone: data.timezone,
           models,
+          member_count: memberCount,
           record_count: handle.rowCount,
           /*
            * The canvas preview budget, since every row is staged: the leading rows, starting
@@ -457,12 +534,13 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
        * omitted rows are behind no canvas at all. The notice trailer carries it into
        * content[] as well, so format() renders only the short line.
        */
-      notice.add(noCanvasNotice(narrowingWithModels(PAYLOAD_NARROWING, models)));
+      notice.add(noCanvasNotice(payloadNarrowing(models, memberCount !== undefined)));
       return {
         latitude: data.latitude,
         longitude: data.longitude,
         timezone: data.timezone,
         models,
+        member_count: memberCount,
         record_count: dailyRecords.length,
         daily: boundedPreview(dailyRecords, rowBudget),
         daily_units: dailyUnits,
@@ -477,6 +555,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       longitude: data.longitude,
       timezone: data.timezone,
       models,
+      member_count: memberCount,
       record_count: dailyRecords.length,
       daily: dailyRecords,
       daily_units: dailyUnits,
@@ -487,13 +566,16 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
   },
 
   format: (result) => {
+    const modelLine = result.models
+      ? `**${result.models.length > 1 ? 'Models' : 'Model'}:** ${result.models.join(', ')}`
+      : `**Model:** ${DEFAULT_FLOOD_MODEL.name} (${DEFAULT_FLOOD_MODEL.note})`;
     const lines = [
       '## GloFAS river discharge',
       // The response carries no mode, and a seamless_v4 date range is itself mixed
       // provenance, so the model line — not the heading — says where the data came from.
-      result.models
-        ? `**${result.models.length > 1 ? 'Models' : 'Model'}:** ${result.models.join(', ')}`
-        : `**Model:** ${DEFAULT_FLOOD_MODEL.name} (${DEFAULT_FLOOD_MODEL.note})`,
+      result.member_count === undefined
+        ? modelLine
+        : `${modelLine} | **Members:** ${result.member_count}`,
       `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone}`,
       `**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
     ];
@@ -501,7 +583,9 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     if (result.truncated && result.canvas_id) {
       lines.push(`\n${canvasPointerLine(result.canvas_id, result.table_name ?? '')}`);
     } else if (result.truncated) {
-      lines.push(`\n${noCanvasLine(narrowingWithModels(PAYLOAD_NARROWING, result.models))}`);
+      lines.push(
+        `\n${noCanvasLine(payloadNarrowing(result.models, result.member_count !== undefined))}`,
+      );
     }
 
     if (result.daily_units) lines.push('', `**Daily units:** ${formatUnits(result.daily_units)}`);

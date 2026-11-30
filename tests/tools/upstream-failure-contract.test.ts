@@ -1,11 +1,13 @@
 /**
  * @fileoverview Wire-level contract for the Open-Meteo failures other than HTTP 429: a
  * coordinate the requested dataset does not cover (`coverage_gap`), a 4xx that is not an
- * input rejection (`upstream_rejected`), and a retry ladder that runs out on an outage
- * (`upstream_unavailable`) or on the per-attempt timeout (`upstream_timeout`). Runs each
- * tool through `runToolContract` over the real service
- * with only `fetch` stubbed, so the service's classification, its `data.reason`, and
- * the handler boundary's fill of the declared `recovery` are all under test together.
+ * input rejection (`upstream_rejected`), an over-long request (`request_too_long`), an
+ * enveloped 400 on geocoding or elevation (`input_rejected`), a value the request URL
+ * cannot carry, and a retry ladder that runs out on an outage (`upstream_unavailable`) or
+ * on the per-attempt timeout (`upstream_timeout`). Runs each tool through
+ * `runToolContract` over the real service with only `fetch` stubbed, so the service's
+ * classification, its `data.reason`, and the handler boundary's fill of the declared
+ * `recovery` are all under test together.
  * @module tests/tools/upstream-failure-contract.test
  */
 
@@ -367,6 +369,204 @@ describe('upstream failure contracts (#77)', () => {
         expect(text).not.toContain('Upstream:');
         for (const marker of URL_MARKERS) expect(JSON.stringify(result)).not.toContain(marker);
         expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  describe('request_too_long (#105)', () => {
+    /** nginx's 414 page, verbatim from every Open-Meteo host. */
+    const NGINX_414_PAGE =
+      '<html>\r\n<head><title>414 Request-URI Too Large</title></head>\r\n<body>\r\n<center><h1>414 Request-URI Too Large</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>';
+    const TOO_LONG_MESSAGE =
+      "Open-Meteo refused the request as too long (HTTP 414): the URL built from this call's arguments is longer than its server accepts.";
+    /** Every upstream-calling tool but elevation, which sends only bounded numbers. */
+    const DECLARING = UPSTREAM_CALLS.filter(
+      ({ tool }) => tool !== definitions.openmeteoGetElevationTool,
+    );
+
+    it('is declared on exactly the eight tools that can build an over-long URL', () => {
+      const declaring = Object.values(definitions)
+        .filter((definition) => entryFor(definition as AnyDefinition, 'request_too_long'))
+        .map((definition) => definition.name)
+        .sort();
+      expect(declaring).toEqual(DECLARING.map(({ tool }) => tool.name).sort());
+    });
+
+    it.each(DECLARING)(
+      '$tool.name declares it as a service-thrown, non-retryable ValidationError whose recovery names its own text inputs',
+      ({ tool }) => {
+        const entry = entryFor(tool as AnyDefinition, 'request_too_long');
+        expect(entry).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          thrownBy: 'service',
+          retryable: false,
+        });
+        const recovery = entry?.recovery ?? '';
+        // A 414 says nothing about whether the names are valid, and the same call fails again.
+        expect(recovery).not.toMatch(/\bvalid\b/i);
+        expect(recovery).toContain('the same arguments are refused the same way');
+        if (tool === definitions.openmeteoSearchLocationsTool) {
+          expect(recovery).toContain('language');
+          expect(recovery).not.toMatch(/timezone|list/);
+        } else {
+          expect(recovery).toContain('timezone');
+          expect(recovery).toContain('fewer names in each list');
+          expect(recovery).not.toContain('language');
+        }
+      },
+    );
+
+    it.each(DECLARING)(
+      '$tool.name answers an HTTP 414 with request_too_long and its recovery, after one request',
+      async ({ tool, input }) => {
+        fetchMock.mockImplementation(() =>
+          Promise.resolve(new Response(NGINX_414_PAGE, { status: 414 })),
+        );
+        const recovery = entryFor(tool as AnyDefinition, 'request_too_long')?.recovery;
+
+        const { result, error, text } = await failedCall(
+          runToolContract(tool as AnyDefinition, input as AnyInput),
+        );
+
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.message).toBe(TOO_LONG_MESSAGE);
+        expect(error.data).toEqual({
+          reason: 'request_too_long',
+          retryable: false,
+          recovery: { hint: recovery },
+        });
+        expect(text).toContain(`Recovery: ${recovery}`);
+        expect(text).toMatch(/\(reason request_too_long · not retryable[^)]*\)$/);
+        // Neither the request URL nor the response body reaches the caller.
+        for (const marker of [...URL_MARKERS, 'nginx', 'Request-URI']) {
+          expect(JSON.stringify(result)).not.toContain(marker);
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  describe('input_rejected (#107)', () => {
+    const SEARCH = definitions.openmeteoSearchLocationsTool;
+    const ELEVATION = definitions.openmeteoGetElevationTool;
+    const DECLARING = UPSTREAM_CALLS.filter(({ tool }) => tool === SEARCH || tool === ELEVATION);
+
+    it('is declared on exactly the geocoding and elevation tools', () => {
+      const declaring = Object.values(definitions)
+        .filter((definition) => entryFor(definition as AnyDefinition, 'input_rejected'))
+        .map((definition) => definition.name)
+        .sort();
+      expect(declaring).toEqual([ELEVATION.name, SEARCH.name].sort());
+    });
+
+    it.each(DECLARING)(
+      '$tool.name declares it as a service-thrown, non-retryable ValidationError',
+      ({ tool }) => {
+        expect(entryFor(tool as AnyDefinition, 'input_rejected')).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          thrownBy: 'service',
+          retryable: false,
+        });
+      },
+    );
+
+    it.each(
+      DECLARING.flatMap((call) => [
+        {
+          ...call,
+          body: '{"error":true,"reason":"Invalid value for parameter"}',
+          message: 'Open-Meteo rejected the request: Invalid value for parameter.',
+        },
+        {
+          ...call,
+          body: '{"error":true}',
+          message: 'Open-Meteo rejected the request with HTTP 400 and gave no reason.',
+        },
+      ]),
+    )(
+      '$tool.name answers the 400 envelope $body with input_rejected and its recovery, after one request',
+      async ({ tool, input, body, message }) => {
+        fetchMock.mockImplementation(() => Promise.resolve(new Response(body, { status: 400 })));
+        const recovery = entryFor(tool as AnyDefinition, 'input_rejected')?.recovery;
+
+        const { result, error, text } = await failedCall(
+          runToolContract(tool as AnyDefinition, input as AnyInput),
+        );
+
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.message).toBe(message);
+        expect(error.data).toEqual({
+          reason: 'input_rejected',
+          retryable: false,
+          recovery: { hint: recovery },
+        });
+        expect(text).toContain(`Recovery: ${recovery}`);
+        expect(text).toMatch(/\(reason input_rejected · not retryable[^)]*\)$/);
+        for (const marker of URL_MARKERS) expect(JSON.stringify(result)).not.toContain(marker);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('sends a native-script name once, without the script-inferred retry', async () => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(
+          new Response('{"error":true,"reason":"Invalid value for parameter"}', { status: 400 }),
+        ),
+      );
+
+      const { error } = await failedCall(
+        runToolContract(SEARCH as AnyDefinition, { name: '東京' } as AnyInput),
+      );
+
+      expect(error.data?.reason).toBe('input_rejected');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('a lone UTF-16 surrogate in a text input', () => {
+    const LONE = 'temperature_2m\ud800';
+    const message = (field: string) =>
+      `${field} contains a lone UTF-16 surrogate (half of a surrogate pair), which cannot be sent in a request URL. Remove it, or send the whole character.`;
+    const base = (tool: AnyDefinition) =>
+      UPSTREAM_CALLS.find((call) => call.tool === tool)?.input as Record<string, unknown>;
+    const d = definitions;
+
+    type Case = { tool: AnyDefinition; field: string; value: unknown };
+
+    /** Every caller-written text input of every upstream-calling tool, one case each. */
+    const CASES: Case[] = [
+      { tool: d.openmeteoSearchLocationsTool, field: 'name', value: LONE },
+      { tool: d.openmeteoSearchLocationsTool, field: 'language', value: LONE },
+      ...(
+        [
+          [d.openmeteoGetForecastTool, ['current', 'hourly', 'daily'], 'list'],
+          [d.openmeteoGetHistoricalTool, ['hourly', 'daily'], 'list'],
+          [d.openmeteoGetMarineTool, ['current', 'hourly', 'daily'], 'list'],
+          [d.openmeteoGetAirQualityTool, ['current', 'hourly'], 'none'],
+          [d.openmeteoGetEnsembleTool, ['hourly', 'daily'], 'string'],
+          [d.openmeteoGetFloodTool, ['daily'], 'list'],
+          [d.openmeteoGetClimateTool, ['daily'], 'list'],
+        ] as const
+      ).flatMap(([tool, lists, models]): Case[] => [
+        { tool, field: 'timezone', value: LONE },
+        ...lists.map((list) => ({ tool, field: `${list}_variables`, value: [LONE] })),
+        ...(models === 'none'
+          ? []
+          : [{ tool, field: 'models', value: models === 'list' ? [LONE] : LONE }]),
+      ]),
+    ];
+
+    it.each(CASES)(
+      '$tool.name refuses it in $field before any request, naming the input',
+      async ({ tool, field, value }) => {
+        const { error, text } = await failedCall(
+          runToolContract(tool, { ...base(tool), [field]: value } as AnyInput),
+        );
+
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.message).toBe(message(field));
+        expect(text).toContain(message(field));
+        expect(fetchMock).not.toHaveBeenCalled();
       },
     );
   });

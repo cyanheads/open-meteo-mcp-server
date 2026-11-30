@@ -18,12 +18,14 @@ import {
 } from '@/services/open-meteo/open-meteo-service.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { applyInstantOffsets } from '../instant-offsets.js';
 import { cleanNames, nameList } from '../name-input.js';
 import { formatCurrent, formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
   composeNotice,
   describeCoverageGaps,
   describeCurrentGaps,
+  describeInstantOffsets,
   findCoverageGaps,
   findCurrentGaps,
   renderNotice,
@@ -51,6 +53,7 @@ import {
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -157,6 +160,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    REQUEST_TOO_LONG_ERROR,
   ],
 
   // Open-Meteo's own parameter names for the two variable lists.
@@ -211,6 +215,11 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
     latitude: z.number().describe('Snapped latitude'),
     longitude: z.number().describe('Snapped longitude'),
     timezone: z.string().describe('Resolved IANA timezone'),
+    utc_offset_seconds: z
+      .number()
+      .describe(
+        "UTC offset in seconds that Open-Meteo applied when it answered (the zone's offset at request time). It bounds the requested window; every timestamp carries the offset of its own instant in its suffix, unless the notice says every time is given at this offset.",
+      ),
     record_count: z
       .number()
       .describe(
@@ -218,7 +227,11 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       ),
     current: z
       .object({
-        time: z.string().describe('Timestamp of these values (ISO 8601, in the resolved timezone)'),
+        time: z
+          .string()
+          .describe(
+            'Timestamp of these values (ISO 8601 with the UTC offset that instant observes in the resolved timezone, e.g. "2026-11-29T14:00-08:00")',
+          ),
         interval: z
           .number()
           .describe(
@@ -234,7 +247,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .array(z.record(z.string(), z.unknown()))
       .optional()
       .describe(
-        'Per-hour records with "time" (ISO 8601) + one key per requested variable. Units: pm2_5/pm10/dust in μg/m³, carbon_monoxide in μg/m³, nitrogen_dioxide/sulphur_dioxide/ozone in μg/m³, european_aqi/us_aqi as index values. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-hour records with "time" (ISO 8601 with the UTC offset that instant observes in timezone, e.g. "2024-03-10T03:00-07:00"; "+00:00" for GMT) + one key per requested variable. Units: pm2_5/pm10/dust in μg/m³, carbon_monoxide in μg/m³, nitrogen_dioxide/sulphur_dioxide/ozone in μg/m³, european_aqi/us_aqi as index values. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     current_units: z
       .record(z.string(), z.string())
@@ -277,7 +290,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage, with the timestamps that do carry values; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage, with the timestamps that do carry values; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
       ),
   },
 
@@ -352,7 +365,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
     }
 
     const service = getOpenMeteoService();
-    const data = await service.getAirQuality(
+    const response = await service.getAirQuality(
       input.latitude,
       input.longitude,
       {
@@ -364,27 +377,35 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       ctx,
     );
 
-    if (data.error) {
-      if (isInvalidTimezoneReason(data.reason)) {
-        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(data.reason));
+    if (response.error) {
+      if (isInvalidTimezoneReason(response.reason)) {
+        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(response.reason));
       }
       /*
        * Volume, not vocabulary: upstream refuses an over-wide request through the same
        * envelope an unknown name arrives in, and the unknown-name framing would send
        * the caller to check spelling that is already correct.
        */
-      if (isRequestTooLargeReason(data.reason)) {
+      if (isRequestTooLargeReason(response.reason)) {
         throw ctx.fail(
           'request_too_large',
-          frameRequestTooLargeMessage(data.reason, PAYLOAD_NARROWING),
+          frameRequestTooLargeMessage(response.reason, PAYLOAD_NARROWING),
         );
       }
       // An archive range outside what upstream accepts — its message names the range.
-      if (isDateOutOfRangeReason(data.reason)) {
-        throw ctx.fail('date_out_of_range', data.reason);
+      if (isDateOutOfRangeReason(response.reason)) {
+        throw ctx.fail('date_out_of_range', response.reason);
       }
-      throw ctx.fail('invalid_variable', frameInvalidVariableMessage(data.reason));
+      throw ctx.fail('invalid_variable', frameInvalidVariableMessage(response.reason));
     }
+
+    /*
+     * Upstream labels every time at the zone's request-time offset; each now carries the
+     * offset its own instant observes. Once, here, so the notices, the inline budget, the
+     * records, and the staged rows below all read the same strings. answeredAt is when
+     * upstream applied that offset, the instant this server's zone data is checked against it.
+     */
+    const { data, offsets } = applyInstantOffsets(response, { answeredAt: response.answeredAt });
 
     const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const rawCurrentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
@@ -425,6 +446,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
      */
     notice.add(describeCurrentGaps(findCurrentGaps(data.current, rawCurrentUnits)));
     notice.add(describeCoverageGaps(findCoverageGaps('hourly', data.hourly, rawHourlyUnits)));
+    notice.add(describeInstantOffsets(offsets));
     notice.add(unitsTrimmedNotice(omittedUnits, 'fewer current_variables / hourly_variables'));
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
@@ -441,6 +463,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
           latitude: data.latitude,
           longitude: data.longitude,
           timezone: data.timezone,
+          utc_offset_seconds: data.utc_offset_seconds,
           record_count: handle.rowCount,
           current: data.current,
           /*
@@ -474,6 +497,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         latitude: data.latitude,
         longitude: data.longitude,
         timezone: data.timezone,
+        utc_offset_seconds: data.utc_offset_seconds,
         record_count: hourlyRecords.length,
         current: data.current,
         hourly: boundedPreview(hourlyRecords, rowBudget),
@@ -490,6 +514,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       latitude: data.latitude,
       longitude: data.longitude,
       timezone: data.timezone,
+      utc_offset_seconds: data.utc_offset_seconds,
       record_count: hourlyRecords?.length ?? 0,
       current: data.current,
       hourly: hourlyRecords,
@@ -505,7 +530,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
   format: (result) => {
     const lines = [
       '## CAMS air quality',
-      `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone}`,
+      `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone} | **utc_offset_seconds:** ${result.utc_offset_seconds}`,
       `**Source:** ${result.data_source} modeled data (not measured station data)`,
       `**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
       '',

@@ -201,6 +201,56 @@ describe('OpenMeteoService keeps request URLs out of error data and logs (#59)',
       chain: [rejected(401)],
     },
     {
+      name: '414 page that echoes the request URL',
+      arrange: () =>
+        respondWith(
+          `<html><head><title>414 Request-URI Too Large</title></head><body>${MARKER_BASE}/v1/forecast?latitude=47.6</body></html>`,
+          414,
+        ),
+      call: forecast,
+      calls: 1,
+      chain: [
+        {
+          code: JsonRpcErrorCode.ValidationError,
+          message:
+            "Open-Meteo refused the request as too long (HTTP 414): the URL built from this call's arguments is longer than its server accepts.",
+          data: { reason: 'request_too_long' },
+        },
+      ],
+    },
+    {
+      name: 'enveloped 400 on geocoding',
+      arrange: () =>
+        respondWith('{"reason":"Parameter count must be between 1 and 100.","error":true}', 400),
+      call: (ctx: Context) => getOpenMeteoService().getGeocode('Seattle', 5, 'en', undefined, ctx),
+      calls: 1,
+      chain: [
+        {
+          code: JsonRpcErrorCode.ValidationError,
+          message: 'Open-Meteo rejected the request: Parameter count must be between 1 and 100.',
+          data: { reason: 'input_rejected' },
+        },
+      ],
+    },
+    {
+      name: 'enveloped 400 on elevation',
+      arrange: () =>
+        respondWith(
+          '{"reason":"Latitude must be in range of -90 to 90°. Given: 91.0.","error":true}',
+          400,
+        ),
+      call: (ctx: Context) => getOpenMeteoService().getElevation([47.6], [-122.3], ctx),
+      calls: 1,
+      chain: [
+        {
+          code: JsonRpcErrorCode.ValidationError,
+          message:
+            'Open-Meteo rejected the request: Latitude must be in range of -90 to 90°. Given: 91.0.',
+          data: { reason: 'input_rejected' },
+        },
+      ],
+    },
+    {
       name: 'CDN HTML page, retried to exhaustion',
       arrange: () => respondWith('<!DOCTYPE html><html><body>502</body></html>', 502),
       call: forecast,

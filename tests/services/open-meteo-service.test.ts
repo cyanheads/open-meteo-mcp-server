@@ -11,6 +11,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoGetEnsembleTool } from '@/mcp-server/tools/definitions/get-ensemble.tool.js';
+import { openmeteoGetForecastTool } from '@/mcp-server/tools/definitions/get-forecast.tool.js';
 import { openmeteoGetMarineTool } from '@/mcp-server/tools/definitions/get-marine.tool.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '@/mcp-server/tools/reshape-utils.js';
 import {
@@ -587,6 +588,72 @@ describe('OpenMeteoService upstream classification', () => {
   });
 });
 
+describe('OpenMeteoService flood ensemble members (#111)', () => {
+  /** The URL every flood call sent before ensemble existed, for a 30-day outlook at the Columbia. */
+  const PLAIN_URL =
+    'https://flood-api.open-meteo.com/v1/flood?latitude=45.6&longitude=-121.18&daily=river_discharge&forecast_days=30&timezone=auto';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', fetchMock);
+    respondWith(
+      JSON.stringify({
+        latitude: 45.625,
+        longitude: -121.17499,
+        timezone: 'America/Los_Angeles',
+        daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+        daily: { time: ['2026-11-29'], river_discharge: [2900.5] },
+      }),
+    );
+    initOpenMeteoService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends ensemble=true only when ensemble is true; false or absent sends the plain request', async () => {
+    const ctx = createMockContext();
+    const service = getOpenMeteoService();
+    const base = { daily: ['river_discharge'], forecast_days: 30 };
+
+    await service.getFlood(45.6, -121.18, base, ctx);
+    await service.getFlood(45.6, -121.18, { ...base, ensemble: false }, ctx);
+    await service.getFlood(45.6, -121.18, { ...base, ensemble: true }, ctx);
+
+    const [omitted, off, on] = requestedUrls();
+    expect(omitted).toBe(PLAIN_URL);
+    expect(off).toBe(PLAIN_URL);
+    expect(new URL(on ?? '').searchParams.get('ensemble')).toBe('true');
+    expect(on?.replace('&ensemble=true', '')).toBe(PLAIN_URL);
+  });
+
+  it('sends the tool’s ensemble input through: true adds the parameter, false and omitted do not', async () => {
+    const { openmeteoGetFloodTool } = await import(
+      '@/mcp-server/tools/definitions/get-flood.tool.js'
+    );
+    const call = (extra: Record<string, unknown>) =>
+      runToolContract(openmeteoGetFloodTool, {
+        latitude: 45.6,
+        longitude: -121.18,
+        daily_variables: ['river_discharge'],
+        forecast_days: 30,
+        ...extra,
+      } as never);
+
+    const omitted = await call({});
+    const off = await call({ ensemble: false });
+    await call({ ensemble: true });
+
+    expect(omitted.isError).toBeFalsy();
+    expect(off).toEqual(omitted);
+    const [omittedUrl, offUrl, onUrl] = requestedUrls();
+    expect(omittedUrl).toBe(PLAIN_URL);
+    expect(offUrl).toBe(PLAIN_URL);
+    expect(new URL(onUrl ?? '').searchParams.get('ensemble')).toBe('true');
+  });
+});
+
 describe('OpenMeteoService HTTP 429 (#49, #56, #75)', () => {
   /** Open-Meteo's own 429 reasons, verbatim from its rate limiter. */
   const MINUTE = 'Minutely API request limit exceeded. Please try again in one minute.';
@@ -902,13 +969,19 @@ describe('OpenMeteoService failure reasons (#77)', () => {
 
 /**
  * A 4xx is classified by status ahead of body shape. Open-Meteo rejects a caller's input
- * with HTTP 400 and its error envelope; any other 4xx but a 429 or a 414 comes from the
- * configured endpoint or a layer in front of it, and fails once as `upstream_rejected`.
+ * with HTTP 400 and its error envelope, and its nginx front refuses an over-long request
+ * target with HTTP 414; any other 4xx but a 429 comes from the configured endpoint or a
+ * layer in front of it, and fails once as `upstream_rejected`.
  */
-describe('OpenMeteoService 4xx classification (#99)', () => {
+describe('OpenMeteoService 4xx classification (#99, #105)', () => {
   const rejected = (status: number) =>
     `Open-Meteo answered HTTP ${status} without an input rejection, so the request's arguments did not cause this.`;
   const EXHAUSTED = 'Open-Meteo API unavailable after 3 attempts.';
+  const REQUEST_TOO_LONG_MESSAGE =
+    "Open-Meteo refused the request as too long (HTTP 414): the URL built from this call's arguments is longer than its server accepts.";
+  /** nginx's 414 page, verbatim from every Open-Meteo host past an 8,177-byte request target. */
+  const NGINX_414_PAGE =
+    '<html>\r\n<head><title>414 Request-URI Too Large</title></head>\r\n<body>\r\n<center><h1>414 Request-URI Too Large</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>';
 
   type Outcome = { value: unknown } | { error: McpError };
 
@@ -1003,12 +1076,8 @@ describe('OpenMeteoService 4xx classification (#99)', () => {
   );
 
   it.each([
-    [
-      'an over-long request (HTTP 414) answered with an HTML page',
-      414,
-      '<html><head><title>414 Request-URI Too Large</title></head><body><center><h1>414 Request-URI Too Large</h1></center></body></html>',
-    ],
     ['a 200 HTML page', 200, '<!DOCTYPE html><html><body>Service starting</body></html>'],
+    ['a 502 HTML page', 502, '<!DOCTYPE html><html><body>502 Bad Gateway</body></html>'],
   ])('keeps %s on the retry ladder', async (_label, status, body) => {
     const error = errorOf(await settleForecast(body, status));
 
@@ -1040,11 +1109,31 @@ describe('OpenMeteoService 4xx classification (#99)', () => {
     },
   );
 
-  it('keeps a 414 JSON body without the envelope as the unretried ValidationError it was', async () => {
-    const error = errorOf(await settleForecast('{"message":"URI Too Long"}', 414));
+  it.each([
+    ["nginx's own page", NGINX_414_PAGE],
+    ['a JSON body without the envelope', '{"message":"URI Too Long"}'],
+    ['an enveloped JSON body', '{"error":true,"reason":"URI Too Long"}'],
+    ['an empty body', ''],
+  ])(
+    'fails an over-long request (HTTP 414) answered with %s once as request_too_long (#105)',
+    async (_label, body) => {
+      const error = errorOf(await settleForecast(body, 414));
+
+      expect(error).toBeInstanceOf(McpError);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toBe(REQUEST_TOO_LONG_MESSAGE);
+      expect(error.data).toEqual({ reason: 'request_too_long' });
+      expect(error.cause).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps an unfollowed redirect (a 302 without Location) with a JSON body as the unretried ValidationError it was', async () => {
+    // Node's and Bun's fetch both hand back a 3xx that carries no Location header.
+    const error = errorOf(await settleForecast('{"message":"Moved"}', 302));
 
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(error.message).toBe('Open-Meteo API returned 414.');
+    expect(error.message).toBe('Open-Meteo API returned 302.');
     expect(error.data).toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -1065,6 +1154,179 @@ describe('OpenMeteoService 4xx classification (#99)', () => {
         'Open-Meteo API returned unparseable response. (failed after 3 attempts)',
       );
       expect(fetchMock).toHaveBeenCalledTimes(3);
+    },
+  );
+});
+
+/**
+ * Geocoding and elevation take no variables, zones, or dates, so the time-series
+ * handlers' classification of an enveloped 400 has nothing to match there: the service
+ * throws it as `input_rejected` for those two operations and hands it back for the rest.
+ */
+describe('OpenMeteoService input rejections on geocoding and elevation (#107)', () => {
+  type Ctx = ReturnType<typeof createMockContext>;
+  type Outcome = { value: unknown } | { error: McpError };
+
+  const TWO_ENDPOINTS = [
+    ['geocode', (ctx: Ctx) => getOpenMeteoService().getGeocode('Seattle', 5, 'en', undefined, ctx)],
+    ['elevation', (ctx: Ctx) => getOpenMeteoService().getElevation([47.61], [-122.33], ctx)],
+  ] as const;
+
+  const SEVEN_ENDPOINTS = [
+    [
+      'forecast',
+      (ctx: Ctx) => getOpenMeteoService().getForecast(47.6, -122.3, { hourly: ['x'] }, ctx),
+    ],
+    [
+      'historical',
+      (ctx: Ctx) =>
+        getOpenMeteoService().getHistorical(
+          47.6,
+          -122.3,
+          { start_date: '2024-07-01', end_date: '2024-07-01', daily: ['x'] },
+          ctx,
+        ),
+    ],
+    ['marine', (ctx: Ctx) => getOpenMeteoService().getMarine(47.8, -122.5, { hourly: ['x'] }, ctx)],
+    [
+      'air quality',
+      (ctx: Ctx) => getOpenMeteoService().getAirQuality(47.6, -122.3, { hourly: ['x'] }, ctx),
+    ],
+    [
+      'ensemble',
+      (ctx: Ctx) => getOpenMeteoService().getEnsemble(47.6, -122.3, { hourly: ['x'] }, ctx),
+    ],
+    ['flood', (ctx: Ctx) => getOpenMeteoService().getFlood(47.6, -122.3, { daily: ['x'] }, ctx)],
+    [
+      'climate',
+      (ctx: Ctx) =>
+        getOpenMeteoService().getClimate(
+          47.6,
+          -122.3,
+          { start_date: '2049-01-01', end_date: '2049-01-01', daily: ['x'] },
+          ctx,
+        ),
+    ],
+  ] as const;
+
+  /** Answer every request with `body` and `status`; run `call` past the whole backoff. */
+  const settle = async (
+    call: (ctx: Ctx) => Promise<unknown>,
+    body: string,
+    status: number,
+  ): Promise<Outcome> => {
+    fetchMock.mockImplementation(() => Promise.resolve(new Response(body, { status })));
+    const pending = call(createMockContext()).then(
+      (value: unknown) => ({ value }),
+      (error: unknown) => ({ error: error as McpError }),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    return pending;
+  };
+
+  const errorOf = (outcome: Outcome): McpError => {
+    if (!('error' in outcome)) throw new Error('Expected the call to reject');
+    return outcome.error;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', fetchMock);
+    initOpenMeteoService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Open-Meteo's own 400 reasons on these two endpoints, verbatim, and a stub's reason. */
+  const REJECTIONS = [
+    ['geocode', 'Parameter count must be between 1 and 100.'],
+    ['elevation', 'Latitude must be in range of -90 to 90°. Given: 91.0.'],
+    ['elevation', 'Invalid value: Cannot initialize Float from invalid String value abc'],
+    ['elevation', "Parameter 'latitude' and 'longitude' must have the same number of elements"],
+    ['geocode', 'Invalid value for parameter'],
+    ['elevation', 'Invalid value for parameter'],
+  ] as const;
+
+  it.each(REJECTIONS)(
+    'fails a %s 400 envelope "%s" once as input_rejected, quoting the reason',
+    async (operation, reason) => {
+      const call = TWO_ENDPOINTS.find(([op]) => op === operation)?.[1];
+      if (!call) throw new Error(`No call for ${operation}`);
+      const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`;
+
+      const error = errorOf(await settle(call, JSON.stringify({ error: true, reason }), 400));
+
+      expect(error).toBeInstanceOf(McpError);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toBe(`Open-Meteo rejected the request: ${sentence}`);
+      expect(error.data).toEqual({ reason: 'input_rejected' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(
+    TWO_ENDPOINTS.flatMap(([operation, call]) =>
+      [
+        ['no reason', '{"error":true}'],
+        ['a blank reason', '{"error":true,"reason":"  "}'],
+        ['a non-string reason', '{"error":true,"reason":17}'],
+      ].map(([label, body]) => [operation, label, body, call] as const),
+    ),
+  )(
+    'fails a %s 400 envelope with %s once as input_rejected, saying none was given',
+    async (_operation, _label, body, call) => {
+      const error = errorOf(await settle(call, body as string, 400));
+
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toBe(
+        'Open-Meteo rejected the request with HTTP 400 and gave no reason.',
+      );
+      expect(error.data).toEqual({ reason: 'input_rejected' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(
+    TWO_ENDPOINTS.flatMap(([operation, call]) =>
+      [
+        ['a 400 without the error flag', 400, '{"reason":"Invalid value for parameter"}'],
+        ['an enveloped 422', 422, '{"error":true,"reason":"Invalid value for parameter"}'],
+        ['a 400 HTML page', 400, '<html><body><h1>400 Bad Request</h1></body></html>'],
+        ['a 404 HTML page', 404, '<html><body><h1>404 Not Found</h1></body></html>'],
+      ].map(([label, status, body]) => [operation, label, status, body, call] as const),
+    ),
+  )(
+    'keeps %s: %s (HTTP %i) as upstream_rejected after one request',
+    async (_operation, _label, status, body, call) => {
+      const error = errorOf(await settle(call, body as string, status as number));
+
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toEqual({ reason: 'upstream_rejected', status, retryable: false });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('returns a geocoding 200 without results as the body it is', async () => {
+    const body = '{"generationtime_ms":0.4}';
+    const outcome = await settle(TWO_ENDPOINTS[0][1], body, 200);
+
+    expect(outcome).toEqual({ value: JSON.parse(body) });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(SEVEN_ENDPOINTS)(
+    'still hands an enveloped 400 back to the %s handler, after one request',
+    async (_label, call) => {
+      const body =
+        '{"error":true,"reason":"Invalid value: Cannot initialize ForecastVariable from invalid String value x."}';
+      const outcome = await settle(call, body, 400);
+
+      expect(outcome).toEqual({ value: JSON.parse(body) });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     },
   );
 });
@@ -1202,7 +1464,11 @@ describe('OpenMeteoService body-read failures (#77)', () => {
       if (requestCount === 1) fireAttemptTimeout();
     };
 
-    await expect(drive(forecast())).resolves.toEqual(JSON.parse(OK_FORECAST_BODY));
+    // The loopback server stamps every response with a Date header, as Open-Meteo does.
+    await expect(drive(forecast())).resolves.toEqual({
+      ...JSON.parse(OK_FORECAST_BODY),
+      answeredAt: expect.any(Date),
+    });
     expect(requestCount).toBe(2);
   });
 
@@ -1272,7 +1538,9 @@ describe('OpenMeteoService request encoding', () => {
 
   it('sends a marine call that names no current or unit input exactly as before (#81)', async () => {
     // Characterization: the request every existing marine caller makes, end to end
-    // through the tool's schema defaults and the URL builder.
+    // through the tool's schema defaults and the URL builder. A success body carries
+    // utc_offset_seconds, which the tool reads every time from.
+    respondWith(JSON.stringify({ ...JSON.parse(OK_ENSEMBLE_BODY), utc_offset_seconds: -25200 }));
     const result = await runToolContract(openmeteoGetMarineTool, {
       latitude: 47.8,
       longitude: -122.5,
@@ -1286,7 +1554,8 @@ describe('OpenMeteoService request encoding', () => {
   });
 
   it('sends explicit default marine units as no parameter, the same request as omitting them (#81)', async () => {
-    await runToolContract(openmeteoGetMarineTool, {
+    respondWith(JSON.stringify({ ...JSON.parse(OK_ENSEMBLE_BODY), utc_offset_seconds: -25200 }));
+    const result = await runToolContract(openmeteoGetMarineTool, {
       latitude: 47.8,
       longitude: -122.5,
       hourly_variables: ['wave_height'],
@@ -1295,12 +1564,15 @@ describe('OpenMeteoService request encoding', () => {
       wind_speed_unit: 'kmh',
       temperature_unit: 'celsius',
     });
+    expect(result.isError).toBeFalsy();
     expect(requestedUrls()).toEqual([
       'https://marine-api.open-meteo.com/v1/marine?latitude=47.8&longitude=-122.5&hourly=wave_height&daily=wave_height_max&past_days=0&timezone=auto',
     ]);
   });
 
   it('forwards marine current and unit inputs onto the marine URL (#81)', async () => {
+    // A success body carries utc_offset_seconds, which the tool reads every time from.
+    respondWith(JSON.stringify({ ...JSON.parse(OK_ENSEMBLE_BODY), utc_offset_seconds: -25200 }));
     const result = await runToolContract(openmeteoGetMarineTool, {
       latitude: 46.9,
       longitude: -124.6,
@@ -1680,6 +1952,66 @@ describe('OpenMeteoService request encoding', () => {
     },
   );
 
+  /** The rejection for a value `encodeURIComponent` cannot encode, naming the tool input. */
+  const loneSurrogate = (field: string) =>
+    `${field} contains a lone UTF-16 surrogate (half of a surrogate pair), which cannot be sent in a request URL. Remove it, or send the whole character.`;
+
+  type Ctx = ReturnType<typeof createMockContext>;
+  it.each([
+    [
+      'name',
+      (raw: string, ctx: Ctx) => getOpenMeteoService().getGeocode(raw, 5, 'en', undefined, ctx),
+    ],
+    [
+      'language',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getGeocode('Seattle', 5, raw, undefined, ctx),
+    ],
+    [
+      'timezone',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getForecast(47.6, -122.3, { hourly: ['x'], timezone: raw }, ctx),
+    ],
+    [
+      'hourly_variables',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getForecast(47.6, -122.3, { hourly: ['temperature_2m', raw] }, ctx),
+    ],
+    [
+      'daily_variables',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getFlood(47.6, -122.3, { daily: [raw] }, ctx),
+    ],
+    [
+      'current_variables',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getAirQuality(47.6, -122.3, { current: [raw] }, ctx),
+    ],
+    [
+      'models',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getEnsemble(47.6, -122.3, { hourly: ['x'], models: [raw] }, ctx),
+    ],
+  ])('refuses a lone surrogate in %s before any request, naming the input', async (field, call) => {
+    for (const raw of ['Seattle\ud800', '\udc00x', '\ude00\ud83d', '\ud83d']) {
+      // The URL is built before the request promise exists; handlers await the call.
+      const error = await (async () => call(raw, createMockContext()))().catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: loneSurrogate(field),
+      });
+      expect((error as McpError).data).toBeUndefined();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('still sends a well-formed surrogate pair, encoded as its four UTF-8 bytes', async () => {
+    await getOpenMeteoService().getGeocode('💥', 5, 'en', undefined, createMockContext());
+    expect(requestedUrls()[0]).toContain('name=%F0%9F%92%A5&');
+  });
+
   it('omits an absent or empty list rather than sending an empty parameter', async () => {
     const ctx = createMockContext();
     await getOpenMeteoService().getForecast(
@@ -1726,6 +2058,103 @@ describe('OpenMeteoService request encoding', () => {
 
     expect(requestedUrls()[0] ?? '').toContain('past_days=0');
   });
+});
+
+describe('OpenMeteoService forecast window (#108)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', fetchMock);
+    // The forecast output requires utc_offset_seconds, which the ensemble body lacks.
+    respondWith(JSON.stringify({ ...JSON.parse(OK_ENSEMBLE_BODY), utc_offset_seconds: -28800 }));
+    initOpenMeteoService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const FORECAST = 'https://api.open-meteo.com/v1/forecast?latitude=47.6&longitude=-122.3';
+  const UNITS = 'temperature_unit=celsius&wind_speed_unit=kmh&precipitation_unit=mm&timezone=auto';
+
+  it('sends a forecast call that names no window input exactly as before', async () => {
+    // Characterization: the request every existing forecast caller makes, end to end
+    // through the tool's schema, its handler, and the URL builder.
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 47.6,
+      longitude: -122.3,
+      hourly_variables: ['temperature_2m'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(requestedUrls()).toEqual([
+      `${FORECAST}&hourly=temperature_2m&forecast_days=7&past_days=0&${UNITS}`,
+    ]);
+  });
+
+  it('sends a date range as start_date and end_date alone, without either window count', async () => {
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 47.6,
+      longitude: -122.3,
+      hourly_variables: ['temperature_2m'],
+      start_date: '2026-12-04',
+      end_date: '2026-12-07',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(requestedUrls()).toEqual([
+      `${FORECAST}&hourly=temperature_2m&start_date=2026-12-04&end_date=2026-12-07&${UNITS}`,
+    ]);
+  });
+
+  it('sends days as the forecast_days parameter', async () => {
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 47.6,
+      longitude: -122.3,
+      hourly_variables: ['temperature_2m'],
+      days: 3,
+    } as never);
+    expect(result.isError).toBeFalsy();
+    expect(requestedUrls()).toEqual([
+      `${FORECAST}&hourly=temperature_2m&forecast_days=3&past_days=0&${UNITS}`,
+    ]);
+  });
+});
+
+describe('OpenMeteoService answering instant (F-1)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', fetchMock);
+    initOpenMeteoService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    [
+      'an HTTP date',
+      { date: 'Mon, 30 Nov 2026 06:49:43 GMT' },
+      { answeredAt: new Date(Date.UTC(2026, 10, 30, 6, 49, 43)) },
+    ],
+    ['no Date header', {}, {}],
+    ['an unparseable Date header', { date: 'soon' }, {}],
+  ])(
+    'returns the forecast body with %s as answeredAt, or without it',
+    async (_label, headers, extra) => {
+      const body = { ...JSON.parse(OK_ENSEMBLE_BODY), utc_offset_seconds: -28800 };
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify(body), { headers })),
+      );
+
+      const result = await getOpenMeteoService().getForecast(
+        47.6,
+        -122.3,
+        { hourly: ['temperature_2m'] },
+        createMockContext(),
+      );
+
+      expect(result).toEqual({ ...body, ...extra });
+    },
+  );
 });
 
 describe('OpenMeteoService elevation (#61)', () => {

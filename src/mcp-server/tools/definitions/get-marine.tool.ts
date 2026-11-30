@@ -24,6 +24,7 @@ import {
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { currentMultiModelMessage } from '../current-input.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { applyInstantOffsets } from '../instant-offsets.js';
 import { MARINE_MODEL_LIST, MARINE_MODEL_NAMES, MARINE_MODELS } from '../model-catalog.js';
 import { cleanNames, nameList } from '../name-input.js';
 import { formatCurrent, formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
@@ -34,6 +35,7 @@ import {
   describeCoverageGaps,
   describeCurrentGaps,
   describeDroppedModels,
+  describeInstantOffsets,
   describeModelUnserved,
   findCoverageGaps,
   findCurrentGaps,
@@ -64,6 +66,7 @@ import {
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -217,6 +220,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    REQUEST_TOO_LONG_ERROR,
   ],
 
   // Open-Meteo's own parameter names for the three variable lists.
@@ -305,6 +309,11 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
         'Longitude of the grid cell that answered (with models set, on the grid of the first listed model that covers the coordinate)',
       ),
     timezone: z.string().describe('Resolved IANA timezone'),
+    utc_offset_seconds: z
+      .number()
+      .describe(
+        "UTC offset in seconds that Open-Meteo applied when it answered (the zone's offset at request time). It bounds the requested window and each daily row; every timestamp carries the offset of its own instant in its suffix, unless the notice says every time is given at this offset.",
+      ),
     models: z
       .array(z.string())
       .optional()
@@ -318,7 +327,11 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       ),
     current: z
       .object({
-        time: z.string().describe('Timestamp of these values (ISO 8601, in the resolved timezone)'),
+        time: z
+          .string()
+          .describe(
+            'Timestamp of these values (ISO 8601 with the UTC offset that instant observes in the resolved timezone, e.g. "2026-11-29T14:15-08:00")',
+          ),
         interval: z
           .number()
           .describe(
@@ -334,7 +347,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .array(z.record(z.string(), z.unknown()))
       .optional()
       .describe(
-        'Per-hour records with "time" (ISO 8601) + one key per requested variable (e.g., wave_height, wave_direction, wave_period) — one key per variable per model, suffixed with the model name (wave_height_ecmwf_wam), when 2+ models were requested. Units are in the hourly_units map: heights follow length_unit, ocean_current_velocity follows wind_speed_unit, sea_surface_temperature follows temperature_unit. Absent when only daily_variables were requested. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-hour records with "time" (ISO 8601 with the UTC offset that instant observes in timezone, e.g. "2024-03-10T03:00-07:00"; "+00:00" for GMT) + one key per requested variable (e.g., wave_height, wave_direction, wave_period) — one key per variable per model, suffixed with the model name (wave_height_ecmwf_wam), when 2+ models were requested. Units are in the hourly_units map: heights follow length_unit, ocean_current_velocity follows wind_speed_unit, sea_surface_temperature follows temperature_unit. Absent when only daily_variables were requested. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     daily: z
       .array(z.record(z.string(), z.unknown()))
@@ -384,7 +397,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column, or the plain column of a call that sent models — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location, such as a point well inland); recognized variables whose requested window or location falls outside the data\'s coverage (a point well inland returns nulls, and a forecast window past the model\'s horizon ends in nulls), with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column, or the plain column of a call that sent models — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location, such as a point well inland); recognized variables whose requested window or location falls outside the data\'s coverage (a point well inland returns nulls, and a forecast window past the model\'s horizon ends in nulls), with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
       ),
   },
 
@@ -483,7 +496,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
     }
 
     const service = getOpenMeteoService();
-    const data = await service.getMarine(
+    const response = await service.getMarine(
       input.latitude,
       input.longitude,
       {
@@ -505,27 +518,27 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       ctx,
     );
 
-    if (data.error) {
-      if (isInvalidTimezoneReason(data.reason)) {
-        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(data.reason));
+    if (response.error) {
+      if (isInvalidTimezoneReason(response.reason)) {
+        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(response.reason));
       }
       /*
        * Volume, not vocabulary: upstream refuses an over-wide request through the same
        * envelope an unknown name arrives in, and the unknown-name framing would send
        * the caller to check spelling that is already correct.
        */
-      if (isRequestTooLargeReason(data.reason)) {
+      if (isRequestTooLargeReason(response.reason)) {
         throw ctx.fail(
           'request_too_large',
           frameRequestTooLargeMessage(
-            data.reason,
+            response.reason,
             narrowingWithModels(PAYLOAD_NARROWING, input.models),
           ),
         );
       }
       // An archive range outside what upstream accepts — its message names the range.
-      if (isDateOutOfRangeReason(data.reason)) {
-        throw ctx.fail('date_out_of_range', data.reason);
+      if (isDateOutOfRangeReason(response.reason)) {
+        throw ctx.fail('date_out_of_range', response.reason);
       }
       /*
        * An unknown model arrives through the same envelope as an unknown variable
@@ -535,10 +548,21 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
        */
       throw ctx.fail(
         'invalid_variable',
-        frameInvalidVariableMessage(data.reason, input.models ? 'variable or model' : 'variable'),
+        frameInvalidVariableMessage(
+          response.reason,
+          input.models ? 'variable or model' : 'variable',
+        ),
         input.models ? undefined : { recovery: { hint: VARIABLE_RECOVERY } },
       );
     }
+
+    /*
+     * Upstream labels every time at the zone's request-time offset; each now carries the
+     * offset its own instant observes. Once, here, so the notices, the inline budget, the
+     * records, and the staged rows below all read the same strings. answeredAt is when
+     * upstream applied that offset, the instant this server's zone data is checked against it.
+     */
+    const { data, offsets } = applyInstantOffsets(response, { answeredAt: response.answeredAt });
 
     const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
@@ -600,6 +624,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
         findCoverageGaps('daily', data.daily, rawDailyUnits, undefined, selection),
       ),
     );
+    notice.add(describeInstantOffsets(offsets));
     notice.add(
       unitsTrimmedNotice(
         omittedUnits,
@@ -637,6 +662,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
           latitude: data.latitude,
           longitude: data.longitude,
           timezone: data.timezone,
+          utc_offset_seconds: data.utc_offset_seconds,
           models: input.models,
           record_count: handle.rowCount,
           current: data.current,
@@ -668,6 +694,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
         latitude: data.latitude,
         longitude: data.longitude,
         timezone: data.timezone,
+        utc_offset_seconds: data.utc_offset_seconds,
         models: input.models,
         record_count: allRecords.length,
         current: data.current,
@@ -686,6 +713,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       latitude: data.latitude,
       longitude: data.longitude,
       timezone: data.timezone,
+      utc_offset_seconds: data.utc_offset_seconds,
       models: input.models,
       record_count: allRecords.length,
       current: data.current,
@@ -703,7 +731,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
   format: (result) => {
     const lines = [
       '## Marine conditions',
-      `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone}`,
+      `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone} | **utc_offset_seconds:** ${result.utc_offset_seconds}`,
     ];
     // Only when requested: an omitted models list is best_match, and renders as it always has.
     if (result.models) lines.push(`**Models:** ${result.models.join(', ')}`);

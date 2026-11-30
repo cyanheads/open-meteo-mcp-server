@@ -3,6 +3,7 @@
  * @module tests/tools/get-forecast.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +12,7 @@ import { FORECAST_MODELS } from '@/mcp-server/tools/model-catalog.js';
 import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
 import { renderedText } from '../helpers/commonmark.js';
 import { firstText, trailerOf } from '../helpers/content.js';
+import { fixedOffsetHours } from '../helpers/fixed-offset-hours.js';
 import { rowBudgetFor, structuredSize } from '../helpers/inline-surface.js';
 import { expectNoCanvasDisclosureOnce } from '../helpers/no-canvas.js';
 import { type WireError, wireError } from '../helpers/wire-error.js';
@@ -94,6 +96,13 @@ const MOCK_RESPONSE = {
   },
 };
 
+/**
+ * The epoch an upstream wall clock names at the fixture's `utc_offset_seconds`: the instant
+ * an offset-suffixed output time must still name, whatever offset its suffix carries.
+ */
+const instantOf = (wallClock: string, utcOffsetSeconds = MOCK_RESPONSE.utc_offset_seconds) =>
+  Date.parse(`${wallClock}:00Z`) - utcOffsetSeconds * 1000;
+
 describe('openmeteoGetForecastTool', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -117,7 +126,7 @@ describe('openmeteoGetForecastTool', () => {
 
     expect(result.hourly).toHaveLength(2);
     expect(result.hourly![0]).toMatchObject({
-      time: '2026-05-30T00:00',
+      time: '2026-05-30T00:00-07:00',
       temperature_2m: 10.1,
       precipitation: 0.0,
     });
@@ -156,21 +165,21 @@ describe('openmeteoGetForecastTool', () => {
     expect(result.hourly).toHaveLength(3);
     // position 0
     expect(result.hourly![0]).toEqual({
-      time: '2026-05-30T00:00',
+      time: '2026-05-30T00:00-07:00',
       temperature_2m: 10.1,
       wind_speed_10m: 5.0,
       cloud_cover: 20,
     });
     // position 1
     expect(result.hourly![1]).toEqual({
-      time: '2026-05-30T01:00',
+      time: '2026-05-30T01:00-07:00',
       temperature_2m: 9.4,
       wind_speed_10m: 6.2,
       cloud_cover: 35,
     });
     // position 2
     expect(result.hourly![2]).toEqual({
-      time: '2026-05-30T02:00',
+      time: '2026-05-30T02:00-07:00',
       temperature_2m: 8.8,
       wind_speed_10m: 7.1,
       cloud_cover: 50,
@@ -692,7 +701,9 @@ describe('openmeteoGetForecastTool', () => {
     const result = await openmeteoGetForecastTool.handler(input, ctx);
 
     expect(result.truncated).toBe(true);
-    expect(result.hourly?.[0]?.time).toBe(time[firstUseful]);
+    expect(Date.parse(String(result.hourly?.[0]?.time))).toBe(
+      instantOf(time[firstUseful] as string),
+    );
     expect(result.hourly?.[0]?.temperature_2m).not.toBeNull();
     // The skipped rows still count toward the upstream total.
     expect(result.record_count).toBe(time.length);
@@ -770,7 +781,7 @@ describe('openmeteoGetForecastTool', () => {
     expect(result.daily?.length ?? 0).toBeGreaterThan(0);
     expect(result.daily?.[0]).toMatchObject({ time: dailyTime[0], temperature_2m_max: 15 });
     expect(result.hourly?.length ?? 0).toBeGreaterThan(0);
-    expect(result.hourly?.[0]?.time).toBe(hourlyTime[0]);
+    expect(Date.parse(String(result.hourly?.[0]?.time))).toBe(instantOf(hourlyTime[0] as string));
     // One shared budget across both cadences.
     expect(
       JSON.stringify(result.hourly ?? []).length + JSON.stringify(result.daily ?? []).length,
@@ -1157,7 +1168,11 @@ describe('openmeteoGetForecastTool', () => {
 
     const notice = String(getEnrichment(ctx).notice);
     expect(notice).toContain('Partial hourly coverage for temperature_2m');
-    expect(notice).toContain(`data runs ${time[48]} to ${time[239]}`);
+    // The notice names the rows by the strings the records carry.
+    expect(notice).toContain(
+      `data runs ${result.hourly?.[48]?.time} to ${result.hourly?.[239]?.time}`,
+    );
+    expect(Date.parse(String(result.hourly?.[48]?.time))).toBe(instantOf(time[48] as string));
     expect(notice).toContain('48 of 240 rows are null');
     // The response is small enough to return whole — the gap is reported anyway.
     expect(result.truncated).toBe(false);
@@ -1202,8 +1217,8 @@ describe('openmeteoGetForecastTool model comparison (#80)', () => {
         '**Hourly units:** time: iso8601 | temperature_2m: °C | precipitation: mm',
         '',
         '### Hourly (2 records)',
-        '**2026-05-30T00:00** — temperature_2m: 10.1 | precipitation: 0',
-        '**2026-05-30T01:00** — temperature_2m: 9.4 | precipitation: 0',
+        '**2026-05-30T00:00-07:00** — temperature_2m: 10.1 | precipitation: 0',
+        '**2026-05-30T01:00-07:00** — temperature_2m: 9.4 | precipitation: 0',
         '',
         '_Weather data by Open-Meteo.com_',
       ].join('\n'),
@@ -1256,13 +1271,13 @@ describe('openmeteoGetForecastTool model comparison (#80)', () => {
     expect(structured.models).toEqual(THREE_MODELS);
     expect(structured.hourly).toEqual([
       {
-        time: '2026-10-24T00:00',
+        time: '2026-10-24T00:00-07:00',
         temperature_2m_gfs_seamless: 5.9,
         temperature_2m_ecmwf_ifs025: 6.8,
         temperature_2m_icon_seamless: 6.3,
       },
       {
-        time: '2026-10-24T01:00',
+        time: '2026-10-24T01:00-07:00',
         temperature_2m_gfs_seamless: 5.6,
         temperature_2m_ecmwf_ifs025: 6.6,
         temperature_2m_icon_seamless: 5.2,
@@ -1744,20 +1759,22 @@ describe('openmeteoGetForecastTool current conditions (#42)', () => {
     );
     expect(result.hourly).toBeUndefined();
     expect(result.daily).toBeUndefined();
-    expect(result.current).toMatchObject({ time: '2026-05-30T14:15', interval: 900 });
+    expect(result.current).toMatchObject({ time: '2026-05-30T14:15-07:00', interval: 900 });
     expect(() => openmeteoGetForecastTool.output.parse(result)).not.toThrow();
   });
 
-  it('carries the current block and unit map through verbatim', async () => {
+  it('carries the current values and unit map through verbatim', async () => {
     const { result } = await run(
       { current_variables: ['temperature_2m', 'precipitation', 'wind_speed_10m'] },
       { ...MOCK_RESPONSE, ...CURRENT_BLOCK },
     );
-    expect(result.current).toEqual(CURRENT_BLOCK.current);
+    // Only time changes: it gains the offset its instant observes (#109).
+    const current = { ...CURRENT_BLOCK.current, time: '2026-05-30T14:15-07:00' };
+    expect(result.current).toEqual(current);
     expect(result.current_units).toEqual(CURRENT_BLOCK.current_units);
     // The output schema must carry the variable keys through, not just time/interval —
     // a bare z.object() would validate and then strip every requested value.
-    expect(openmeteoGetForecastTool.output.parse(result).current).toEqual(CURRENT_BLOCK.current);
+    expect(openmeteoGetForecastTool.output.parse(result).current).toEqual(current);
   });
 
   it('omits current and current_units entirely when current_variables was not requested', async () => {
@@ -1856,8 +1873,9 @@ describe('openmeteoGetForecastTool current conditions (#42)', () => {
     );
 
     expect(params.current).toEqual(['temperature_2m_max']);
+    // MOCK_RESPONSE answers at PDT; a November instant observes PST, an hour earlier.
     expect(result.current).toEqual({
-      time: '2026-11-17T20:45',
+      time: '2026-11-17T19:45-08:00',
       interval: 900,
       temperature_2m_max: 6,
     });
@@ -1929,7 +1947,10 @@ describe('openmeteoGetForecastTool current conditions (#42)', () => {
     expect(structured.notice).toContain('No current value for lightning_potential');
     expect(structured.notice).not.toContain('interval');
     // The null is preserved, never coerced to zero, and the row count is untouched.
-    expect(structured.current).toEqual(NULL_LIGHTNING.current);
+    expect(structured.current).toEqual({
+      ...NULL_LIGHTNING.current,
+      time: '2026-10-12T10:15-07:00',
+    });
     expect(structured.record_count).toBe(0);
     const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(allText).toContain('No current value for lightning_potential');
@@ -2142,7 +2163,7 @@ describe('openmeteoGetForecastTool tilt and azimuth (#101)', () => {
     expect(sentParams()).toMatchObject({ tilt: 33, azimuth: 0 });
     expect(noticeOf(result)).toBeUndefined();
     expect(hourlyOf(result).at(-1)).toEqual({
-      time: '2026-11-16T13:00',
+      time: '2026-11-16T13:00-07:00',
       shortwave_radiation: 616,
       global_tilted_irradiance: 889.5,
     });
@@ -2265,5 +2286,772 @@ describe('openmeteoGetForecastTool tilt and azimuth (#101)', () => {
     const notice = noticeOf(result) ?? '';
     expect(notice.startsWith(`${HORIZONTAL} `)).toBe(true);
     expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+});
+
+describe('openmeteoGetForecastTool date range (#108)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.6062, longitude: -122.3321 };
+  const RANGE = { start_date: '2026-12-04', end_date: '2026-12-07' };
+
+  /** The upstream params the handler sent on its one call. */
+  const sentParams = () => mockGetForecast.mock.calls[0]?.[2] as Record<string, unknown>;
+
+  /**
+   * Upstream's answer to `RANGE`: the first two hours of its first day and its four days,
+   * answered at PST, the offset Seattle observes when the range is requested and on its dates.
+   */
+  const RANGE_RESPONSE = {
+    ...MOCK_RESPONSE,
+    utc_offset_seconds: -28800,
+    timezone_abbreviation: 'GMT-8',
+    hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+    hourly: { time: ['2026-12-04T00:00', '2026-12-04T01:00'], temperature_2m: [6.1, 5.8] },
+    daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+    daily: {
+      time: ['2026-12-04', '2026-12-05', '2026-12-06', '2026-12-07'],
+      temperature_2m_max: [8.7, 7.3, 6.8, 8.2],
+    },
+  };
+
+  // --- the forecast window, as every existing call sends it -------------------
+
+  it('sends forecast_days 7 and past_days 0 when a call names no window input', async () => {
+    mockGetForecast.mockResolvedValue(MOCK_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject({ forecast_days: 7, past_days: 0 });
+    expect(sentParams()).not.toHaveProperty('start_date');
+    expect(sentParams()).not.toHaveProperty('end_date');
+  });
+
+  it.each([
+    [{ forecast_days: 3 }, { forecast_days: 3, past_days: 0 }],
+    [{ past_days: 2 }, { forecast_days: 7, past_days: 2 }],
+    [{ forecast_days: 7 }, { forecast_days: 7, past_days: 0 }],
+    [
+      { forecast_days: 16, past_days: 92 },
+      { forecast_days: 16, past_days: 92 },
+    ],
+  ])('forwards %o as the forecast window %o', async (window, sent) => {
+    mockGetForecast.mockResolvedValue(MOCK_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      ...window,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject(sent);
+    expect(sentParams()).not.toHaveProperty('start_date');
+  });
+
+  it('advertises forecast_days without a default, so an omitted value is not a sent one', () => {
+    const schema = z.toJSONSchema(openmeteoGetForecastTool.input) as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(schema.properties.forecast_days).not.toHaveProperty('default');
+    expect(schema.properties.forecast_days).toMatchObject({ minimum: 1, maximum: 16 });
+    expect(openmeteoGetForecastTool.input.parse({ ...SEATTLE }).forecast_days).toBeUndefined();
+  });
+
+  // --- a date range -----------------------------------------------------------
+
+  it('forwards a date pair as the window and sends neither forecast_days nor past_days', async () => {
+    mockGetForecast.mockResolvedValue(RANGE_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject(RANGE);
+    expect(sentParams()).not.toHaveProperty('forecast_days');
+    expect(sentParams()).not.toHaveProperty('past_days');
+  });
+
+  it('returns exactly the range rows, hourly and daily, on both surfaces', async () => {
+    mockGetForecast.mockResolvedValue(RANGE_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      hourly_variables: ['temperature_2m'],
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    const structured = result.structuredContent as {
+      daily: { time: string }[];
+      hourly: { time: string }[];
+      record_count: number;
+      truncated: boolean;
+    };
+    expect(structured.daily.map((row) => row.time)).toEqual(RANGE_RESPONSE.daily.time);
+    expect(structured.hourly.map((row) => row.time)).toEqual([
+      '2026-12-04T00:00-08:00',
+      '2026-12-04T01:00-08:00',
+    ]);
+    expect(structured).toMatchObject({ record_count: 6, truncated: false });
+
+    const text = firstText(result.content);
+    expect(text).toContain('### Daily summary (4 records)');
+    expect(text).toContain('### Hourly (2 records)');
+    for (const day of RANGE_RESPONSE.daily.time) expect(text).toContain(day);
+    for (const hour of RANGE_RESPONSE.hourly.time) expect(text).toContain(hour);
+  });
+
+  it('returns the current block beside the range rows', async () => {
+    const current = { time: '2026-11-29T20:45', interval: 900, temperature_2m: 7.4 };
+    mockGetForecast.mockResolvedValue({
+      ...RANGE_RESPONSE,
+      current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+      current,
+    });
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      current_variables: ['temperature_2m'],
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject({ ...RANGE, current: ['temperature_2m'] });
+    expect(result.structuredContent).toMatchObject({
+      current: { ...current, time: '2026-11-29T20:45-08:00' },
+    });
+    const text = firstText(result.content);
+    expect(text).toContain('### Current conditions');
+    expect(text).toContain('### Daily summary (4 records)');
+  });
+
+  it('accepts a single-day range and an explicit past_days 0 beside it, sending neither window count', async () => {
+    mockGetForecast.mockResolvedValue(RANGE_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      start_date: '2026-12-04',
+      end_date: '2026-12-04',
+      past_days: 0,
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject({ start_date: '2026-12-04', end_date: '2026-12-04' });
+    expect(sentParams()).not.toHaveProperty('forecast_days');
+    expect(sentParams()).not.toHaveProperty('past_days');
+  });
+
+  it.each([
+    ['forecast_days 7 + a paired range', { forecast_days: 7, ...RANGE }],
+    ['forecast_days 3 + a lone start_date', { forecast_days: 3, start_date: '2026-12-04' }],
+    ['past_days 2 + a paired range', { past_days: 2, ...RANGE }],
+    ['past_days 2 + a lone end_date', { past_days: 2, end_date: '2026-12-07' }],
+  ])('throws forecast_window_conflict for %s, before any request', async (_label, window) => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      daily_variables: ['temperature_2m_max'],
+      ...window,
+    } as never);
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: expect.stringContaining('forecast_days/past_days cannot be combined'),
+      data: {
+        reason: 'forecast_window_conflict',
+        recovery: { hint: expect.stringContaining('start_date') },
+      },
+    });
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['start_date only', { start_date: '2026-12-04' }, 'start_date'],
+    ['end_date only', { end_date: '2026-12-07' }, 'end_date'],
+  ])('throws date_range_incomplete with %s, before any request', async (_label, dates, named) => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      daily_variables: ['temperature_2m_max'],
+      ...dates,
+    } as never);
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: expect.stringContaining(`only ${named} was provided`),
+      data: {
+        reason: 'date_range_incomplete',
+        recovery: { hint: expect.stringContaining('forecast_days') },
+      },
+    });
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('throws date_order_invalid for a reversed pair, before any request', async () => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      start_date: '2026-12-07',
+      end_date: '2026-12-04',
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: 'end_date (2026-12-04) is before start_date (2026-12-07).',
+      data: {
+        reason: 'date_order_invalid',
+        recovery: { hint: 'Ensure end_date is on or after start_date.' },
+      },
+    });
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('reports the window conflict, not the pairing or the order, when both windows arrive', async () => {
+    for (const dates of [
+      { start_date: '2026-12-04' },
+      { start_date: '2026-12-07', end_date: '2026-12-04' },
+    ]) {
+      const error = await wireError(openmeteoGetForecastTool, {
+        ...SEATTLE,
+        forecast_days: 7,
+        daily_variables: ['temperature_2m_max'],
+        ...dates,
+      } as never);
+      expect(error.data?.reason).toBe('forecast_window_conflict');
+    }
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('names a shorter date range among the narrowing levers when upstream refuses the volume', async () => {
+    mockGetForecast.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      error: true,
+      reason: TOO_MUCH_DATA_REASON,
+    });
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      hourly_variables: ['temperature_2m'],
+    });
+
+    expect(error.data?.reason).toBe('request_too_large');
+    expect(error.message).toContain('a shorter start_date–end_date range');
+    expect(error.data?.recovery?.hint).toContain('a shorter start_date–end_date range');
+  });
+
+  it('spills a wide date range to DataCanvas like a wide past_days window', async () => {
+    const time = hourlyTimes(2616, '2026-08-29T00:00');
+    mockGetForecast.mockResolvedValue({ ...MOCK_RESPONSE, hourly: wideHourlyBlock(time) });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_fc108' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-fc-108' }) };
+
+    const ctx = createMockContext({ errors: openmeteoGetForecastTool.errors });
+    const result = await openmeteoGetForecastTool.handler(
+      openmeteoGetForecastTool.input.parse({
+        ...SEATTLE,
+        start_date: '2026-08-29',
+        end_date: '2026-12-15',
+        hourly_variables: ['temperature_2m', 'precipitation'],
+      }),
+      ctx,
+    );
+
+    expect(result).toMatchObject({
+      truncated: true,
+      canvas_id: 'canvas-fc-108',
+      table_name: 'spilled_fc108',
+      record_count: 2616,
+    });
+    expect(String(getEnrichment(ctx).notice)).toContain('spilled_fc108');
+  });
+
+  it('names the range, not past_days / forecast_days, as the lever of a canvas-less range preview', async () => {
+    const time = hourlyTimes(2616, '2026-08-29T00:00');
+    mockGetForecast.mockResolvedValue({ ...MOCK_RESPONSE, hourly: wideHourlyBlock(time) });
+    mockCanvasInstance = undefined; // CANVAS_PROVIDER_TYPE=none
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      start_date: '2026-08-29',
+      end_date: '2026-12-15',
+      hourly_variables: ['temperature_2m', 'precipitation'],
+    });
+
+    expectNoCanvasDisclosureOnce(result, 'a shorter start_date–end_date range');
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).not.toContain('past_days');
+    expect(firstText(result.content)).not.toContain('fewer past_days');
+  });
+
+  it('echoes the range on both surfaces, and a call without one carries neither key', async () => {
+    mockGetForecast.mockResolvedValue(RANGE_RESPONSE);
+    const ranged = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      daily_variables: ['temperature_2m_max'],
+    });
+    expect(ranged.structuredContent).toMatchObject(RANGE);
+    expect(firstText(ranged.content)).toContain('**Date range:** 2026-12-04 to 2026-12-07');
+
+    mockGetForecast.mockResolvedValue(MOCK_RESPONSE);
+    const windowed = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+    });
+    // Serialized, as the wire carries it: an undefined value leaves no key behind.
+    const wire = JSON.parse(JSON.stringify(windowed.structuredContent)) as Record<string, unknown>;
+    expect(wire).not.toHaveProperty('start_date');
+    expect(wire).not.toHaveProperty('end_date');
+    expect(firstText(windowed.content)).not.toContain('Date range');
+  });
+
+  // --- days, Open-Meteo-adjacent shorthand for forecast_days -----------------
+
+  it('sends days as forecast_days', async () => {
+    mockGetForecast.mockResolvedValue(MOCK_RESPONSE);
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      days: 3,
+      hourly_variables: ['temperature_2m'],
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(sentParams()).toMatchObject({ forecast_days: 3, past_days: 0 });
+  });
+
+  it('rejects days sent beside forecast_days as an alias of it', async () => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      days: 3,
+      forecast_days: 5,
+      hourly_variables: ['temperature_2m'],
+    } as never);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.recovery?.hint).toBe(
+      'days is an alias of forecast_days; send one of them, not both.',
+    );
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('treats days beside a date range as the forecast_days conflict it stands for', async () => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      ...RANGE,
+      days: 3,
+      daily_variables: ['temperature_2m_max'],
+    } as never);
+
+    expect(error.data?.reason).toBe('forecast_window_conflict');
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+});
+
+/*
+ * Wiring only: the conversion's value table (both DST directions, the repeated hour,
+ * GMT, zones the runtime cannot resolve, sub-minute offsets, the lookup bound) lives in
+ * tests/tools/instant-offsets.test.ts, and the notice's in tests/tools/response-notice.test.ts.
+ */
+describe('openmeteoGetForecastTool offset-suffixed instants (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.6062, longitude: -122.3321, timezone: 'America/Los_Angeles' };
+
+  /**
+   * Live capture, Seattle past_days 31 + forecast_days 2, answered on 2026-11-29 (PST):
+   * upstream labels every time at the request-time offset, −28800, so the rows around the
+   * 2026-11-01 fall-back change carry no repeated hour. Sliced to the change.
+   */
+  const FALL_BACK = {
+    latitude: 47.595562,
+    longitude: -122.32443,
+    generationtime_ms: 0.96,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    elevation: 59,
+    current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+    current: { time: '2026-11-29T21:00', interval: 900, temperature_2m: 7.8 },
+    hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+    hourly: {
+      time: [
+        '2026-10-31T23:00',
+        '2026-11-01T00:00',
+        '2026-11-01T01:00',
+        '2026-11-01T02:00',
+        '2026-11-01T03:00',
+      ],
+      temperature_2m: [4.9, 4.7, 5.7, 5.6, 6.0],
+    },
+    daily_units: {
+      time: 'iso8601',
+      sunrise: 'iso8601',
+      sunset: 'iso8601',
+      temperature_2m_max: '°C',
+    },
+    daily: {
+      time: ['2026-10-29', '2026-10-30', '2026-10-31', '2026-11-01', '2026-11-02'],
+      sunrise: [
+        '2026-10-29T06:49',
+        '2026-10-30T06:50',
+        '2026-10-31T06:52',
+        '2026-11-01T06:53',
+        '2026-11-02T06:55',
+      ],
+      sunset: [
+        '2026-10-29T16:56',
+        '2026-10-30T16:54',
+        '2026-10-31T16:53',
+        '2026-11-01T16:51',
+        '2026-11-02T16:50',
+      ],
+      temperature_2m_max: [12.3, 8.8, 10.7, 9.0, 9.0],
+    },
+  };
+
+  const FALL_BACK_INPUT = {
+    ...SEATTLE,
+    current_variables: ['temperature_2m'],
+    hourly_variables: ['temperature_2m'],
+    daily_variables: ['sunrise', 'sunset', 'temperature_2m_max'],
+    past_days: 31,
+    forecast_days: 2,
+  };
+
+  /** The daily-boundary sentence for FALL_BACK: 10-29 through 11-01 start at PDT, not −08:00. */
+  const FALL_BACK_DAILY_NOTICE =
+    'Daily values for 4 dates (2026-10-29 to 2026-11-01) are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset those dates observe, so their aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.';
+
+  interface TimedPayload {
+    current: Record<string, unknown>;
+    current_units: Record<string, string>;
+    daily: Record<string, unknown>[];
+    daily_units: Record<string, string>;
+    hourly: Record<string, unknown>[];
+    hourly_units: Record<string, string>;
+    notice?: string;
+    truncated: boolean;
+    utc_offset_seconds: number;
+  }
+  const structuredOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.structuredContent as unknown as TimedPayload;
+
+  it('renders hourly, current, sunrise, and sunset at the offset each instant observes (step 2)', async () => {
+    mockGetForecast.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    // The repeated fall-back hour is two strings; the rows before the change move an hour.
+    expect(structured.hourly.map((row) => row.time)).toEqual([
+      '2026-11-01T00:00-07:00',
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T02:00-08:00',
+      '2026-11-01T03:00-08:00',
+    ]);
+    expect(structured.hourly.map((row) => row.temperature_2m)).toEqual(
+      FALL_BACK.hourly.temperature_2m,
+    );
+    // In the request-time season: upstream's wall clock plus the suffix.
+    expect(structured.current.time).toBe('2026-11-29T21:00-08:00');
+    expect(structured.daily).toEqual([
+      {
+        time: '2026-10-29',
+        sunrise: '2026-10-29T07:49-07:00',
+        sunset: '2026-10-29T17:56-07:00',
+        temperature_2m_max: 12.3,
+      },
+      {
+        time: '2026-10-30',
+        sunrise: '2026-10-30T07:50-07:00',
+        sunset: '2026-10-30T17:54-07:00',
+        temperature_2m_max: 8.8,
+      },
+      {
+        time: '2026-10-31',
+        sunrise: '2026-10-31T07:52-07:00',
+        sunset: '2026-10-31T17:53-07:00',
+        temperature_2m_max: 10.7,
+      },
+      {
+        time: '2026-11-01',
+        sunrise: '2026-11-01T06:53-08:00',
+        sunset: '2026-11-01T16:51-08:00',
+        temperature_2m_max: 9.0,
+      },
+      {
+        time: '2026-11-02',
+        sunrise: '2026-11-02T06:55-08:00',
+        sunset: '2026-11-02T16:50-08:00',
+        temperature_2m_max: 9.0,
+      },
+    ]);
+    expect(structured.utc_offset_seconds).toBe(-28800);
+    expect(structured.hourly_units).toEqual(FALL_BACK.hourly_units);
+    expect(structured.daily_units).toEqual(FALL_BACK.daily_units);
+    expect(structured.current_units).toEqual(FALL_BACK.current_units);
+    expect(structured.notice).toBe(FALL_BACK_DAILY_NOTICE);
+
+    const text = firstText(result.content);
+    expect(text).toContain('**2026-11-01T01:00-07:00** — temperature_2m: 4.7');
+    expect(text).toContain('**2026-11-01T01:00-08:00** — temperature_2m: 5.7');
+    expect(text).toContain('**2026-11-29T21:00-08:00** (interval: 900s) — temperature_2m: 7.8');
+    expect(text).toContain(
+      '**2026-10-29** — sunrise: 2026-10-29T07:49-07:00 | sunset: 2026-10-29T17:56-07:00 | temperature_2m_max: 12.3',
+    );
+    expect(text).toContain('**utc_offset_seconds:** -28800');
+    expect(renderedText(trailerOf(result))).toBe(FALL_BACK_DAILY_NOTICE);
+  });
+
+  it('says nothing about daily boundaries when only sunrise and sunset are requested', async () => {
+    const { temperature_2m_max: _max, ...daily } = FALL_BACK.daily;
+    const { temperature_2m_max: _unit, ...dailyUnits } = FALL_BACK.daily_units;
+    mockGetForecast.mockResolvedValue({
+      ...FALL_BACK,
+      current: undefined,
+      current_units: undefined,
+      hourly: undefined,
+      hourly_units: undefined,
+      daily,
+      daily_units: dailyUnits,
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      daily_variables: ['sunrise', 'sunset'],
+      past_days: 31,
+      forecast_days: 2,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.daily[0]?.sunrise).toBe('2026-10-29T07:49-07:00');
+    expect(structured).not.toHaveProperty('notice');
+  });
+
+  it('reads coverage notices off the converted times, and the daily-boundary sentence after them', async () => {
+    mockGetForecast.mockResolvedValue({
+      ...FALL_BACK,
+      current: undefined,
+      current_units: undefined,
+      hourly: { ...FALL_BACK.hourly, temperature_2m: [null, 4.7, 5.7, 5.6, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...FALL_BACK_INPUT,
+      current_variables: undefined,
+    });
+
+    expect(structuredOf(result).notice).toBe(
+      `Partial hourly coverage for temperature_2m: data runs 2026-11-01T01:00-07:00 to 2026-11-01T02:00-08:00, and 2 of 5 rows are null. ${FALL_BACK_DAILY_NOTICE}`,
+    );
+  });
+
+  it('renders at utc_offset_seconds and says so when the runtime cannot resolve the echoed zone', async () => {
+    // Stands in for a zone Open-Meteo accepts and this runtime's Intl rejects (Bun rejects
+    // PST8PDT and EST5EDT); a name no runtime resolves keeps the case runtime-independent.
+    mockGetForecast.mockResolvedValue({ ...FALL_BACK, timezone: 'Zone/NotInIntl' });
+
+    const result = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.current.time).toBe('2026-11-29T21:00-08:00');
+    expect(structured.daily[0]?.sunrise).toBe('2026-10-29T06:49-08:00');
+    expect(structured.notice).toBe(
+      'This server cannot resolve the time zone Zone/NotInIntl, so per-instant offsets are unavailable and every time in this response is given at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.',
+    );
+  });
+
+  /*
+   * The service stamps each answer with its Date header; at that instant utc_offset_seconds
+   * is the zone's offset by Open-Meteo's own data. FALL_BACK is answered at −08:00, which
+   * every runtime gives Seattle in November and none gives it in July: a July stamp is a
+   * disagreement this test controls, whatever tz data the runtime carries.
+   */
+  const NOVEMBER_ANSWER = new Date('2026-11-30T05:00:00Z');
+  const JULY_ANSWER = new Date('2026-07-01T19:00:00Z');
+
+  /** What the response says when this server's zone data gives Seattle −07:00 at JULY_ANSWER. */
+  const DISAGREEING_ZONE_NOTICE =
+    "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00 (utc_offset_seconds -28800), so per-instant offsets are not applied and every time in this response is given at UTC-08:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.";
+
+  it('keeps upstream’s offset on every time, on both surfaces, when this server’s zone data disagrees at the answering instant (F-1)', async () => {
+    mockGetForecast.mockResolvedValue({ ...FALL_BACK, answeredAt: JULY_ANSWER });
+
+    const result = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.current.time).toBe('2026-11-29T21:00-08:00');
+    expect(structured.daily.map((row) => row.sunrise)).toEqual(
+      FALL_BACK.daily.sunrise.map((time) => `${time}-08:00`),
+    );
+    expect(structured.utc_offset_seconds).toBe(-28800);
+    // The daily-boundary sentence reads off the zone data that disagrees, so it stays out.
+    expect(structured.notice).toBe(DISAGREEING_ZONE_NOTICE);
+
+    const text = firstText(result.content);
+    expect(text).toContain('**2026-11-01T01:00-08:00** — temperature_2m: 5.7');
+    expect(text).toContain('**2026-11-29T21:00-08:00** (interval: 900s) — temperature_2m: 7.8');
+    expect(text).toContain('sunrise: 2026-10-29T06:49-08:00');
+    expect(renderedText(trailerOf(result))).toBe(DISAGREEING_ZONE_NOTICE);
+  });
+
+  it('converts per instant exactly as an unstamped answer does when the zone data agrees at the answering instant', async () => {
+    mockGetForecast.mockResolvedValue(FALL_BACK);
+    const unstamped = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+    mockGetForecast.mockResolvedValue({ ...FALL_BACK, answeredAt: NOVEMBER_ANSWER });
+    const stamped = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+
+    expect(stamped).toEqual(unstamped);
+    expect(structuredOf(stamped).hourly[1]?.time).toBe('2026-11-01T01:00-07:00');
+    expect(structuredOf(stamped).notice).toBe(FALL_BACK_DAILY_NOTICE);
+  });
+
+  it('skips the check for an answer with no answering instant', async () => {
+    // Same off-season fixture as the July case: with nothing to check against, per instant.
+    mockGetForecast.mockResolvedValue({ ...FALL_BACK, answeredAt: undefined });
+
+    const result = await runToolContract(openmeteoGetForecastTool, FALL_BACK_INPUT);
+
+    expect(structuredOf(result).hourly[0]?.time).toBe('2026-11-01T00:00-07:00');
+    expect(structuredOf(result).notice).toBe(FALL_BACK_DAILY_NOTICE);
+  });
+
+  it('keeps Havana at Open-Meteo’s UTC-04:00 whether or not the runtime agrees (live capture, F-1)', async () => {
+    // Forecast, America/Havana, forecast_days 1, answered `Date: Mon, 30 Nov 2026 06:49:43 GMT`.
+    const answeredAt = new Date('Mon, 30 Nov 2026 06:49:43 GMT');
+    const time = fixedOffsetHours(24, '2026-11-30T00:00');
+    mockGetForecast.mockResolvedValue({
+      latitude: 23.093145,
+      longitude: -82.37448,
+      generationtime_ms: 0.09,
+      utc_offset_seconds: -14400,
+      timezone: 'America/Havana',
+      timezone_abbreviation: 'GMT-4',
+      elevation: 14,
+      current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+      current: { time: '2026-11-30T02:45', interval: 900, temperature_2m: 23.1 },
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time, temperature_2m: time.map((_, i) => 23 + (i % 7) / 10) },
+      daily_units: { time: 'iso8601', sunrise: 'iso8601', temperature_2m_max: '°C' },
+      daily: { time: ['2026-11-30'], sunrise: ['2026-11-30T07:53'], temperature_2m_max: [29.5] },
+      answeredAt,
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 23.11,
+      longitude: -82.37,
+      current_variables: ['temperature_2m'],
+      hourly_variables: ['temperature_2m'],
+      daily_variables: ['sunrise', 'temperature_2m_max'],
+      forecast_days: 1,
+      timezone: 'America/Havana',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.current.time).toBe('2026-11-30T02:45-04:00');
+    expect(structured.hourly.map((row) => row.time)).toEqual(time.map((t) => `${t}-04:00`));
+    expect(structured.daily[0]?.sunrise).toBe('2026-11-30T07:53-04:00');
+
+    // Node 26.13.1 (tz 2026e) gives Havana UTC-05:00 then; tz 2026f and Open-Meteo, UTC-04:00.
+    const runtimeOffset = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Havana',
+      timeZoneName: 'longOffset',
+    })
+      .formatToParts(answeredAt)
+      .find((part) => part.type === 'timeZoneName')?.value;
+    if (runtimeOffset === 'GMT-04:00') {
+      expect(structured).not.toHaveProperty('notice');
+    } else {
+      expect(structured.notice).toContain(
+        `This server's time-zone data gives America/Havana UTC${runtimeOffset?.slice(3)} at the moment Open-Meteo answered, where Open-Meteo applied UTC-04:00 (utc_offset_seconds -14400)`,
+      );
+    }
+  });
+
+  it.each([
+    ['canvas enabled', true],
+    ['canvas disabled', false],
+  ])(
+    'stages and previews the converted times on a spilled response — %s',
+    async (_label, canvasEnabled) => {
+      // past_days 92 + forecast_days 16 from 2026-11-29: 108 days across the fall-back change.
+      const time = fixedOffsetHours(2592, '2026-08-29T00:00');
+      mockGetForecast.mockResolvedValue({
+        ...FALL_BACK,
+        current: undefined,
+        current_units: undefined,
+        hourly: { time, temperature_2m: time.map((_, i) => 10 + (i % 17) / 10) },
+        daily: undefined,
+        daily_units: undefined,
+      });
+      if (canvasEnabled) {
+        mockSpillover.mockResolvedValue({
+          spilled: true,
+          handle: { rowCount: time.length, tableName: 'spilled_offsets' },
+          previewRows: [],
+        });
+        mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offsets' }) };
+      }
+
+      const result = await runToolContract(openmeteoGetForecastTool, {
+        ...SEATTLE,
+        hourly_variables: ['temperature_2m'],
+        past_days: 92,
+        forecast_days: 16,
+      });
+
+      const structured = structuredOf(result);
+      expect(structured.truncated).toBe(true);
+      expect(structured.utc_offset_seconds).toBe(-28800);
+      // Upstream's first label, 2026-08-29T00:00 at −08:00, is 01:00 under PDT.
+      expect(structured.hourly[0]?.time).toBe('2026-08-29T01:00-07:00');
+      expect(firstText(result.content)).toContain(
+        '**2026-08-29T01:00-07:00** — temperature_2m: 10',
+      );
+      if (!canvasEnabled) return;
+      const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+      const staged = source.map((row) => row.time);
+      expect(staged).toHaveLength(2592);
+      expect(staged.filter((t) => String(t).startsWith('2026-11-01T01:'))).toEqual([
+        '2026-11-01T01:00-07:00',
+        '2026-11-01T01:00-08:00',
+      ]);
+      expect(staged.at(-1)).toBe('2026-12-14T23:00-08:00');
+    },
+  );
+
+  it('describes the offset-suffixed times and utc_offset_seconds on its schema', () => {
+    const { shape } = openmeteoGetForecastTool.output;
+    expect(shape.utc_offset_seconds.description).toMatch(/window and each daily row/);
+    expect(shape.hourly.description).toContain('"2024-03-10T03:00-07:00"');
+    expect(shape.daily.description).toMatch(/sunrise and sunset carry the UTC offset/);
+    expect(shape.current.unwrap().shape.time.description).toContain('2026-11-29T14:15-08:00');
+    expect(openmeteoGetForecastTool.description).toMatch(/UTC offset that instant observes/);
   });
 });

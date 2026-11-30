@@ -244,7 +244,8 @@ describe('inline preview budget per branch (#95)', () => {
         expect(cost(payload.hourly) + cost(payload.daily)).toBeLessThanOrEqual(
           CANVAS_PREVIEW_CHARS,
         );
-        expect(payload.hourly![0]).toMatchObject({ time: '2026-01-01T00:00' });
+        // A GMT envelope: every instant carries +00:00 (#109).
+        expect(payload.hourly![0]).toMatchObject({ time: '2026-01-01T00:00+00:00' });
         expect(payload.daily![0]).toMatchObject({ time: '2026-01-01' });
 
         // content[] renders exactly the rows structuredContent carries, under the staged total.

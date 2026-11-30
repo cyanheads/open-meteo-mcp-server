@@ -7,6 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoGetAirQualityTool } from '@/mcp-server/tools/definitions/get-air-quality.tool.js';
+import { renderNotice } from '@/mcp-server/tools/response-notice.js';
 import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
 import { firstText } from '../helpers/content.js';
 import { rowBudgetFor, structuredSize } from '../helpers/inline-surface.js';
@@ -77,14 +78,14 @@ describe('openmeteoGetAirQualityTool', () => {
     const result = await openmeteoGetAirQualityTool.handler(input, ctx);
 
     expect(result.hourly).toHaveLength(2);
-    // Exact position check for both records
+    // Exact position check for both records; at utc_offset_seconds, upstream's wall clock gains the suffix.
     expect(result.hourly![0]).toEqual({
-      time: '2026-05-30T00:00',
+      time: '2026-05-30T00:00-07:00',
       pm2_5: 3.2,
       european_aqi: 10,
     });
     expect(result.hourly![1]).toEqual({
-      time: '2026-05-30T01:00',
+      time: '2026-05-30T01:00-07:00',
       pm2_5: 3.5,
       european_aqi: 11,
     });
@@ -542,7 +543,7 @@ describe('openmeteoGetAirQualityTool', () => {
 
     const notice = String(getEnrichment(ctx).notice);
     expect(notice).toContain('Partial hourly coverage for pm2_5');
-    expect(notice).toContain(`data runs ${time[65]} to ${time[71]}`);
+    expect(notice).toContain(`data runs ${time[65]}-07:00 to ${time[71]}-07:00`);
     expect(notice).toContain('65 of 72 rows are null');
     expect(notice).toContain('No hourly data for us_aqi');
     expect(notice).toContain('units are real');
@@ -758,7 +759,7 @@ describe('openmeteoGetAirQualityTool', () => {
     // read off spillover()'s own buffer — the two measure rows in different currencies.
     expect(result.hourly?.length ?? 0).toBeGreaterThan(0);
     expect(result.hourly?.length ?? 0).toBeLessThan(rows);
-    expect(result.hourly?.[0]).toMatchObject({ time: time[0] });
+    expect(result.hourly?.[0]).toMatchObject({ time: `${time[0]}-07:00` });
     expect(result.hourly).not.toEqual(previewRows);
     expect(result.data_source).toBe('CAMS');
   });
@@ -906,6 +907,7 @@ describe('openmeteoGetAirQualityTool', () => {
       latitude: 47.6,
       longitude: -122.3,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       record_count: 1,
       hourly: [{ time: '2026-05-30T00:00', pm2_5: 3.2 }],
       hourly_units: { pm2_5: 'μg/m³' },
@@ -924,6 +926,7 @@ describe('openmeteoGetAirQualityTool', () => {
         latitude: 47.6,
         longitude: -122.3,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 2232,
         hourly: [{ time: '2026-04-30T00:00', pm2_5: 3.2 }],
         hourly_units: { pm2_5: 'μg/m³' },
@@ -944,6 +947,7 @@ describe('openmeteoGetAirQualityTool', () => {
         latitude: 47.6,
         longitude: -122.3,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 2232,
         hourly: [{ time: '2026-04-30T00:00', pm2_5: 3.2 }],
         hourly_units: { pm2_5: 'μg/m³' },
@@ -974,6 +978,7 @@ describe('openmeteoGetAirQualityTool', () => {
         latitude: 47.6,
         longitude: -122.3,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         record_count: 50,
         hourly,
         hourly_units: { pm2_5: 'μg/m³' },
@@ -1046,13 +1051,14 @@ describe('openmeteoGetAirQualityTool current conditions (#42)', () => {
         ...CURRENT_BLOCK,
       },
     );
+    const current = { ...CURRENT_BLOCK.current, time: '2026-05-30T14:00-07:00' };
     expect(result.hourly).toBeUndefined();
     expect(result.record_count).toBe(0);
-    expect(result.current).toEqual(CURRENT_BLOCK.current);
+    expect(result.current).toEqual(current);
     expect(result.current_units).toEqual(CURRENT_BLOCK.current_units);
     expect(result.data_source).toBe('CAMS');
     // The output schema carries the pollutant keys through, not just time/interval.
-    expect(openmeteoGetAirQualityTool.output.parse(result).current).toEqual(CURRENT_BLOCK.current);
+    expect(openmeteoGetAirQualityTool.output.parse(result).current).toEqual(current);
   });
 
   it('omits current and current_units when not requested', async () => {
@@ -1144,7 +1150,7 @@ describe('openmeteoGetAirQualityTool current conditions (#42)', () => {
     expect(structured.notice).toContain('No current value for grass_pollen');
     expect(structured.notice).not.toContain('pm2_5');
     expect(structured.notice).not.toContain('interval');
-    expect(structured.current).toEqual(current);
+    expect(structured.current).toEqual({ ...current, time: '2026-10-12T10:00-07:00' });
     expect(structured.record_count).toBe(0);
     const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(allText).toContain('No current value for grass_pollen');
@@ -1281,5 +1287,251 @@ describe('openmeteoGetAirQualityTool current interval wording (#42, #67)', () =>
     );
     expect(openmeteoGetAirQualityTool.output.parse(result).current?.interval).toBe(3600);
     expect(firstText(openmeteoGetAirQualityTool.format!(result))).toContain('(interval: 3600s)');
+  });
+});
+
+describe('openmeteoGetAirQualityTool times and utc_offset_seconds (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  /**
+   * Live capture at 47.6062, −122.3321 for past_days 31, timezone America/Los_Angeles,
+   * answered on 2026-11-29 (PST): upstream labels every time at the request-time offset,
+   * −28800, so the rows around the 2026-11-01 fall-back change carry no repeated hour.
+   */
+  const FALL_BACK = {
+    latitude: 47.600006,
+    longitude: -122.3,
+    generationtime_ms: 0.17,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    elevation: 59,
+    current_units: { time: 'iso8601', interval: 'seconds', pm2_5: 'μg/m³' },
+    current: { time: '2026-11-29T20:00', interval: 3600, pm2_5: 10.4 },
+    hourly_units: { time: 'iso8601', pm2_5: 'μg/m³' },
+    hourly: {
+      time: [
+        '2026-10-31T23:00',
+        '2026-11-01T00:00',
+        '2026-11-01T01:00',
+        '2026-11-01T02:00',
+        '2026-11-01T03:00',
+      ],
+      pm2_5: [9.4, 9.7, 10.7, 11.0, 11.0],
+    },
+  };
+
+  const FALL_BACK_INPUT = {
+    latitude: 47.6062,
+    longitude: -122.3321,
+    current_variables: ['pm2_5'],
+    hourly_variables: ['pm2_5'],
+    past_days: 31,
+    forecast_days: 1,
+    timezone: 'America/Los_Angeles',
+  };
+
+  interface TimedPayload {
+    current: Record<string, unknown>;
+    current_units: Record<string, string>;
+    hourly: Record<string, unknown>[];
+    hourly_units: Record<string, string>;
+    notice?: string;
+    utc_offset_seconds?: number;
+  }
+
+  it('renders hourly and current times at the offset each instant observes', async () => {
+    mockGetAirQuality.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as TimedPayload;
+    // The repeated fall-back hour is two strings; the rows before the change move an hour.
+    expect(structured.hourly.map((row) => row.time)).toEqual([
+      '2026-11-01T00:00-07:00',
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T02:00-08:00',
+      '2026-11-01T03:00-08:00',
+    ]);
+    expect(structured.hourly.map((row) => row.pm2_5)).toEqual(FALL_BACK.hourly.pm2_5);
+    // In the request-time season: upstream's wall clock plus the suffix.
+    expect(structured.current.time).toBe('2026-11-29T20:00-08:00');
+    expect(structured.hourly_units).toEqual(FALL_BACK.hourly_units);
+    expect(structured.current_units).toEqual(FALL_BACK.current_units);
+    // No daily block, so no daily-boundary sentence.
+    expect(structured.notice).toBeUndefined();
+    const text = firstText(result.content);
+    expect(text).toContain('**2026-11-01T01:00-07:00** — pm2_5: 9.7');
+    expect(text).toContain('**2026-11-01T01:00-08:00** — pm2_5: 10.7');
+    expect(text).toContain('**2026-11-29T20:00-08:00** (interval: 3600s) — pm2_5: 10.4');
+  });
+
+  it('reads coverage notices off the converted times', async () => {
+    mockGetAirQuality.mockResolvedValue({
+      ...FALL_BACK,
+      hourly: { ...FALL_BACK.hourly, pm2_5: [null, 9.7, 10.7, 11.0, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      ...FALL_BACK_INPUT,
+      current_variables: undefined,
+    });
+
+    expect((result.structuredContent as unknown as TimedPayload).notice).toBe(
+      'Partial hourly coverage for pm2_5: data runs 2026-11-01T01:00-07:00 to 2026-11-01T02:00-08:00, and 2 of 5 rows are null.',
+    );
+  });
+
+  it('stages the converted times on the canvas', async () => {
+    // 2026-03-08 is the spring-forward night: upstream's 02:00 at −08:00 is 03:00 PDT.
+    const time = hourlyTimes(2232, '2026-02-01T00:00');
+    mockGetAirQuality.mockResolvedValue({
+      ...FALL_BACK,
+      current: undefined,
+      current_units: undefined,
+      hourly: {
+        time,
+        pm2_5: time.map((_, i) => 3 + (i % 40) / 10),
+        european_aqi: time.map((_, i) => 10 + (i % 30)),
+      },
+      hourly_units: { time: 'iso8601', pm2_5: 'μg/m³', european_aqi: 'EAQI' },
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_offsets' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offsets' }) };
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 47.6062,
+      longitude: -122.3321,
+      hourly_variables: ['pm2_5', 'european_aqi'],
+      start_date: '2026-02-01',
+      end_date: '2026-05-04',
+      timezone: 'America/Los_Angeles',
+    });
+
+    const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+    const staged = source.map((row) => row.time);
+    expect(staged).toHaveLength(2232);
+    expect(staged[0]).toBe('2026-02-01T00:00-08:00');
+    expect(staged).toContain('2026-03-08T01:00-08:00');
+    expect(staged.filter((time) => String(time).startsWith('2026-03-08T02:'))).toEqual([]);
+    expect(staged).toContain('2026-03-08T03:00-07:00');
+    // Upstream's last label, 2026-05-04T23:00 at −08:00, is local midnight under PDT.
+    expect(staged.at(-1)).toBe('2026-05-05T00:00-07:00');
+    const structured = result.structuredContent as unknown as TimedPayload & { truncated: boolean };
+    expect(structured.truncated).toBe(true);
+    expect(structured.hourly[0]?.time).toBe('2026-02-01T00:00-08:00');
+  });
+
+  it('renders at utc_offset_seconds and says so when the runtime cannot resolve the echoed zone', async () => {
+    // Stands in for a zone Open-Meteo accepts and this runtime's Intl rejects (Bun rejects
+    // PST8PDT and EST5EDT); a name no runtime resolves keeps the case runtime-independent.
+    mockGetAirQuality.mockResolvedValue({ ...FALL_BACK, timezone: 'Zone/NotInIntl' });
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.current.time).toBe('2026-11-29T20:00-08:00');
+    const notice =
+      'This server cannot resolve the time zone Zone/NotInIntl, so per-instant offsets are unavailable and every time in this response is given at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.';
+    expect(structured.notice).toBe(notice);
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain('**2026-11-01T01:00-08:00** — pm2_5: 10.7');
+    expect(text).toContain(renderNotice(notice));
+  });
+
+  it('keeps utc_offset_seconds on every time when this server’s zone data disagrees at the answering instant (F-1)', async () => {
+    // Every runtime gives Seattle −07:00 in July, so a July stamp on a −08:00 answer disagrees.
+    mockGetAirQuality.mockResolvedValue({
+      ...FALL_BACK,
+      answeredAt: new Date('2026-07-01T19:00:00Z'),
+    });
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, FALL_BACK_INPUT);
+
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.current.time).toBe('2026-11-29T20:00-08:00');
+    expect(structured.notice).toBe(
+      "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00 (utc_offset_seconds -28800), so per-instant offsets are not applied and every time in this response is given at UTC-08:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.",
+    );
+  });
+
+  it('returns upstream utc_offset_seconds on both surfaces', async () => {
+    mockGetAirQuality.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, FALL_BACK_INPUT);
+
+    const structured = result.structuredContent as unknown as TimedPayload;
+    expect(structured.utc_offset_seconds).toBe(-28800);
+    expect(firstText(result.content)).toContain(
+      '**Location:** 47.600006, -122.3 | **Timezone:** America/Los_Angeles | **utc_offset_seconds:** -28800\n',
+    );
+    expect(openmeteoGetAirQualityTool.output.shape.utc_offset_seconds.description).toMatch(
+      /bounds the requested window/,
+    );
+  });
+
+  it('returns utc_offset_seconds on a current-only call', async () => {
+    const { hourly: _hourly, hourly_units: _units, ...currentOnly } = FALL_BACK;
+    mockGetAirQuality.mockResolvedValue(currentOnly);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 47.6062,
+      longitude: -122.3321,
+      current_variables: ['pm2_5'],
+    });
+
+    expect((result.structuredContent as unknown as TimedPayload).utc_offset_seconds).toBe(-28800);
+  });
+
+  it.each([
+    ['canvas enabled', true],
+    ['canvas disabled', false],
+  ])('returns utc_offset_seconds on a spilled response — %s', async (_label, canvasEnabled) => {
+    const time = hourlyTimes(2232);
+    mockGetAirQuality.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      hourly: {
+        time,
+        pm2_5: time.map((_, i) => 3 + (i % 40) / 10),
+        european_aqi: time.map((_, i) => 10 + (i % 30)),
+      },
+    });
+    if (canvasEnabled) {
+      mockSpillover.mockResolvedValue({
+        spilled: true,
+        handle: { rowCount: time.length, tableName: 'spilled_offset' },
+        previewRows: [],
+      });
+      mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offset' }) };
+    }
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 47.6062,
+      longitude: -122.3321,
+      hourly_variables: ['pm2_5', 'european_aqi'],
+      past_days: 92,
+    });
+
+    const structured = result.structuredContent as unknown as TimedPayload & { truncated: boolean };
+    expect(structured.truncated).toBe(true);
+    expect(structured.utc_offset_seconds).toBe(-25200);
+    expect(firstText(result.content)).toContain('**utc_offset_seconds:** -25200');
   });
 });

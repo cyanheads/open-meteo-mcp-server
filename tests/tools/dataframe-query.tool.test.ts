@@ -1162,11 +1162,15 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
   });
 });
 
-/** Hourly timestamps as Open-Meteo stages them (`YYYY-MM-DDTHH:MM`), from 2024-01-01 by default. */
+/**
+ * Hourly timestamps as the weather tools stage them for a GMT location
+ * (`YYYY-MM-DDTHH:MM+00:00`), from 2024-01-01 by default.
+ */
 function hourlyTimes(count: number, from = '2024-01-01T00:00'): string[] {
   const start = Date.parse(`${from}:00Z`);
-  return Array.from({ length: count }, (_, i) =>
-    new Date(start + i * 3_600_000).toISOString().slice(0, 16),
+  return Array.from(
+    { length: count },
+    (_, i) => `${new Date(start + i * 3_600_000).toISOString().slice(0, 16)}+00:00`,
   );
 }
 
@@ -1390,8 +1394,8 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
       (time, i) => ({
         time,
         temperature_2m_max: [4, 6, 7, 9][i],
-        sunrise: `${time}T07:4${i}`,
-        sunset: `${time}T17:0${i}`,
+        sunrise: `${time}T07:4${i}-08:00`,
+        sunset: `${time}T17:0${i}-08:00`,
       }),
     );
     const hourlyRecords = hourlyTimes(48, '2024-01-31T00:00').map((time) => ({
@@ -1466,12 +1470,12 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
         reporting: Number(row.members_reporting),
       }));
       expect(rows).toEqual([
-        { time: '2026-07-30T00:00', over: 3, reporting: 5 },
-        { time: '2026-07-30T01:00', over: 0, reporting: 5 },
-        { time: '2026-07-30T02:00', over: 2, reporting: 3 },
-        { time: '2026-07-30T03:00', over: 5, reporting: 5 },
-        { time: '2026-07-30T04:00', over: 0, reporting: 0 },
-        { time: '2026-07-30T05:00', over: 0, reporting: 0 },
+        { time: '2026-07-30T00:00+00:00', over: 3, reporting: 5 },
+        { time: '2026-07-30T01:00+00:00', over: 0, reporting: 5 },
+        { time: '2026-07-30T02:00+00:00', over: 2, reporting: 3 },
+        { time: '2026-07-30T03:00+00:00', over: 5, reporting: 5 },
+        { time: '2026-07-30T04:00+00:00', over: 0, reporting: 0 },
+        { time: '2026-07-30T05:00+00:00', over: 0, reporting: 0 },
       ]);
     });
 
@@ -1494,7 +1498,7 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
       const instance = await canvas.acquire(canvasId, createMockContext({ tenantId: TENANT }));
       const { tableName } = await stageSpill(instance, [
         {
-          time: '2026-07-30T00:00',
+          time: '2026-07-30T00:00+00:00',
           precipitation_ncep_gefs025: 9,
           precipitation_member01_ncep_gefs025: 0.7,
           precipitation_member02_ncep_gefs025: 0.2,
@@ -1557,6 +1561,184 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
         { context: { tenantId: TENANT } },
       );
       expect(error.message).toContain('strftime(VARCHAR, STRING_LITERAL)');
+    });
+  });
+
+  /**
+   * The offset-suffixed `time` the weather tools stage (#109), run against the casts and the
+   * ordering the `sql` description states, on fall-back nights west of UTC (Seattle) and
+   * east of it (Sydney), where text order and instant order part. Each table is staged in
+   * reverse, so no result leans on insertion order.
+   */
+  describe('offset-suffixed time (#109)', () => {
+    const description = openmeteoDataframeQueryTool.input.shape.sql.description ?? '';
+    const examples = [...description.matchAll(/`(SELECT [^`]+)`/g)].map((m) => m[1] as string);
+    const dateExample = examples.find((sql) => sql.includes('strftime')) as string;
+    const memberExample = examples.find((sql) => sql.includes('COLUMNS(')) as string;
+
+    /** Sydney's 2024-04-07 fall-back as the tools stage it: 02:00 at +11:00, then at +10:00. */
+    const SYDNEY = [
+      '2024-04-07T01:00+11:00',
+      '2024-04-07T02:00+11:00',
+      '2024-04-07T02:00+10:00',
+      '2024-04-07T03:00+10:00',
+    ];
+    /** Seattle's 2026-11-01 fall-back: 01:00 at −07:00, then at −08:00. */
+    const SEATTLE = [
+      '2026-11-01T00:00-07:00',
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T02:00-08:00',
+    ];
+    const tables = { sydney: '', seattle: '', months: '', flood: '' };
+
+    /** Two members over 0.5, one, one, none — beside a control run the pattern must skip. */
+    const memberRecords = (times: readonly string[]) =>
+      times.map((time, i) => ({
+        time,
+        precipitation: 9,
+        precipitation_member01: [0.6, 0.2, 0.9, 0][i],
+        precipitation_member02: [0.7, 0.8, 0.1, 0][i],
+      }));
+
+    beforeAll(async () => {
+      const instance = await canvas.acquire(canvasId, createMockContext({ tenantId: TENANT }));
+      const stage = async (records: Record<string, unknown>[]) =>
+        (await stageSpill(instance, records.reverse() as Parameters<typeof stageSpill>[1]))
+          .tableName;
+      tables.sydney = await stage(memberRecords(SYDNEY));
+      tables.seattle = await stage(memberRecords(SEATTLE));
+      // 20:00 at −07:00 on July 31 is August 1 in UTC: a local month apart.
+      tables.months = await stage([
+        { time: '2024-07-31T20:00-07:00', temperature_2m: 1 },
+        { time: '2024-08-01T00:00-07:00', temperature_2m: 3 },
+      ]);
+      // An openmeteo_get_flood table under ensemble: true: daily rows, members beside the control run.
+      tables.flood = await stage(
+        ['2026-11-28', '2026-11-29', '2026-11-30'].map((time, i) => ({
+          time,
+          river_discharge: 0.4,
+          river_discharge_member01: [0.6, 0.1, 0.9][i],
+          river_discharge_member02: [0.7, 0.2, 0.3][i],
+          river_discharge_member03: [0.8, 0.3, null][i],
+        })),
+      );
+    });
+
+    const rowsOf = async (sql: string) => {
+      const result = await run(sql);
+      expect(result.isError).toBeFalsy();
+      return (result.structuredContent as Structured).rows;
+    };
+
+    it('says what each cast keeps, and orders the member example by the instant', () => {
+      expect(description).toContain('YYYY-MM-DDTHH:MM±HH:MM on hourly rows');
+      expect(description).toContain('CAST(time AS TIMESTAMP) keeps the local wall clock');
+      expect(description).toContain('CAST(time AS TIMESTAMPTZ) keeps the instant');
+      expect(memberExample.endsWith('ORDER BY CAST(time AS TIMESTAMPTZ)')).toBe(true);
+    });
+
+    it("displays a selected TIMESTAMPTZ at the server's offset, not the row's, which is why the description sends the local clock to time", async () => {
+      expect(description).toContain(
+        "A selected TIMESTAMPTZ value displays at this server's own UTC offset, not the location's, so select time for the local clock.",
+      );
+      const rows = await rowsOf(
+        `SELECT time, CAST(time AS TIMESTAMPTZ) AS instant FROM ${tables.sydney} ORDER BY CAST(time AS TIMESTAMPTZ)`,
+      );
+      // e.g. "2024-04-06 08:00:00-08" for 2024-04-07T02:00+10:00 on a Seattle host.
+      const shown = rows.map((row) => {
+        const [, clock, offset = ''] =
+          /^(.{19})([+-]\d\d(?::\d\d)?)$/.exec(String(row.instant)) ?? [];
+        const iso = `${clock?.replace(' ', 'T')}${offset}${offset.length === 3 ? ':00' : ''}`;
+        return { epochMs: Date.parse(iso), offset: offset.length === 3 ? `${offset}:00` : offset };
+      });
+      // The same instant as time on every row, but one offset for all four, where the rows carry two.
+      expect(shown.map((s) => s.epochMs)).toEqual(rows.map((row) => Date.parse(String(row.time))));
+      expect(new Set(shown.map((s) => s.offset)).size).toBe(1);
+      expect(shown.some((s, i) => !String(rows[i]?.time).endsWith(s.offset))).toBe(true);
+    });
+
+    it.each([
+      ['east of UTC', 'sydney', SYDNEY],
+      ['west of UTC', 'seattle', SEATTLE],
+    ] as const)(
+      'orders the member example by instant across a fall-back night %s',
+      async (_label, table, times) => {
+        const rows = await rowsOf(memberExample.replaceAll('<table_name>', tables[table]));
+
+        expect(
+          rows.map((row) => ({
+            time: row.time,
+            over: Number(row.members_over),
+            reporting: Number(row.members_reporting),
+          })),
+        ).toEqual(times.map((time, i) => ({ time, over: [2, 1, 1, 0][i], reporting: 2 })));
+      },
+    );
+
+    it('sorts the repeated hour east of UTC out of sequence as text, which is why the example casts', async () => {
+      const rows = await rowsOf(`SELECT time FROM ${tables.sydney} ORDER BY time`);
+      expect(rows.map((row) => row.time)).toEqual([SYDNEY[0], SYDNEY[2], SYDNEY[1], SYDNEY[3]]);
+    });
+
+    it('keeps the local wall clock under CAST(time AS TIMESTAMP): the repeated hour reads as one', async () => {
+      const rows = await rowsOf(
+        `SELECT CAST(time AS TIMESTAMP) AS local FROM ${tables.sydney} ORDER BY CAST(time AS TIMESTAMPTZ)`,
+      );
+      expect(rows.map((row) => row.local)).toEqual([
+        '2024-04-07 01:00:00',
+        '2024-04-07 02:00:00',
+        '2024-04-07 02:00:00',
+        '2024-04-07 03:00:00',
+      ]);
+      // So the monthly example groups by the local month, not the UTC one.
+      expect(
+        await rowsOf(
+          dateExample
+            .replaceAll('<table_name>', tables.months)
+            .replaceAll('<column>', 'temperature_2m'),
+        ),
+      ).toEqual([
+        { month: '2024-07', mean: 1 },
+        { month: '2024-08', mean: 3 },
+      ]);
+    });
+
+    it.each([
+      ['east of UTC', 'sydney', SYDNEY],
+      ['west of UTC', 'seattle', SEATTLE],
+    ] as const)(
+      'keeps the instant under CAST(time AS TIMESTAMPTZ) %s',
+      async (_label, table, times) => {
+        const rows = await rowsOf(
+          `SELECT time, epoch(CAST(time AS TIMESTAMPTZ)) AS epoch FROM ${tables[table]} ORDER BY CAST(time AS TIMESTAMPTZ)`,
+        );
+        expect(rows).toEqual(times.map((time) => ({ time, epoch: Date.parse(time) / 1000 })));
+        // The repeated hour: two instants an hour apart under one wall clock.
+        expect(Number(rows[2]?.epoch) - Number(rows[1]?.epoch)).toBe(3600);
+      },
+    );
+
+    it('counts a flood ensemble table with the river_discharge pattern the description names', async () => {
+      const pattern = /'(\^river_discharge_member\\d\+\$)'/.exec(description)?.[1];
+      expect(pattern).toBeDefined();
+      const rows = await rowsOf(
+        // A replacer function, since the pattern's trailing `$'` is a replacement token.
+        memberExample
+          .replaceAll("'^precipitation_member\\d+$'", () => `'${pattern}'`)
+          .replaceAll('<table_name>', tables.flood),
+      );
+      expect(
+        rows.map((row) => ({
+          time: row.time,
+          over: Number(row.members_over),
+          reporting: Number(row.members_reporting),
+        })),
+      ).toEqual([
+        { time: '2026-11-28', over: 3, reporting: 3 },
+        { time: '2026-11-29', over: 0, reporting: 3 },
+        { time: '2026-11-30', over: 1, reporting: 2 },
+      ]);
     });
   });
 

@@ -21,7 +21,7 @@ import {
   openmeteoGetHistoricalTool,
   openmeteoGetMarineTool,
 } from '@/mcp-server/tools/definitions/index.js';
-import { cleanNames } from '@/mcp-server/tools/name-input.js';
+import { cleanNames, nameList } from '@/mcp-server/tools/name-input.js';
 import { firstText } from '../helpers/content.js';
 import { cpuMicrosPerCall } from '../helpers/cpu-time.js';
 import { upstream } from '../helpers/upstream-spy.js';
@@ -397,6 +397,38 @@ describe('list forms the framework already accepts', () => {
       items: { type: 'string' },
     });
     expect(advertised.required).not.toContain('hourly_variables');
+  });
+});
+
+describe('a name list with no cap (#110)', () => {
+  /** The JSON Schema a field built from `schema` advertises, without the document's `$schema`. */
+  const advertise = (schema: ReturnType<typeof nameList>) => {
+    const { $schema: _, ...field } = schema['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    });
+    return field;
+  };
+
+  it('advertises a string array with no maxItems, beside a capped list that keeps its own', () => {
+    expect(advertise(nameList())).toStrictEqual({ type: 'array', items: { type: 'string' } });
+    expect(advertise(nameList(6))).toStrictEqual({
+      maxItems: 6,
+      type: 'array',
+      items: { type: 'string' },
+    });
+  });
+
+  it.each([
+    ['an array', names(1000)],
+    ['a comma-joined string', names(1000).join(',')],
+  ])('accepts 1,000 names as %s', (_label, value) => {
+    expect(nameList().parse(value)).toEqual(names(1000));
+  });
+
+  it('still rejects a value that is neither a list nor a joined string', () => {
+    const result = nameList().safeParse(2.5);
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).toBe('Send an array of names, not a number.');
   });
 });
 

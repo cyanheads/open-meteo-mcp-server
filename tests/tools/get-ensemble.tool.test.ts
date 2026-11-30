@@ -11,6 +11,7 @@ import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
 import { ENSEMBLE_CADENCE, findCadenceMismatches } from '@/mcp-server/tools/variable-cadence.js';
 import { renderedText } from '../helpers/commonmark.js';
 import { firstText, trailerOf } from '../helpers/content.js';
+import { fixedOffsetHours } from '../helpers/fixed-offset-hours.js';
 import { rowBudgetFor, structuredSize } from '../helpers/inline-surface.js';
 import { expectNoCanvasDisclosureOnce } from '../helpers/no-canvas.js';
 import { wireError } from '../helpers/wire-error.js';
@@ -97,6 +98,13 @@ const MOCK_RESPONSE = {
   },
 };
 
+/**
+ * The epoch an upstream wall clock names at the fixture's `utc_offset_seconds`: the instant
+ * an offset-suffixed output time must still name, whatever offset its suffix carries.
+ */
+const instantOf = (wallClock: string, utcOffsetSeconds = MOCK_RESPONSE.utc_offset_seconds) =>
+  Date.parse(`${wallClock}:00Z`) - utcOffsetSeconds * 1000;
+
 describe('openmeteoGetEnsembleTool', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -117,12 +125,12 @@ describe('openmeteoGetEnsembleTool', () => {
 
     expect(result.hourly).toHaveLength(2);
     expect(result.hourly![0]).toEqual({
-      time: '2026-06-03T00:00',
+      time: '2026-06-03T00:00-07:00',
       temperature_2m_member01: 14.2,
       temperature_2m_member02: 14.9,
     });
     expect(result.hourly![1]).toEqual({
-      time: '2026-06-03T01:00',
+      time: '2026-06-03T01:00-07:00',
       temperature_2m_member01: 13.8,
       temperature_2m_member02: 14.3,
     });
@@ -904,6 +912,7 @@ describe('openmeteoGetEnsembleTool', () => {
       longitude: -122.3,
       elevation: 59,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       model: 'ecmwf_ifs025',
       member_count: 51,
       record_count: 2,
@@ -969,7 +978,7 @@ describe('openmeteoGetEnsembleTool', () => {
     // #14: the preview no longer leads with the all-null past-day rows — it starts at
     // the first row carrying data (index nullLead), with real member values.
     expect(result.hourly!.length).toBeGreaterThan(0);
-    expect(result.hourly![0]?.time).toBe(time[nullLead]);
+    expect(Date.parse(String(result.hourly![0]?.time))).toBe(instantOf(time[nullLead] as string));
     expect(result.hourly![0]?.temperature_2m_member01).toBe(15);
     expect(result.hourly![0]?.temperature_2m_member02).toBe(14);
     // The staged canvas keeps every row; the preview is a strict subset of them.
@@ -1058,6 +1067,7 @@ describe('openmeteoGetEnsembleTool', () => {
       longitude: -122.3,
       elevation: 59,
       timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -25200,
       model: 'ecmwf_ifs025_ensemble',
       record_count: 2,
       truncated: false,
@@ -1079,6 +1089,7 @@ describe('openmeteoGetEnsembleTool', () => {
         longitude: -122.3,
         elevation: 59,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         model: 'gfs025',
         member_count: 1,
         record_count: 30,
@@ -1150,7 +1161,9 @@ describe('openmeteoGetEnsembleTool', () => {
     const result = await openmeteoGetEnsembleTool.handler(input, ctx);
 
     expect(result.truncated).toBe(true);
-    expect(result.hourly?.[0]?.time).toBe(time[firstUseful]);
+    expect(Date.parse(String(result.hourly?.[0]?.time))).toBe(
+      instantOf(time[firstUseful] as string),
+    );
     expect(result.hourly?.[0]?.temperature_2m_member01).not.toBeNull();
     // The skipped rows still count toward the upstream total.
     expect(result.record_count).toBe(time.length);
@@ -1163,6 +1176,7 @@ describe('openmeteoGetEnsembleTool', () => {
         longitude: -122.3,
         elevation: 59,
         timezone: 'America/Los_Angeles',
+        utc_offset_seconds: -25200,
         model: 'gfs025',
         member_count: 31,
         record_count: 384,
@@ -1374,7 +1388,8 @@ describe('openmeteoGetEnsembleTool', () => {
 
     const notice = String(getEnrichment(ctx).notice);
     expect(notice).toContain('Partial hourly coverage for temperature_2m');
-    expect(notice).toContain(`data runs ${hourlyTime[0]} to ${hourlyTime[247]}`);
+    // June rows, in the season MOCK_RESPONSE answers at: each only gains the PDT suffix.
+    expect(notice).toContain(`data runs ${hourlyTime[0]}-07:00 to ${hourlyTime[247]}-07:00`);
     expect(notice).toContain('136 of 384 rows are null');
     expect(notice).toContain('Partial daily coverage for temperature_2m_max');
     expect(notice).toContain('6 of 16 rows are null');
@@ -1548,7 +1563,12 @@ describe('openmeteoGetEnsembleTool', () => {
     expect(result.record_count).toBe(840);
     expect(result.truncated).toBe(true);
     const notice = String(getEnrichment(ctx).notice);
-    expect(notice).toContain(`data runs ${time[0]} to ${time[794]}`);
+    // October rows only gain the PDT suffix; the last, past the 2026-11-01 change, names
+    // the same instant at PST.
+    const [, from, to] = /data runs (\S+) to (\S+),/.exec(notice) ?? [];
+    expect(from).toBe(`${time[0]}-07:00`);
+    expect(to).toMatch(/-08:00$/);
+    expect(Date.parse(String(to))).toBe(instantOf(time[794] as string));
   });
 
   it.each([
@@ -1587,7 +1607,8 @@ describe('openmeteoGetEnsembleTool', () => {
     expect(result.record_count).toBe(840);
     const notice = String(getEnrichment(ctx).notice);
     expect(notice).toContain('Partial hourly coverage for temperature_2m');
-    expect(notice).toContain(`data runs ${time[0]} to ${time[314]}`);
+    // Both ends fall before the 2026-11-01 change: they only gain the PDT suffix.
+    expect(notice).toContain(`data runs ${time[0]}-07:00 to ${time[314]}-07:00`);
     expect(notice).toContain('525 of 840 rows are null');
   });
 
@@ -1788,6 +1809,9 @@ describe('openmeteoGetEnsembleTool', () => {
   const PAIR = 'ecmwf_ifs025_ensemble,ncep_gefs025';
   const SEATTLE = { latitude: 47.61, longitude: -122.33 };
 
+  /** The offset a live Seattle call on 2026-11-17 is answered at: PST, which its dates observe. */
+  const ANSWERED_IN_PST = { utc_offset_seconds: -28800, timezone_abbreviation: 'GMT-8' };
+
   /** The notice a successful `runToolContract` result carries in `structuredContent`. */
   const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>): string => {
     expect(result.isError).toBeFalsy();
@@ -1804,6 +1828,7 @@ describe('openmeteoGetEnsembleTool', () => {
     };
     mockGetEnsemble.mockResolvedValue({
       ...MOCK_RESPONSE,
+      ...ANSWERED_IN_PST,
       hourly: undefined,
       hourly_units: undefined,
       daily: { time, ...columns },
@@ -1875,8 +1900,8 @@ describe('openmeteoGetEnsembleTool', () => {
     expect(
       notice.match(/Partial hourly coverage for [^:]+: data runs \S+ to \S+, and [^.]+\./g),
     ).toEqual([
-      `Partial hourly coverage for temperature_2m_ecmwf_ifs025_ensemble: data runs ${time[0]} to ${time[365]}, and 18 of 384 rows are null.`,
-      `Partial hourly coverage for temperature_2m_ncep_gefs025: data runs ${time[0]} to ${time[252]}, and 131 of 384 rows are null.`,
+      `Partial hourly coverage for temperature_2m_ecmwf_ifs025_ensemble: data runs ${time[0]}-07:00 to ${time[365]}-07:00, and 18 of 384 rows are null.`,
+      `Partial hourly coverage for temperature_2m_ncep_gefs025: data runs ${time[0]}-07:00 to ${time[252]}-07:00, and 131 of 384 rows are null.`,
     ]);
     expectNoCanvasDisclosureOnce(
       result,
@@ -1947,6 +1972,7 @@ describe('openmeteoGetEnsembleTool', () => {
     const columns = modelColumns(time, 'temperature_2m_max', 30, (_, m) => 200 + m);
     mockGetEnsemble.mockResolvedValue({
       ...MOCK_RESPONSE,
+      ...ANSWERED_IN_PST,
       hourly: undefined,
       hourly_units: undefined,
       daily: { time, ...columns },
@@ -2251,6 +2277,435 @@ describe('openmeteoGetEnsembleTool', () => {
       // A bound on a known field, not the rejection of a key the tool does not take.
       expect(error.message).not.toContain('Unrecognized');
       expect(mockGetEnsemble).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('openmeteoGetEnsembleTool models as an array (#110)', () => {
+  const SEATTLE = { latitude: 47.61, longitude: -122.33 };
+  const BOTH = ['ecmwf_ifs025_ensemble', 'ncep_gefs025'];
+
+  /** Two members and a control run per model, each column ending in its model's name. */
+  const PAIR_RESPONSE = {
+    ...MOCK_RESPONSE,
+    hourly: undefined,
+    hourly_units: undefined,
+    daily_units: Object.fromEntries([
+      ['time', 'iso8601'],
+      ...BOTH.flatMap((model) =>
+        ['', '_member01', '_member02'].map((m) => [`temperature_2m_max${m}_${model}`, '°C']),
+      ),
+    ]),
+    daily: {
+      time: ['2026-11-17'],
+      ...Object.fromEntries(
+        BOTH.flatMap((model, i) =>
+          ['', '_member01', '_member02'].map((m, j) => [
+            `temperature_2m_max${m}_${model}`,
+            [10 * i + j],
+          ]),
+        ),
+      ),
+    },
+  };
+
+  /** What the service received and what the caller got, for one call against `response`. */
+  async function call(models: unknown, response: Record<string, unknown> = MOCK_RESPONSE) {
+    mockGetEnsemble.mockReset();
+    mockGetEnsemble.mockResolvedValue(response);
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      ...SEATTLE,
+      daily_variables: ['temperature_2m_max'],
+      forecast_days: 1,
+      models,
+    } as never);
+    return { sent: mockGetEnsemble.mock.calls.map((c) => c.slice(0, 3)), result };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+  });
+
+  it.each([
+    { label: 'one name', string: 'ncep_gefs025', array: ['ncep_gefs025'], sent: ['ncep_gefs025'] },
+    { label: 'two names', string: BOTH.join(','), array: BOTH, sent: BOTH },
+    {
+      label: 'padded names',
+      string: ' ecmwf_ifs025_ensemble , ncep_gefs025 ',
+      array: [' ecmwf_ifs025_ensemble ', ' ncep_gefs025 '],
+      sent: BOTH,
+    },
+    {
+      label: 'blank segments',
+      string: 'ecmwf_ifs025_ensemble,,ncep_gefs025,',
+      array: ['ecmwf_ifs025_ensemble', '', 'ncep_gefs025', ' '],
+      sent: BOTH,
+    },
+    {
+      label: 'a repeated name',
+      string: 'ncep_gefs025,ncep_gefs025',
+      array: ['ncep_gefs025', 'ncep_gefs025'],
+      sent: ['ncep_gefs025'],
+    },
+  ])('sends and answers $label as an array exactly as the comma string', async (row) => {
+    const response = row.sent.length > 1 ? PAIR_RESPONSE : MOCK_RESPONSE;
+    const viaString = await call(row.string, response);
+    const viaArray = await call(row.array, response);
+
+    expect(viaArray.result.isError).toBeFalsy();
+    expect(viaArray.sent[0]?.[2]).toMatchObject({ models: row.sent });
+    expect(viaArray.sent).toEqual(viaString.sent);
+    expect(viaArray.result).toEqual(viaString.result);
+    expect((viaArray.result.structuredContent as { model: string }).model).toBe(row.sent.join(','));
+  });
+
+  it.each([[[]], [''], [' , '], [[' ', ',']]])(
+    'reads models %j as omitted and sends the default model',
+    async (models) => {
+      const { sent, result } = await call(models);
+
+      expect(result.isError).toBeFalsy();
+      expect(sent[0]?.[2]).toMatchObject({ models: ['ecmwf_ifs025_ensemble'] });
+      expect((result.structuredContent as { model: string }).model).toBe('ecmwf_ifs025_ensemble');
+    },
+  );
+
+  it('reads a JSON-stringified array as the one name it holds', async () => {
+    const repaired = await call('["ncep_gefs025"]');
+    const array = await call(['ncep_gefs025']);
+
+    expect(repaired.result.isError).toBeFalsy();
+    expect(repaired.sent[0]?.[2]).toMatchObject({ models: ['ncep_gefs025'] });
+    expect(repaired.result).toEqual(array.result);
+  });
+
+  it.each([
+    ['a string', Array(20).fill('ncep_gefs025').join(',')],
+    ['an array', Array(20).fill('ncep_gefs025')],
+  ])('answers 20 repeats of one name as %s with the one-name result', async (_label, models) => {
+    const repeated = await call(models);
+    const once = await call('ncep_gefs025');
+
+    expect(repeated.result.isError).toBeFalsy();
+    expect(repeated.sent).toEqual(once.sent);
+    expect(repeated.result).toEqual(once.result);
+  });
+
+  it('caps no count of names, in either form', async () => {
+    const names = Array.from({ length: 25 }, (_, i) => `model_${i}`);
+    for (const models of [names, names.join(',')]) {
+      const { sent, result } = await call(models);
+      expect(result.isError).toBeFalsy();
+      expect(sent[0]?.[2]).toMatchObject({ models: names });
+    }
+  });
+
+  it('rejects a non-list value with the name-list remedy, before any request', async () => {
+    const error = await wireError(openmeteoGetEnsembleTool, {
+      ...SEATTLE,
+      daily_variables: ['temperature_2m_max'],
+      models: { name: 'ncep_gefs025' },
+    } as never);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.recovery?.hint).toBe('models: Send an array of names, not an object.');
+    expect(mockGetEnsemble).not.toHaveBeenCalled();
+  });
+});
+
+/*
+ * Wiring only: the conversion's value table (both DST directions, the repeated hour,
+ * GMT, zones the runtime cannot resolve, sub-minute offsets, the lookup bound, member
+ * columns sharing one time) lives in tests/tools/instant-offsets.test.ts, and the
+ * notice's in tests/tools/response-notice.test.ts.
+ */
+describe('openmeteoGetEnsembleTool times and utc_offset_seconds (#109)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.6062, longitude: -122.3321, timezone: 'America/Los_Angeles' };
+
+  /**
+   * The live ecmwf_ifs025_ensemble envelope for Seattle, past_days 31 answered on
+   * 2026-11-29 (PST): every time labeled at the request-time offset, −28800, so the rows
+   * around the 2026-11-01 fall-back change carry no repeated hour. Two members beside the
+   * control run; values filled in where the live past_days rows are null.
+   */
+  const FALL_BACK = {
+    latitude: 47.5,
+    longitude: -122.25,
+    generationtime_ms: 1.65,
+    utc_offset_seconds: -28800,
+    timezone: 'America/Los_Angeles',
+    timezone_abbreviation: 'GMT-8',
+    elevation: 59,
+    hourly_units: {
+      time: 'iso8601',
+      temperature_2m: '°C',
+      temperature_2m_member01: '°C',
+      temperature_2m_member02: '°C',
+    },
+    hourly: {
+      time: [
+        '2026-10-31T23:00',
+        '2026-11-01T00:00',
+        '2026-11-01T01:00',
+        '2026-11-01T02:00',
+        '2026-11-01T03:00',
+      ],
+      temperature_2m: [4.9, 4.7, 5.7, 5.6, 6.0],
+      temperature_2m_member01: [5.1, 4.8, 5.5, 5.4, 5.9],
+      temperature_2m_member02: [4.6, 4.4, 5.9, 5.8, 6.2],
+    },
+    daily_units: {
+      time: 'iso8601',
+      temperature_2m_max: '°C',
+      temperature_2m_max_member01: '°C',
+      temperature_2m_max_member02: '°C',
+    },
+    daily: {
+      time: ['2026-10-30', '2026-10-31', '2026-11-01', '2026-11-02'],
+      temperature_2m_max: [8.8, 10.7, 9.0, 9.0],
+      temperature_2m_max_member01: [8.6, 10.9, 9.2, 8.7],
+      temperature_2m_max_member02: [9.1, 10.4, 8.8, 9.3],
+    },
+  };
+
+  const FALL_BACK_INPUT = {
+    ...SEATTLE,
+    hourly_variables: ['temperature_2m'],
+    daily_variables: ['temperature_2m_max'],
+    past_days: 31,
+    forecast_days: 1,
+  };
+
+  /** The daily-boundary sentence for FALL_BACK: 10-30 through 11-01 start at PDT, not −08:00. */
+  const FALL_BACK_DAILY_NOTICE =
+    'Daily values for 3 dates (2026-10-30 to 2026-11-01) are bounded at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800), not at the offset those dates observe, so their aggregates do not run midnight to midnight local time. Each timestamp carries the offset of its own instant.';
+
+  /** The repeated fall-back hour is two strings; the rows before the change move an hour. */
+  const FALL_BACK_TIMES = [
+    '2026-11-01T00:00-07:00',
+    '2026-11-01T01:00-07:00',
+    '2026-11-01T01:00-08:00',
+    '2026-11-01T02:00-08:00',
+    '2026-11-01T03:00-08:00',
+  ];
+
+  interface TimedPayload {
+    daily?: Record<string, unknown>[];
+    daily_units?: Record<string, string>;
+    hourly: Record<string, unknown>[];
+    hourly_units?: Record<string, string>;
+    notice?: string;
+    truncated: boolean;
+    utc_offset_seconds?: number;
+  }
+  const structuredOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.structuredContent as unknown as TimedPayload;
+
+  it('renders hourly times at the offset each instant observes, daily time as sent', async () => {
+    mockGetEnsemble.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.hourly).toEqual(
+      FALL_BACK_TIMES.map((time, i) => ({
+        time,
+        temperature_2m: FALL_BACK.hourly.temperature_2m[i],
+        temperature_2m_member01: FALL_BACK.hourly.temperature_2m_member01[i],
+        temperature_2m_member02: FALL_BACK.hourly.temperature_2m_member02[i],
+      })),
+    );
+    expect(structured.daily?.map((row) => row.time)).toEqual(FALL_BACK.daily.time);
+    expect(structured.daily?.[2]).toEqual({
+      time: '2026-11-01',
+      temperature_2m_max: 9.0,
+      temperature_2m_max_member01: 9.2,
+      temperature_2m_max_member02: 8.8,
+    });
+    expect(structured.hourly_units).toEqual(FALL_BACK.hourly_units);
+    expect(structured.daily_units).toEqual(FALL_BACK.daily_units);
+    expect(structured.notice).toBe(FALL_BACK_DAILY_NOTICE);
+
+    const text = firstText(result.content);
+    expect(text).toContain(
+      '**2026-11-01T01:00-07:00** — temperature_2m: 4.7 | temperature_2m_member01: 4.8 | temperature_2m_member02: 4.4',
+    );
+    expect(text).toContain(
+      '**2026-11-01T01:00-08:00** — temperature_2m: 5.7 | temperature_2m_member01: 5.5 | temperature_2m_member02: 5.9',
+    );
+    expect(text).toContain('**2026-11-01** — temperature_2m_max: 9');
+    expect(renderedText(trailerOf(result))).toBe(FALL_BACK_DAILY_NOTICE);
+  });
+
+  it('says nothing about daily boundaries for an hourly-only call', async () => {
+    mockGetEnsemble.mockResolvedValue({ ...FALL_BACK, daily: undefined, daily_units: undefined });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      ...FALL_BACK_INPUT,
+      daily_variables: undefined,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.hourly.map((row) => row.time)).toEqual(FALL_BACK_TIMES);
+    expect(structured).not.toHaveProperty('notice');
+  });
+
+  it('gives every model and member column of a multi-model block the one converted time', async () => {
+    const models = ['ecmwf_ifs025_ensemble', 'ncep_gefs025'];
+    const columns = models.flatMap((model) =>
+      ['', '_member01'].map((m) => `temperature_2m${m}_${model}`),
+    );
+    mockGetEnsemble.mockResolvedValue({
+      ...FALL_BACK,
+      hourly_units: { time: 'iso8601', ...Object.fromEntries(columns.map((c) => [c, '°C'])) },
+      hourly: {
+        time: FALL_BACK.hourly.time,
+        ...Object.fromEntries(
+          columns.map((c, j) => [c, FALL_BACK.hourly.time.map((_, i) => i + j)]),
+        ),
+      },
+      daily: undefined,
+      daily_units: undefined,
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      ...FALL_BACK_INPUT,
+      daily_variables: undefined,
+      models,
+    });
+
+    const { hourly } = structuredOf(result);
+    expect(hourly).toEqual(
+      FALL_BACK_TIMES.map((time, i) => ({
+        time,
+        ...Object.fromEntries(columns.map((c, j) => [c, i + j])),
+      })),
+    );
+  });
+
+  it('reads coverage notices off the converted times, and the daily-boundary sentence after them', async () => {
+    const nullEnds = (values: number[]) => values.map((v, i) => (i === 0 || i === 4 ? null : v));
+    mockGetEnsemble.mockResolvedValue({
+      ...FALL_BACK,
+      hourly: {
+        time: FALL_BACK.hourly.time,
+        temperature_2m: nullEnds(FALL_BACK.hourly.temperature_2m),
+        temperature_2m_member01: nullEnds(FALL_BACK.hourly.temperature_2m_member01),
+        temperature_2m_member02: nullEnds(FALL_BACK.hourly.temperature_2m_member02),
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, FALL_BACK_INPUT);
+
+    const { notice } = structuredOf(result);
+    expect(notice).toContain('data runs 2026-11-01T01:00-07:00 to 2026-11-01T02:00-08:00');
+    expect(notice?.endsWith(` ${FALL_BACK_DAILY_NOTICE}`)).toBe(true);
+  });
+
+  it('renders at utc_offset_seconds and says so when the runtime cannot resolve the echoed zone', async () => {
+    // Stands in for a zone Open-Meteo accepts and this runtime's Intl rejects (Bun rejects
+    // PST8PDT and EST5EDT); a name no runtime resolves keeps the case runtime-independent.
+    mockGetEnsemble.mockResolvedValue({ ...FALL_BACK, timezone: 'Zone/NotInIntl' });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, FALL_BACK_INPUT);
+
+    expect(result.isError).toBeFalsy();
+    const structured = structuredOf(result);
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.notice).toBe(
+      'This server cannot resolve the time zone Zone/NotInIntl, so per-instant offsets are unavailable and every time in this response is given at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.',
+    );
+  });
+
+  it('keeps utc_offset_seconds on every time when this server’s zone data disagrees at the answering instant (F-1)', async () => {
+    // Every runtime gives Seattle −07:00 in July, so a July stamp on a −08:00 answer disagrees.
+    mockGetEnsemble.mockResolvedValue({
+      ...FALL_BACK,
+      answeredAt: new Date('2026-07-01T19:00:00Z'),
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, FALL_BACK_INPUT);
+
+    const structured = structuredOf(result);
+    expect(structured.hourly.map((row) => row.time)).toEqual(
+      FALL_BACK.hourly.time.map((time) => `${time}-08:00`),
+    );
+    expect(structured.notice).toBe(
+      "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00 (utc_offset_seconds -28800), so per-instant offsets are not applied and every time in this response is given at UTC-08:00: each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time.",
+    );
+  });
+
+  it('returns upstream utc_offset_seconds on both surfaces', async () => {
+    mockGetEnsemble.mockResolvedValue(FALL_BACK);
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, FALL_BACK_INPUT);
+
+    expect(structuredOf(result).utc_offset_seconds).toBe(-28800);
+    expect(firstText(result.content)).toContain(
+      '**Location:** 47.5, -122.25 | **Elevation:** 59m | **Timezone:** America/Los_Angeles | **utc_offset_seconds:** -28800\n',
+    );
+    const { shape } = openmeteoGetEnsembleTool.output;
+    expect(shape.utc_offset_seconds.description).toMatch(/window and each daily row/);
+    expect(shape.hourly.description).toContain('"2024-03-10T03:00-07:00"');
+  });
+
+  it.each([
+    ['canvas enabled', true],
+    ['canvas disabled', false],
+  ])(
+    'stages and previews the converted times on a spilled response — %s',
+    async (_label, canvasEnabled) => {
+      // past_days 31 + forecast_days 35 from 2026-11-29: 66 days across the fall-back change.
+      const time = fixedOffsetHours(1584, '2026-10-29T00:00');
+      mockGetEnsemble.mockResolvedValue({
+        ...FALL_BACK,
+        hourly: memberBlock(time, (row, member) => 10 + ((row + member) % 13) / 3),
+        hourly_units: undefined,
+        daily: undefined,
+        daily_units: undefined,
+      });
+      if (canvasEnabled) {
+        mockSpillover.mockResolvedValue({
+          spilled: true,
+          handle: { rowCount: time.length, tableName: 'spilled_offsets' },
+          previewRows: [],
+        });
+        mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-offsets' }) };
+      }
+
+      const result = await runToolContract(openmeteoGetEnsembleTool, {
+        ...SEATTLE,
+        hourly_variables: ['temperature_2m'],
+        past_days: 31,
+        forecast_days: 35,
+      });
+
+      const structured = structuredOf(result);
+      expect(structured.truncated).toBe(true);
+      expect(structured.utc_offset_seconds).toBe(-28800);
+      expect(firstText(result.content)).toContain('**utc_offset_seconds:** -28800');
+      // Upstream's first label, 2026-10-29T00:00 at −08:00, is 01:00 under PDT.
+      expect(structured.hourly[0]?.time).toBe('2026-10-29T01:00-07:00');
+      if (!canvasEnabled) return;
+      const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+      const staged = source.map((row) => row.time);
+      expect(staged).toHaveLength(1584);
+      expect(staged.filter((t) => String(t).startsWith('2026-11-01T01:'))).toEqual([
+        '2026-11-01T01:00-07:00',
+        '2026-11-01T01:00-08:00',
+      ]);
+      expect(staged.at(-1)).toBe('2027-01-02T23:00-08:00');
     },
   );
 });

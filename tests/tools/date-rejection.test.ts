@@ -1,5 +1,5 @@
 /**
- * @fileoverview Wire-level wiring of `isDateOutOfRangeReason()` in the five tools that
+ * @fileoverview Wire-level wiring of `isDateOutOfRangeReason()` in the six tools that
  * send a date range upstream. Each runs through `runToolContract` over the real service
  * with only `fetch` stubbed, answering HTTP 400 with an Open-Meteo error envelope, so
  * the service's envelope pass-through, the handler's branch order, and the boundary's
@@ -102,6 +102,17 @@ const DATE_CASES = [
     },
     reason: "Parameter 'end_date' is out of allowed range from 2013-01-01 to 2026-11-16",
   },
+  {
+    tool: definitions.openmeteoGetForecastTool,
+    input: {
+      latitude: 47.6,
+      longitude: -122.33,
+      start_date: '2026-12-10',
+      end_date: '2026-12-20',
+      daily_variables: ['temperature_2m_max'],
+    },
+    reason: "Parameter 'end_date' is out of allowed range from 2026-08-29 to 2026-12-15",
+  },
 ] as const;
 
 /**
@@ -171,6 +182,19 @@ const NAME_CASES = [
     reason:
       'Invalid value: Cannot initialize AirQualityVariable from invalid String value pm2_5_update',
     message: /^Unknown variable name: pm2_5_update\./,
+  },
+  {
+    tool: definitions.openmeteoGetForecastTool,
+    input: {
+      latitude: 47.6,
+      longitude: -122.33,
+      start_date: '2026-12-04',
+      end_date: '2026-12-07',
+      daily_variables: ['temperature_2m_range'],
+    },
+    reason:
+      'Invalid value: Cannot initialize ForecastVariableDaily from invalid String value temperature_2m_range',
+    message: /^Unknown variable name: temperature_2m_range\./,
   },
 ] as const;
 

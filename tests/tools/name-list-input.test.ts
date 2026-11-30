@@ -211,6 +211,12 @@ const MODEL_FIELDS: {
     pair: ['ecmwf_wam', 'ncep_gfswave016'],
   },
   {
+    tool: openmeteoGetEnsembleTool,
+    rest: { ...SEATTLE, hourly_variables: ['temperature_2m'] },
+    pair: ['ecmwf_ifs025_ensemble', 'ncep_gefs025'],
+    omitted: ['ecmwf_ifs025_ensemble'],
+  },
+  {
     tool: openmeteoGetFloodTool,
     rest: { ...SEATTLE, daily_variables: ['river_discharge'] },
     pair: ['seamless_v4', 'consolidated_v4'],
@@ -556,8 +562,9 @@ describe('a comma inside a list element', () => {
       expect(result.isError).toBeFalsy();
       expect(sent[0]?.[2]).toMatchObject({ hourly: pair });
       const { hourly } = result.structuredContent as { hourly: Record<string, unknown>[] };
+      // A GMT envelope: every instant carries +00:00 (#109).
       expect(hourly[0]).toEqual({
-        time: '2024-07-01T00:00',
+        time: '2024-07-01T00:00+00:00',
         temperature_2m: 1.5,
         temperature_2m_max: null,
       });
@@ -633,8 +640,11 @@ describe('a comma inside a list element', () => {
 });
 
 describe('advertised input schemas', () => {
-  /** Every wrapped list field and its item cap, as each tool advertised it before the split. */
-  const WRAPPED: { tool: AnyTool; field: string; maxItems: number }[] = [
+  /**
+   * Every wrapped list field and its item cap, as each tool advertised it before the split;
+   * no cap on the ensemble's models, whose comma string had none (#110).
+   */
+  const WRAPPED: { tool: AnyTool; field: string; maxItems?: number }[] = [
     { tool: openmeteoGetForecastTool, field: 'current_variables', maxItems: 50 },
     { tool: openmeteoGetForecastTool, field: 'hourly_variables', maxItems: 50 },
     { tool: openmeteoGetForecastTool, field: 'daily_variables', maxItems: 50 },
@@ -650,6 +660,7 @@ describe('advertised input schemas', () => {
     { tool: openmeteoGetAirQualityTool, field: 'hourly_variables', maxItems: 50 },
     { tool: openmeteoGetEnsembleTool, field: 'hourly_variables', maxItems: 50 },
     { tool: openmeteoGetEnsembleTool, field: 'daily_variables', maxItems: 50 },
+    { tool: openmeteoGetEnsembleTool, field: 'models' },
     { tool: openmeteoGetFloodTool, field: 'daily_variables', maxItems: 20 },
     { tool: openmeteoGetFloodTool, field: 'models', maxItems: 6 },
     { tool: openmeteoGetClimateTool, field: 'daily_variables', maxItems: 50 },
@@ -665,7 +676,7 @@ describe('advertised input schemas', () => {
 
       expect(advertised.properties[field]).toStrictEqual({
         description: expect.any(String),
-        maxItems,
+        ...(maxItems !== undefined && { maxItems }),
         type: 'array',
         items: { type: 'string' },
       });

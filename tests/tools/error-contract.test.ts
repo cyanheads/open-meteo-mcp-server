@@ -16,11 +16,13 @@ import * as definitions from '@/mcp-server/tools/definitions/index.js';
  * Reasons each tool marks `thrownBy: 'service'`. The Open-Meteo client raises
  * `rate_limited` on HTTP 429, `upstream_rejected` on any other 4xx that is not an input
  * rejection, and `upstream_unavailable` or `upstream_timeout` when its retries run out,
- * for every tool that calls upstream; `coverage_gap` only on the five
- * tools whose endpoint can answer a coordinate with no data. Every other declared
- * reason is thrown by the handler itself — the canvas and SQL-gate failures the
- * dataframe tools declare are caught from the framework and rethrown through
- * `ctx.fail`, so they count as handler-thrown too.
+ * for every tool that calls upstream; `request_too_long` on HTTP 414, declared by every
+ * upstream-calling tool but elevation, which cannot build an over-long URL;
+ * `input_rejected` on an enveloped 400 from the geocoding and elevation endpoints only;
+ * and `coverage_gap` only on the five tools whose endpoint can answer a coordinate with
+ * no data. Every other declared reason is thrown by the handler itself — the canvas and
+ * SQL-gate failures the dataframe tools declare are caught from the framework and
+ * rethrown through `ctx.fail`, so they count as handler-thrown too.
  */
 const UPSTREAM = [
   'rate_limited',
@@ -28,19 +30,20 @@ const UPSTREAM = [
   'upstream_timeout',
   'upstream_unavailable',
 ] as const;
+const TIME_SERIES = [...UPSTREAM, 'request_too_long'] as const;
 const SERVICE_MARKED: Record<string, readonly string[]> = {
   openmeteo_dataframe_describe: [],
   openmeteo_dataframe_drop: [],
   openmeteo_dataframe_query: [],
-  openmeteo_get_air_quality: UPSTREAM,
-  openmeteo_get_climate: UPSTREAM,
-  openmeteo_get_elevation: UPSTREAM,
-  openmeteo_get_ensemble: [...UPSTREAM, 'coverage_gap'],
-  openmeteo_get_flood: [...UPSTREAM, 'coverage_gap'],
-  openmeteo_get_forecast: [...UPSTREAM, 'coverage_gap'],
-  openmeteo_get_historical: [...UPSTREAM, 'coverage_gap'],
-  openmeteo_get_marine: [...UPSTREAM, 'coverage_gap'],
-  openmeteo_search_locations: UPSTREAM,
+  openmeteo_get_air_quality: TIME_SERIES,
+  openmeteo_get_climate: TIME_SERIES,
+  openmeteo_get_elevation: [...UPSTREAM, 'input_rejected'],
+  openmeteo_get_ensemble: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_get_flood: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_get_forecast: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_get_historical: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_get_marine: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_search_locations: [...UPSTREAM, 'request_too_long', 'input_rejected'],
 };
 
 const tools = Object.values(definitions);

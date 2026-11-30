@@ -2,7 +2,7 @@
  * @fileoverview Tool: openmeteo_get_ensemble — probabilistic ensemble weather forecast.
  * Returns per-member hourly/daily time series from NWP ensemble models (up to 64 members,
  * up to 35 days ahead — most models end within 16, and the coverage notice names where a
- * model's data stops). `models` names one model or several, comma-separated; with several,
+ * model's data stops). `models` names one model or several; with several,
  * upstream ends every column in its model's name and silently leaves out a model with no
  * data at the coordinate, so the response says which models it carries, how many members
  * each returned, and which one it lost. Large multi-member pulls spill to DataCanvas when
@@ -15,7 +15,14 @@ import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
-import { type ColumnarBlock, toUnitsMap } from '@/services/open-meteo/types.js';
+import { toUnitsMap } from '@/services/open-meteo/types.js';
+import { applyInstantOffsets } from '../instant-offsets.js';
+import {
+  countMembers,
+  describeModelColumns,
+  membersByModel,
+  readColumn,
+} from '../member-columns.js';
 import {
   DEFAULT_ENSEMBLE_MODEL,
   ENSEMBLE_MODEL_LIST,
@@ -29,6 +36,7 @@ import {
   composeNotice,
   describeCoverageGaps,
   describeDroppedModels,
+  describeInstantOffsets,
   findCoverageGaps,
   type ModelSelection,
   renderNotice,
@@ -57,6 +65,7 @@ import {
   frameRequestTooLargeMessage,
   isRequestTooLargeReason,
   RATE_LIMITED_ERROR,
+  REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
   UPSTREAM_UNAVAILABLE_ERROR,
@@ -69,12 +78,12 @@ import {
 } from '../variable-cadence.js';
 
 /**
- * The models a `models` value names: split on commas, trimmed, blank segments dropped,
- * and a repeated name read once — naming a model twice still asks for one model. The
- * default model when none remain, since the Ensemble API has no default of its own.
+ * The models a `models` value names: split on commas, trimmed, blank names dropped, and
+ * a repeated name read once — naming a model twice still asks for one model. The default
+ * model when none remain, since the Ensemble API has no default of its own.
  */
-function requestedModels(models: string | undefined): string[] {
-  const names = models === undefined ? undefined : cleanNames([models]);
+function requestedModels(models: readonly string[] | undefined): string[] {
+  const names = cleanNames(models);
   return names ? [...new Set(names)] : [DEFAULT_ENSEMBLE_MODEL];
 }
 
@@ -118,82 +127,6 @@ function payloadNarrowing(modelsLever: string | undefined): string {
   return modelsLever
     ? `fewer forecast_days / past_days, fewer hourly_variables / daily_variables, or ${modelsLever}`
     : 'fewer forecast_days / past_days, or fewer hourly_variables / daily_variables';
-}
-
-/** What one column of an ensemble response spells. */
-interface EnsembleColumn {
-  /** The perturbed member, e.g. `01`; absent on a control-run column. */
-  readonly member?: string;
-  /** The requested model the column ends in; absent on a plain column. */
-  readonly model?: string;
-  readonly variable: string;
-}
-
-/**
- * Reads `column` against the requested `models`. Beside another model upstream ends
- * every column in its model's name — `<variable>_<model>` for the control run and
- * `<variable>_memberNN_<model>` for member NN — and for one model it leaves the name off:
- * `<variable>` and `<variable>_memberNN`. A response to several models can still carry
- * plain columns, when upstream dropped every model but one. The longest requested name a
- * column ends in wins, so a requested `gefs025` never claims an `ncep_gefs025` column.
- */
-function readColumn(column: string, models: readonly string[]): EnsembleColumn {
-  let model: string | undefined;
-  if (models.length > 1) {
-    for (const name of models) {
-      if (column.endsWith(`_${name}`) && name.length > (model?.length ?? 0)) model = name;
-    }
-  }
-  const rest = model === undefined ? column : column.slice(0, -(model.length + 1));
-  const match = /_member(\d+)$/.exec(rest);
-  return {
-    variable: match ? rest.slice(0, match.index) : rest,
-    ...(match?.[1] !== undefined && { member: match[1] }),
-    ...(model !== undefined && { model }),
-  };
-}
-
-/**
- * The perturbed members each model returned, read from the `_memberNN` in the column
- * names — the API envelope carries no member metadata. Keyed by the model a column ends
- * in, in the order the response lists them, or by `undefined` for plain member columns; a
- * model whose columns carry no member still gets an entry. A member counts once however
- * many variables and cadences carry it.
- */
-function membersByModel(
-  models: readonly string[],
-  ...blocks: (ColumnarBlock | undefined)[]
-): Map<string | undefined, Set<string>> {
-  const members = new Map<string | undefined, Set<string>>();
-  for (const block of blocks) {
-    for (const column of Object.keys(block ?? {})) {
-      const { member, model } = readColumn(column, models);
-      if (member === undefined && model === undefined) continue;
-      const set = members.get(model) ?? new Set<string>();
-      if (member !== undefined) set.add(member);
-      members.set(model, set);
-    }
-  }
-  return members;
-}
-
-/**
- * The sentence that makes a multi-model table readable: how upstream named its columns,
- * and how many members each model returned. `undefined` when no column ends in a model's
- * name — one model, or the one upstream left after dropping the rest, which
- * `describeDroppedModels` reports instead.
- */
-function describeModelColumns(
-  members: ReadonlyMap<string | undefined, ReadonlySet<string>>,
-  variables: readonly string[],
-): string | undefined {
-  const perModel = [...members].flatMap(([model, set]) =>
-    model === undefined ? [] : [`${model} ${set.size}`],
-  );
-  const [model] = [...members.keys()].filter((key) => key !== undefined);
-  const [variable] = variables;
-  if (model === undefined || variable === undefined) return;
-  return `This response carries ${perModel.length} ensemble models, so every column ends in the name of its model: ${variable}_${model} is the control run of ${model} and ${variable}_member01_${model} its member 01. Members per model, control runs not counted: ${perModel.join(', ')}; member_count is their sum.`;
 }
 
 /**
@@ -255,7 +188,7 @@ function describeUnserved(
 }
 
 export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
-  description: `Probabilistic ensemble weather forecast — up to 64 ensemble members, up to 35 days ahead with optional past_days (0–92). Most models end within 16 days; a model's columns are null past its horizon, and the response notice names where its data ends. Each member's values appear as separate columns named with a member suffix (e.g. temperature_2m_member01, temperature_2m_member02). Use the spread across members to compute exceedance probabilities, quantify forecast uncertainty, and build decision thresholds. Available models: ${ENSEMBLE_MODEL_LIST}. Omit models to use ${DEFAULT_ENSEMBLE_MODEL}. Name several models, comma-separated, to compare them in one call: every column then also ends in its model's name (temperature_2m_member01_ncep_gefs025), and the notice gives each model's member count. A regional model returns no data outside the area it covers. Requested alone, that comes back as an input error naming the coverage gap, not a transient failure, so pick a global model or move the coordinate inside the region rather than retrying; requested beside a model that covers the coordinate, it is left out of the response and the notice says so. A model name this list does not carry is still sent upstream, so a newly added one keeps working. Large multi-member, multi-day pulls produce thousands of records and spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. With canvas disabled they return a bounded preview instead. At least one of hourly_variables or daily_variables is required.`,
+  description: `Probabilistic ensemble weather forecast — up to 64 ensemble members, up to 35 days ahead with optional past_days (0–92). Most models end within 16 days; a model's columns are null past its horizon, and the response notice names where its data ends. Each member's values appear as separate columns named with a member suffix (e.g. temperature_2m_member01, temperature_2m_member02). Use the spread across members to compute exceedance probabilities, quantify forecast uncertainty, and build decision thresholds. Available models: ${ENSEMBLE_MODEL_LIST}. Omit models to use ${DEFAULT_ENSEMBLE_MODEL}. Name several models to compare them in one call: every column then also ends in its model's name (temperature_2m_member01_ncep_gefs025), and the notice gives each model's member count. A regional model returns no data outside the area it covers. Requested alone, that comes back as an input error naming the coverage gap, not a transient failure, so pick a global model or move the coordinate inside the region rather than retrying; requested beside a model that covers the coordinate, it is left out of the response and the notice says so. A model name this list does not carry is still sent upstream, so a newly added one keeps working. Large multi-member, multi-day pulls produce thousands of records and spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. With canvas disabled they return a bounded preview instead. At least one of hourly_variables or daily_variables is required.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -305,6 +238,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    REQUEST_TOO_LONG_ERROR,
   ],
 
   // Open-Meteo's own parameter names for the two variable lists.
@@ -325,12 +259,9 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     daily_variables: nameList(50).describe(
       'Daily variables to fetch across all ensemble members (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum"]). Each variable appears as temperature_2m_max_member01, … Daily names only — an hourly name such as precipitation or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary use its published aggregate (precipitation_sum, temperature_2m_max). At least one of hourly_variables or daily_variables required.',
     ),
-    models: z
-      .string()
-      .optional()
-      .describe(
-        `Ensemble model to use: ${ENSEMBLE_MODEL_LIST}. Member counts include the control run. Omit or leave blank to use ${DEFAULT_ENSEMBLE_MODEL}. Name several, comma-separated (e.g. "ecmwf_ifs025_ensemble,ncep_gefs025"), to compare them in one call: every column then ends in its model's name, and a regional model with no data at the coordinate is left out of the response, which the notice reports — when no named model covers the coordinate, the call fails as a coverage gap. Blank segments are dropped and a repeated name counts once. A name outside this list is sent upstream rather than rejected here, so a model Open-Meteo adds later still works.`,
-      ),
+    models: nameList().describe(
+      `Ensemble models to use: ${ENSEMBLE_MODEL_LIST}. Member counts include the control run. Omit or leave empty to use ${DEFAULT_ENSEMBLE_MODEL}. Name several (e.g. ["ecmwf_ifs025_ensemble", "ncep_gefs025"]) to compare them in one call: every column then ends in its model's name, and a regional model with no data at the coordinate is left out of the response, which the notice reports — when no named model covers the coordinate, the call fails as a coverage gap. Blank names are dropped and a repeated name counts once. A name outside this list is sent upstream rather than rejected here, so a model Open-Meteo adds later still works.`,
+    ),
     forecast_days: z
       .number()
       .int()
@@ -389,10 +320,15 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .number()
       .describe('Terrain elevation of the requested coordinate (meters), whichever cell answered'),
     timezone: z.string().describe('Resolved IANA timezone'),
+    utc_offset_seconds: z
+      .number()
+      .describe(
+        "UTC offset in seconds that Open-Meteo applied when it answered (the zone's offset at request time). It bounds the requested window and each daily row; every timestamp carries the offset of its own instant in its suffix, unless the notice says every time is given at this offset.",
+      ),
     model: z
       .string()
       .describe(
-        `Ensemble model requested — the models value with blank segments and repeats removed, or ${DEFAULT_ENSEMBLE_MODEL} when models was omitted or blank. Several models are listed comma-joined in the order sent; when the response left one out, the notice says so.`,
+        `Ensemble model requested — the names in models with blank ones and repeats removed, or ${DEFAULT_ENSEMBLE_MODEL} when models was omitted or blank. Several models are listed comma-joined in the order sent; when the response left one out, the notice says so.`,
       ),
     member_count: z
       .number()
@@ -404,7 +340,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .array(z.record(z.string(), z.unknown()))
       .optional()
       .describe(
-        'Per-hour records with "time" (ISO 8601) + per-member columns for each requested variable (e.g., temperature_2m_member01, temperature_2m_member02). With several models each column also ends in its model\'s name (temperature_2m_ncep_gefs025, temperature_2m_member01_ncep_gefs025). Absent when only daily_variables were requested. When truncated, contains a preview only — query canvas_id for the full dataset when one is present.',
+        'Per-hour records with "time" (ISO 8601 with the UTC offset that instant observes in timezone, e.g. "2024-03-10T03:00-07:00"; "+00:00" for GMT) + per-member columns for each requested variable (e.g., temperature_2m_member01, temperature_2m_member02). With several models each column also ends in its model\'s name (temperature_2m_ncep_gefs025, temperature_2m_member01_ncep_gefs025). Absent when only daily_variables were requested. When truncated, contains a preview only — query canvas_id for the full dataset when one is present.',
       ),
     daily: z
       .array(z.record(z.string(), z.unknown()))
@@ -453,7 +389,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" across every member (a name the selected model does not carry); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" across every member (a name the selected model does not carry); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
       ),
   },
 
@@ -501,7 +437,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     }
 
     const service = getOpenMeteoService();
-    const data = await service.getEnsemble(
+    const response = await service.getEnsemble(
       input.latitude,
       input.longitude,
       {
@@ -521,29 +457,39 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       ctx,
     );
 
-    if (data.error) {
-      if (isInvalidTimezoneReason(data.reason)) {
-        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(data.reason));
+    if (response.error) {
+      if (isInvalidTimezoneReason(response.reason)) {
+        throw ctx.fail('invalid_timezone', frameInvalidTimezoneMessage(response.reason));
       }
       /*
        * Volume, not vocabulary: upstream refuses an over-wide request through the same
        * envelope an unknown name arrives in, and the unknown-name framing would send
        * the caller to check spelling that is already correct.
        */
-      if (isRequestTooLargeReason(data.reason)) {
+      if (isRequestTooLargeReason(response.reason)) {
         throw ctx.fail(
           'request_too_large',
           frameRequestTooLargeMessage(
-            data.reason,
+            response.reason,
             payloadNarrowing(fewerMembersLever(input.models, undefined)),
           ),
         );
       }
       throw ctx.fail(
         'invalid_variable',
-        frameInvalidVariableMessage(data.reason, 'variable or model'),
+        frameInvalidVariableMessage(response.reason, 'variable or model'),
       );
     }
+
+    /*
+     * Upstream renders every timestamp at the request-time offset; give each instant its
+     * own before anything reads the blocks, so the notices, the inline budget, the
+     * records, and the staged rows all carry the same strings. Member and model columns
+     * share the block's one time, so a 51-member fan-out converts one column. answeredAt is
+     * when upstream applied that offset, the instant this server's zone data is checked
+     * against it.
+     */
+    const { data, offsets } = applyInstantOffsets(response, { answeredAt: response.answeredAt });
 
     const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
@@ -574,8 +520,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
      */
     const model = input.models.join(',');
     const members = membersByModel(input.models, data.hourly, data.daily);
-    const memberTotal = [...members.values()].reduce((sum, set) => sum + set.size, 0);
-    const memberCount = memberTotal > 0 ? memberTotal : undefined;
+    const memberCount = countMembers(members);
     const modelsLever = fewerMembersLever(input.models, memberCount);
 
     /*
@@ -623,6 +568,9 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
      */
     notice.add(tiltNotice(input, input.hourly_variables));
 
+    // Daily aggregates upstream bounded at the request-time offset, not local midnight.
+    notice.add(describeInstantOffsets(offsets));
+
     notice.add(
       unitsTrimmedNotice(
         omittedUnits,
@@ -664,6 +612,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
           longitude: data.longitude,
           elevation: data.elevation,
           timezone: data.timezone,
+          utc_offset_seconds: data.utc_offset_seconds,
           model,
           member_count: memberCount,
           record_count: handle.rowCount,
@@ -696,6 +645,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
         longitude: data.longitude,
         elevation: data.elevation,
         timezone: data.timezone,
+        utc_offset_seconds: data.utc_offset_seconds,
         model,
         member_count: memberCount,
         record_count: allRecords.length,
@@ -714,6 +664,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       longitude: data.longitude,
       elevation: data.elevation,
       timezone: data.timezone,
+      utc_offset_seconds: data.utc_offset_seconds,
       model,
       member_count: memberCount,
       record_count: allRecords.length,
@@ -731,7 +682,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     const models = result.model.split(',');
     const lines = [
       '## Ensemble weather forecast',
-      `**Location:** ${result.latitude}, ${result.longitude} | **Elevation:** ${result.elevation}m | **Timezone:** ${result.timezone}`,
+      `**Location:** ${result.latitude}, ${result.longitude} | **Elevation:** ${result.elevation}m | **Timezone:** ${result.timezone} | **utc_offset_seconds:** ${result.utc_offset_seconds}`,
       `**${models.length > 1 ? 'Models' : 'Model'}:** ${result.model} | **Members:** ${result.member_count ?? 'unknown'}`,
       `**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
     ];

@@ -1,6 +1,6 @@
 /**
  * @fileoverview Every `start_date` / `end_date` input on the surface is a real calendar
- * date: the five date-taking tools advertise `format: "date"` with a calendar-aware
+ * date: the six date-taking tools advertise `format: "date"` with a calendar-aware
  * `pattern` in `inputSchema`, and an impossible date (Feb 30, a non-leap Feb 29, a
  * 31st in a 30-day month, month 00 or 13, day 00) is rejected at argument validation —
  * naming the field and the real-date rule — before the handler or any upstream request
@@ -16,6 +16,7 @@ import {
   openmeteoGetAirQualityTool,
   openmeteoGetClimateTool,
   openmeteoGetFloodTool,
+  openmeteoGetForecastTool,
   openmeteoGetHistoricalTool,
   openmeteoGetMarineTool,
 } from '@/mcp-server/tools/definitions/index.js';
@@ -53,6 +54,11 @@ const CASES = [
     tool: openmeteoGetClimateTool,
     rest: { ...SEATTLE, daily_variables: ['temperature_2m_max'] },
     range: { start_date: '2049-01-01', end_date: '2049-01-02' },
+  },
+  {
+    tool: openmeteoGetForecastTool,
+    rest: { ...SEATTLE, daily_variables: ['temperature_2m_max'] },
+    range: { start_date: '2026-12-04', end_date: '2026-12-05' },
   },
 ] as const;
 
