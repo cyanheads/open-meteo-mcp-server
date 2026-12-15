@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-14
+
+Explicit DataCanvas staging, Previous Runs fixed-lead routing, elevation downscaling, CAMS domains, GMT daily defaults, opt-in usage reports, and input, notice, and Markdown fixes across the weather and dataframe tools.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-11-29
 
 openmeteo_get_forecast takes a start_date/end_date range, ensemble models is an array, and flood adds ensemble members for threshold odds; hourly times and sunrise/sunset carry the UTC offset of their own instant, and an over-long request or a geocode/elevation rejection fails once with its own reason.
