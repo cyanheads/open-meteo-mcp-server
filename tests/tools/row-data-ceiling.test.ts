@@ -95,7 +95,7 @@ describe('rowDataChars', () => {
     ['a paragraph separator', unit(0x2029), '&#8233;'],
     ['an ideographic space', unit(0x3000), '&#12288;'],
     ['a byte order mark', unit(0xfeff), '&#65279;'],
-    ['a quote', '"', '\\"'],
+    ['a quote (quote-bracketed)', '"', '\\\\\\\\\\"'],
     ['a backslash', '\\', '\\\\\\\\'],
     ['a star', '*', '\\\\*'],
     ['a backtick', '`', '\\\\`'],
@@ -109,6 +109,16 @@ describe('rowDataChars', () => {
     ['a lone low surrogate', '\ude00', '\\ude00'],
   ])('counts %s at the length of %s', (_class, ch, written) => {
     expect(rowDataChars(ch.repeat(1_000))).toBe(2 + 1_000 * written.length);
+  });
+
+  it('counts unbracketed quotes at JSON length and quote-bracketed escapes at their double-escaped wire length (#123)', () => {
+    // Non-quote-bracketed quotes stay at `\"` (2 chars each).
+    expect(rowDataChars(`a${'"'.repeat(1_000)}`)).toBe(2 + 1 + 1_000 * 2);
+    // Quote-bracketed strings are JSON-stringified before Markdown escaping in content[].
+    expect(rowDataChars(`"${'\\'.repeat(1_000)}"`)).toBe(2 + 6 + 1_000 * 8 + 6);
+    expect(rowDataChars(`"${'\u0001'.repeat(1_000)}"`)).toBe(2 + 6 + 1_000 * 9 + 6);
+    expect(rowDataChars(`"${'\ud83d'.repeat(1_000)}"`)).toBe(2 + 6 + 1_000 * 9 + 6);
+    expect(rowDataChars(`"${'\t'.repeat(1_000)}"`)).toBe(2 + 6 + 1_000 * 5 + 6);
   });
 
   it('counts a surrogate pair as its two characters', () => {
@@ -145,7 +155,12 @@ describe('rowDataChars', () => {
       '\ud83d',
     ];
     for (const ch of classes) {
-      for (const cell of [ch.repeat(500), `a${`${ch}b`.repeat(500)}`, `${ch}\n`.repeat(500)]) {
+      for (const cell of [
+        ch.repeat(500),
+        `"${ch.repeat(500)}"`,
+        `a${`${ch}b`.repeat(500)}`,
+        `${ch}\n`.repeat(500),
+      ]) {
         const surfaces = written(cell);
         const counted = rowDataChars([{ c: cell }]) - rowDataChars([{ c: '' }]);
         // A block marker opening a line, or a `#` closing one, takes one backslash in

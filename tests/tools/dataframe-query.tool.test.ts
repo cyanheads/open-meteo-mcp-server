@@ -1004,15 +1004,21 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
       }),
     );
 
-  /** The text a reader should see for `value`: itself, `""` for the empty string, JSON for a struct or list. */
+  /**
+   * The text a reader should see for `value`: `""` for the empty string, JSON for a
+   * quote-bracketed string or a struct/list, blank for `null`, and bare otherwise.
+   */
   const readsAs = (value: unknown) =>
     value === null
       ? ''
-      : value === ''
-        ? '""'
-        : typeof value === 'object'
-          ? JSON.stringify(value)
-          : String(value);
+      : value === '' ||
+          (typeof value === 'string' &&
+            value.length >= 2 &&
+            value.startsWith('"') &&
+            value.endsWith('"')) ||
+          typeof value === 'object'
+        ? JSON.stringify(value)
+        : String(value);
 
   /**
    * Asserts `value` reads back exactly, with no markup opened, as a cell and — when it
@@ -1020,8 +1026,7 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
    */
   function expectRoundTrip(value: unknown) {
     const asCell = render([{ v: value, n: null }]);
-    const asHeader =
-      typeof value === 'string' && value !== '' ? render([{ [value]: 1, k: 2 }]) : undefined;
+    const asHeader = typeof value === 'string' ? render([{ [value]: 1, k: 2 }]) : undefined;
     for (const html of [false, true]) {
       const cells = gfmTable(asCell, { html });
       expect(cells.map((row) => row.length)).toEqual([2, 2]);
@@ -1032,7 +1037,7 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
       if (asHeader === undefined) continue;
       const headers = gfmTable(asHeader, { html });
       expect(headers.map((row) => row.length)).toEqual([2, 2]);
-      expect(headers[0]?.[0]).toEqual({ text: value, markup: [] });
+      expect(headers[0]?.[0]).toEqual({ text: readsAs(value), markup: [] });
     }
   }
 
@@ -1098,6 +1103,12 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
       ['one long line ending in a break', (size) => `${'§1 x'.repeat(size / 4)}\ny`, 80_000],
       ['breaks throughout', (size) => '  \r\n'.repeat(size / 4), 80_000],
       ['a long digit run', (size) => '1'.repeat(size), 320_000],
+      [
+        'a quote-bracketed long line ending in a break',
+        (size) => `"${'§1"x'.repeat(size / 4)}\ny"`,
+        320_000,
+      ],
+      ['quote-bracketed breaks throughout', (size) => `"${' "\r\n'.repeat(size / 4)}"`, 320_000],
     ];
 
     it.each(SHAPES)(
@@ -1158,7 +1169,102 @@ describe('openmeteoDataframeQueryTool content[] round trip (#86)', () => {
       ['a boolean', true],
       ['a plain struct', { temp: 3.6, rain: 0 }],
       ['a plain list', [3.6, 0]],
+      ['a single double quote', '"'],
+      ['a backslash-quote', '\\"'],
+      ['two backslash-quotes', '\\"\\"'],
+      ['a leading quote only', '"a'],
+      ['a trailing quote only', 'a"'],
+      ['space-padded quotes', ' "a" '],
     ])('%s', (_label, value) => expectRoundTrip(value));
+  });
+
+  describe('quote-bracketed strings (#123)', () => {
+    const QUOTE_BRACKETED: [string, string][] = [
+      ['two literal quotes', '""'],
+      ['a quoted letter', '"a"'],
+      ['three literal quotes', '"""'],
+      ['escaped quotes inside quotes', '"\\"\\""'],
+      ['a backslash inside quotes', '"\\"'],
+      ['a newline inside quotes', '"a\nb"'],
+      ['a CRLF inside quotes', '"a\r\nb"'],
+      ['a line separator inside quotes', `"a${LINE_SEPARATOR}b"`],
+      ['a paragraph separator inside quotes', `"a${PARAGRAPH_SEPARATOR}b"`],
+      ['a pipe inside quotes', '"a|b"'],
+      ['emphasis inside quotes', '"*x*"'],
+      ['inline HTML inside quotes', '"<b>x</b>"'],
+      ['an entity inside quotes', '"&copy;"'],
+      ['edge spaces inside quotes', '"  pad  "'],
+    ];
+
+    it.each(QUOTE_BRACKETED)(
+      'renders %s unambiguously as JSON in cells and headers and round-trips via JSON.parse',
+      (_label, value) => {
+        expectRoundTrip(value);
+        for (const html of [false, true]) {
+          const cell = gfmTable(render([{ v: value, n: null }]), { html })[1]?.[0];
+          expect(cell?.markup).toEqual([]);
+          expect(JSON.parse(cell?.text ?? '')).toBe(value);
+
+          const header = gfmTable(render([{ [value]: 1, k: 2 }]), { html })[0]?.[0];
+          expect(header?.markup).toEqual([]);
+          expect(JSON.parse(header?.text ?? '')).toBe(value);
+        }
+      },
+    );
+
+    it('keeps empty string, two quotes, literal "null", and SQL NULL distinct on content[] while leaving structuredContent unchanged', async () => {
+      const rows = [{ empty_text: '', two_quotes: '""', n: 'null', missing: null }];
+      const query = vi.fn().mockResolvedValue({ rows, rowCount: 1 });
+      mockCanvasInstance = {
+        acquire: vi.fn().mockResolvedValue({ canvasId: 'testCanv01', query }),
+      };
+
+      const result = await runToolContract(openmeteoDataframeQueryTool, {
+        canvas_id: 'testCanv01',
+        sql: `select '' as empty_text, '""' as two_quotes, 'null' as n, NULL as missing`,
+      });
+
+      expect((result.structuredContent as { rows: unknown[] }).rows).toStrictEqual(
+        structuredClone(rows),
+      );
+      const text = firstText(result.content);
+      for (const html of [false, true]) {
+        const table = gfmTable(text, { html });
+        expect(table[1]).toEqual([
+          { text: '""', markup: [] },
+          { text: '"\\"\\""', markup: [] },
+          { text: 'null', markup: [] },
+          { text: '', markup: [] },
+        ]);
+        expect(JSON.parse(table[1]?.[0]?.text ?? '')).toBe('');
+        expect(JSON.parse(table[1]?.[1]?.text ?? '')).toBe('""');
+      }
+    });
+
+    it('maps distinct strings in the quote-collision neighborhood to distinct parsed cells', () => {
+      const samples = [
+        '',
+        '""',
+        '"a"',
+        '\\"',
+        '"',
+        'say "hi"',
+        '\\"\\"',
+        '"\\"\\""',
+        '"""',
+        '"a',
+        'a"',
+        ' "a" ',
+      ];
+      for (const html of [false, true]) {
+        const rendered = samples.map((value) => {
+          const cell = gfmTable(render([{ v: value }]), { html })[1]?.[0];
+          expect(cell?.markup).toEqual([]);
+          return cell?.text;
+        });
+        expect(new Set(rendered).size).toBe(samples.length);
+      }
+    });
   });
 });
 

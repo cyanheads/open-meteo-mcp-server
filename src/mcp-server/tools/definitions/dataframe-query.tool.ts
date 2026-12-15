@@ -125,22 +125,37 @@ interface QueryMeta {
 const LINE_TERMINATOR = /(\r\n|[\r\n\p{Zl}\p{Zp}])/u;
 
 /**
+ * Whether `value` has length ≥ 2 and starts and ends with `"`. Those strings share the
+ * quote-bracketed shape reserved for `""` (empty string) and are JSON-serialized so no
+ * two distinct strings collide after GFM table parsing.
+ */
+function isQuoteBracketed(value: string): boolean {
+  return value.length >= 2 && value.startsWith('"') && value.endsWith('"');
+}
+
+/**
  * Render one header or cell for the markdown table in `format()` so a GFM parse reads
  * back the value `structuredContent` carries, and each table row stays one line with
  * the header's column count.
  *
  * A string goes through `escapeMarkdownInline` as it is, one line at a time, which
  * escapes what could parse as syntax (`|` included) and encodes edge whitespace; each
- * line terminator between the lines becomes its numeric character reference. Structs and
- * lists arrive as real objects and arrays from DuckDB's `getRowObjectsJson()` and render
- * as their compact JSON, escaped the same way. Numbers and booleans render bare, as do
- * BIGINT, DATE, and TIMESTAMP, which arrive pre-marshaled as strings. The empty string
- * renders as `""` so it stays distinct from null, which is an empty cell.
+ * line terminator between the lines becomes its numeric character reference. Any string
+ * of length ≥ 2 that starts and ends with `"` is serialized with `JSON.stringify` first,
+ * so the empty string (`""`), `'""'` (`"\"\""`), and every other quote-bracketed string
+ * stay distinct and round-trip back via `JSON.parse`. Structs and lists arrive as real
+ * objects and arrays from DuckDB's `getRowObjectsJson()` and render as their compact
+ * JSON, escaped the same way. Numbers and booleans render bare, as do BIGINT, DATE, and
+ * TIMESTAMP, which arrive pre-marshaled as strings. The empty string renders as `""` so
+ * it stays distinct from null, which is an empty cell.
  */
 function renderCell(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (value === '') return '""';
-  const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
+  const text =
+    typeof value === 'object' || (typeof value === 'string' && isQuoteBracketed(value))
+      ? JSON.stringify(value)
+      : String(value);
   return text
     .split(LINE_TERMINATOR)
     .map((part, i) =>
@@ -198,7 +213,7 @@ function renderText(
 }
 
 export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
-  description: `Run a read-only SQL SELECT against tables staged on a DataCanvas by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate. Pass the canvas_id returned when any of those tools spills (truncated: true), and reference the exact table_name those tools return alongside it. Call openmeteo_dataframe_describe to list staged tables and their columns when you need to discover names. Returns the first limit rows (default ${DEFAULT_LIMIT}, or the per-call row cap when that is lower), each whole, plus row_count — exact, or a lower bound flagged by count_error when counting fails or runs past 5 seconds; page the rest with LIMIT / OFFSET. A page's size rests on limit and the columns selected, so from a member-suffixed ensemble table select the columns the question needs rather than SELECT *. One response carries at most ${CEILING_LABEL} (its rows written as JSON, a character that needs escaping counted at its escaped length), and a page over that fails as result_too_large rather than being cut. An error message relayed from the query engine is cut to ${MAX_ERROR_TEXT_CHARS.toLocaleString('en-US')} characters.`,
+  description: `Run a read-only SQL SELECT against tables staged on a DataCanvas by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate. Pass the canvas_id returned when any of those tools spills (truncated: true) or stages explicitly (stage: true or canvas_id), and reference the exact table_name those tools return alongside it. Call openmeteo_dataframe_describe to list staged tables and their columns when you need to discover names. Returns the first limit rows (default ${DEFAULT_LIMIT}, or the per-call row cap when that is lower), each whole, plus row_count — exact, or a lower bound flagged by count_error when counting fails or runs past 5 seconds; page the rest with LIMIT / OFFSET. A page's size rests on limit and the columns selected, so from a member-suffixed ensemble table select the columns the question needs rather than SELECT *. One response carries at most ${CEILING_LABEL} (its rows written as JSON, a character that needs escaping counted at its escaped length), and a page over that fails as result_too_large rather than being cut. An error message relayed from the query engine is cut to ${MAX_ERROR_TEXT_CHARS.toLocaleString('en-US')} characters.`,
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -245,7 +260,7 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
 
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
-      'Canvas ID returned by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate when truncated: true.',
+      'Canvas ID returned by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate when a result spills (truncated: true) or is staged explicitly (stage: true or canvas_id).',
     ),
     sql: z
       .string()
