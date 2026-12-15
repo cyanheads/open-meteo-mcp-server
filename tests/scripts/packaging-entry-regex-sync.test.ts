@@ -13,6 +13,7 @@ import {
   BUILD_ONLY_ENTRY,
   NATIVE_BINDING_ENTRY,
   NODE_GYP_OUTPUT,
+  TEST_SUITE_ENTRY,
 } from '../../scripts/clean-mcpb.js';
 
 // Loaded by URL so tsc never follows lint-packaging.ts into its framework-repo-only fallback import.
@@ -20,7 +21,13 @@ const lint: Record<string, unknown> = await import(
   new URL('../../scripts/lint-packaging.ts', import.meta.url).href
 );
 
-const cleanPatterns = { AGENT_DOC_ENTRY, BUILD_ONLY_ENTRY, NATIVE_BINDING_ENTRY, NODE_GYP_OUTPUT };
+const cleanPatterns = {
+  AGENT_DOC_ENTRY,
+  BUILD_ONLY_ENTRY,
+  NATIVE_BINDING_ENTRY,
+  NODE_GYP_OUTPUT,
+  TEST_SUITE_ENTRY,
+};
 
 describe('bundle-entry pattern sync', () => {
   it.each(Object.entries(cleanPatterns))(
@@ -40,5 +47,7 @@ describe('bundle-entry pattern sync', () => {
       NATIVE_BINDING_ENTRY.test('node_modules/@duckdb/node-bindings-darwin-arm64/duckdb.node'),
     ).toBe(true);
     expect(NATIVE_BINDING_ENTRY.test('node_modules/@duckdb/node-bindings/duckdb.js')).toBe(false);
+    expect(TEST_SUITE_ENTRY.test('node_modules/some-pkg/tests/unit.test.js')).toBe(true);
+    expect(TEST_SUITE_ENTRY.test('node_modules/some-pkg/dist/index.js')).toBe(false);
   });
 });
