@@ -1,6 +1,6 @@
 # open-meteo-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 06:05:59
+Generated on: 2026-12-15 07:08:08
 
 ```text
 open-meteo-mcp-server/
@@ -171,11 +171,13 @@ open-meteo-mcp-server/
 │   │       │   └── search-locations.tool.ts
 │   │       ├── current-input.ts
 │   │       ├── date-input.ts
+│   │       ├── elevation-input.ts
 │   │       ├── instant-offsets.ts
 │   │       ├── integer-check.ts
 │   │       ├── member-columns.ts
 │   │       ├── model-catalog.ts
 │   │       ├── name-input.ts
+│   │       ├── precip-hours.ts
 │   │       ├── reshape-utils.ts
 │   │       ├── response-notice.ts
 │   │       ├── row-data-ceiling.ts
@@ -188,6 +190,7 @@ open-meteo-mcp-server/
 │   │   ├── open-meteo/
 │   │   │   ├── coverage-gap.ts
 │   │   │   ├── open-meteo-service.ts
+│   │   │   ├── previous-runs.ts
 │   │   │   └── types.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts
@@ -212,6 +215,7 @@ open-meteo-mcp-server/
 │   ├── integration/
 │   │   ├── index-canvas-default.int.test.ts
 │   │   ├── index-env-file.int.test.ts
+│   │   ├── index-usage-reporting.int.test.ts
 │   │   └── search-locations-contract.int.test.ts
 │   ├── prompts/
 │   ├── resources/
@@ -234,6 +238,7 @@ open-meteo-mcp-server/
 │       ├── dataframe-query.tool.test.ts
 │       ├── date-input.test.ts
 │       ├── date-rejection.test.ts
+│       ├── elevation-input.test.ts
 │       ├── error-contract.test.ts
 │       ├── get-air-quality.tool.test.ts
 │       ├── get-climate.tool.test.ts
@@ -249,6 +254,7 @@ open-meteo-mcp-server/
 │       ├── name-input.test.ts
 │       ├── name-list-input.test.ts
 │       ├── notice-wiring.test.ts
+│       ├── precip-hours.test.ts
 │       ├── rate-limit-contract.test.ts
 │       ├── response-notice.test.ts
 │       ├── row-data-ceiling.test.ts
@@ -283,6 +289,7 @@ open-meteo-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

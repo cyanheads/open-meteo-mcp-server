@@ -21,6 +21,7 @@ export const getServerConfig = () => ({
   ensembleBaseUrl: MARKER_BASE,
   floodBaseUrl: MARKER_BASE,
   climateBaseUrl: MARKER_BASE,
+  previousRunsBaseUrl: MARKER_BASE,
   dataframeDropEnabled: false,
 });
 

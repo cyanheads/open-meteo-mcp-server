@@ -109,27 +109,52 @@ describe('openmeteoGetAirQualityTool', () => {
     });
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #131) --------------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetAirQualityTool.input.parse({
+  it('treats an empty timezone as the tool default ("auto") (#131)', async () => {
+    mockGetAirQuality.mockResolvedValue(MOCK_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetAirQualityTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetAirQualityTool.errors });
+    const withEmpty = openmeteoGetAirQualityTool.input.parse({
       latitude: 47.6062,
       longitude: -122.3321,
       hourly_variables: ['pm2_5'],
       timezone: '',
     });
-    await expect(wireError(openmeteoGetAirQualityTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetAirQualityTool.input.parse({
+      latitude: 47.6062,
+      longitude: -122.3321,
+      hourly_variables: ['pm2_5'],
     });
-    expect(mockGetAirQuality).not.toHaveBeenCalled();
+    await openmeteoGetAirQualityTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetAirQualityTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetAirQuality).toHaveBeenCalledTimes(2);
+    expect(mockGetAirQuality.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetAirQuality.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetAirQuality.mock.calls[0]?.[2]).toMatchObject({ timezone: 'auto' });
   });
+
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call (#38, #131)',
+    async (timezone) => {
+      const input = openmeteoGetAirQualityTool.input.parse({
+        latitude: 47.6062,
+        longitude: -122.3321,
+        hourly_variables: ['pm2_5'],
+        timezone,
+      });
+      await expect(wireError(openmeteoGetAirQualityTool, input)).resolves.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('IANA') },
+        },
+      });
+      expect(mockGetAirQuality).not.toHaveBeenCalled();
+    },
+  );
 
   it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
@@ -1533,5 +1558,299 @@ describe('openmeteoGetAirQualityTool times and utc_offset_seconds (#109)', () =>
     expect(structured.truncated).toBe(true);
     expect(structured.utc_offset_seconds).toBe(-25200);
     expect(firstText(result.content)).toContain('**utc_offset_seconds:** -25200');
+  });
+});
+
+describe('openmeteoGetAirQualityTool CAMS domains (#128)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  // Live capture: 02-paris-2024-11-16-cams_global.txt
+  const PARIS_GLOBAL_PM25 = {
+    latitude: 48.90001,
+    longitude: 2.4000092,
+    generationtime_ms: 0.075,
+    utc_offset_seconds: 3600,
+    timezone: 'Europe/Paris',
+    timezone_abbreviation: 'GMT+1',
+    elevation: 50,
+    hourly_units: { time: 'iso8601', pm2_5: 'μg/m³' },
+    hourly: {
+      time: ['2024-11-16T00:00', '2024-11-16T01:00'],
+      pm2_5: [40.5, 32.9],
+    },
+  };
+
+  // Live capture: 05-paris-pollen-current-cams_global.txt
+  const PARIS_GLOBAL_POLLEN = {
+    latitude: 48.90001,
+    longitude: 2.4000092,
+    generationtime_ms: 0.151,
+    utc_offset_seconds: 3600,
+    timezone: 'Europe/Paris',
+    timezone_abbreviation: 'GMT+1',
+    elevation: 50,
+    current_units: {
+      time: 'iso8601',
+      interval: 'seconds',
+      pm2_5: 'μg/m³',
+      grass_pollen: 'grains/m³',
+    },
+    current: { time: '2026-12-15T06:00', interval: 3600, pm2_5: 6.5, grass_pollen: null },
+    hourly_units: { time: 'iso8601', grass_pollen: 'grains/m³' },
+    hourly: {
+      time: ['2026-05-16T00:00', '2026-05-16T01:00'],
+      grass_pollen: [null, null],
+    },
+  };
+
+  // Live capture: 06-paris-pollen-current-cams_europe.txt
+  const PARIS_EUROPE_POLLEN = {
+    latitude: 48.9,
+    longitude: 2.3999996,
+    generationtime_ms: 0.159,
+    utc_offset_seconds: 3600,
+    timezone: 'Europe/Paris',
+    timezone_abbreviation: 'GMT+1',
+    elevation: 50,
+    current_units: {
+      time: 'iso8601',
+      interval: 'seconds',
+      pm2_5: 'μg/m³',
+      grass_pollen: 'grains/m³',
+    },
+    current: { time: '2026-12-15T06:00', interval: 3600, pm2_5: 0.0, grass_pollen: 0.0 },
+    hourly_units: { time: 'iso8601', grass_pollen: 'grains/m³' },
+    hourly: {
+      time: ['2026-05-16T00:00', '2026-05-16T01:00'],
+      grass_pollen: [5.0, 2.8],
+    },
+  };
+
+  // Live capture: 07-paris-2021-07-01-cams_europe.txt
+  const PARIS_EUROPE_2021 = {
+    latitude: 48.9,
+    longitude: 2.3999996,
+    generationtime_ms: 0.065,
+    utc_offset_seconds: 3600,
+    timezone: 'Europe/Paris',
+    timezone_abbreviation: 'GMT+1',
+    elevation: 50,
+    hourly_units: { time: 'iso8601', pm2_5: 'μg/m³' },
+    hourly: {
+      time: ['2021-07-01T00:00', '2021-07-01T01:00'],
+      pm2_5: [10.5, 9.9],
+    },
+  };
+
+  it('omits domains from the service call and both output surfaces when input omits domains (characterization)', async () => {
+    mockGetAirQuality.mockResolvedValue(MOCK_RESPONSE);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 47.6062,
+      longitude: -122.3321,
+      hourly_variables: ['pm2_5'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetAirQuality.mock.calls[0]?.[2]?.domains).toBeUndefined();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect('domains' in structured).toBe(false);
+    expect(structured.data_source).toBe('CAMS');
+    expect(firstText(result.content)).not.toContain('**Domains:**');
+  });
+
+  it.each(['auto', 'cams_global', 'cams_europe'] as const)(
+    'forwards domains=%s and echoes it on both structuredContent and content[] while keeping data_source CAMS',
+    async (domains) => {
+      mockGetAirQuality.mockResolvedValue(PARIS_GLOBAL_PM25);
+
+      const result = await runToolContract(openmeteoGetAirQualityTool, {
+        latitude: 48.86,
+        longitude: 2.35,
+        start_date: '2024-11-16',
+        end_date: '2024-11-16',
+        hourly_variables: ['pm2_5'],
+        domains,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAirQuality.mock.calls[0]?.[2]).toMatchObject({ domains });
+      const structured = result.structuredContent as {
+        data_source: string;
+        domains?: string;
+        hourly: Array<Record<string, unknown>>;
+      };
+      expect(structured.domains).toBe(domains);
+      expect(structured.data_source).toBe('CAMS');
+      expect(structured.hourly[0]?.pm2_5).toBe(40.5);
+      expect(firstText(result.content)).toContain(`**Domains:** ${domains}`);
+    },
+  );
+
+  it.each([
+    ['canvas enabled', true],
+    ['canvas disabled', false],
+  ])('echoes domains on spilled responses — %s', async (_label, canvasEnabled) => {
+    const time = hourlyTimes(2232);
+    mockGetAirQuality.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      hourly: {
+        time,
+        pm2_5: time.map((_, i) => 3 + (i % 40) / 10),
+      },
+    });
+    if (canvasEnabled) {
+      mockSpillover.mockResolvedValue({
+        spilled: true,
+        handle: { rowCount: time.length, tableName: 'spilled_domains' },
+        previewRows: [],
+      });
+      mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-domains' }) };
+    }
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      hourly_variables: ['pm2_5'],
+      past_days: 92,
+      domains: 'cams_global',
+    });
+
+    const structured = result.structuredContent as { domains?: string; truncated: boolean };
+    expect(structured.truncated).toBe(true);
+    expect(structured.domains).toBe('cams_global');
+    expect(firstText(result.content)).toContain('**Domains:** cams_global');
+  });
+
+  it('rejects an invalid domains value before calling the service', async () => {
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      hourly_variables: ['pm2_5'],
+      domains: 'cams_asia' as never,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockGetAirQuality).not.toHaveBeenCalled();
+  });
+
+  it('emits the pollen-domain notice for hourly and current pollen nulls under cams_global on both surfaces', async () => {
+    mockGetAirQuality.mockResolvedValue(PARIS_GLOBAL_POLLEN);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      start_date: '2026-05-16',
+      end_date: '2026-05-16',
+      current_variables: ['pm2_5', 'grass_pollen'],
+      hourly_variables: ['grass_pollen'],
+      domains: 'cams_global',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as { domains?: string; notice?: string };
+    expect(structured.domains).toBe('cams_global');
+    expect(structured.notice).toContain('No current value for grass_pollen');
+    expect(structured.notice).toContain('No hourly data for grass_pollen');
+    expect(structured.notice).toContain('cams_europe');
+    expect(structured.notice).not.toContain('pm2_5');
+    const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(allText).toContain('cams_europe');
+    expect(allText).toContain('**Domains:** cams_global');
+  });
+
+  it('returns populated pollen values without a pollen notice under cams_europe', async () => {
+    mockGetAirQuality.mockResolvedValue(PARIS_EUROPE_POLLEN);
+
+    const result = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      start_date: '2026-05-16',
+      end_date: '2026-05-16',
+      current_variables: ['pm2_5', 'grass_pollen'],
+      hourly_variables: ['grass_pollen'],
+      domains: 'cams_europe',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      domains?: string;
+      hourly: Array<Record<string, unknown>>;
+      notice?: string;
+    };
+    expect(structured.domains).toBe('cams_europe');
+    expect(structured.hourly[0]?.grass_pollen).toBe(5.0);
+    expect(structured.notice).toBeUndefined();
+  });
+
+  it('does not apply pollen wording to non-pollen all-null columns under cams_global, and splits mixed pollen + non-pollen gaps', async () => {
+    // Non-pollen all-null alone (pm2_5 on 2021-07-01 under cams_global).
+    mockGetAirQuality.mockResolvedValue({
+      ...PARIS_EUROPE_2021,
+      hourly: { time: ['2021-07-01T00:00', '2021-07-01T01:00'], pm2_5: [null, null] },
+    });
+
+    const nonPollenOnly = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      start_date: '2021-07-01',
+      end_date: '2021-07-01',
+      hourly_variables: ['pm2_5'],
+      domains: 'cams_global',
+    });
+
+    const nonPollenNotice = String(
+      (nonPollenOnly.structuredContent as { notice?: string }).notice ?? '',
+    );
+    expect(nonPollenNotice).toContain('No hourly data for pm2_5');
+    expect(nonPollenNotice).not.toContain('pollen');
+    expect(nonPollenNotice).not.toContain('cams_europe');
+
+    // Mixed: both pm2_5 and grass_pollen null in current and hourly under cams_global.
+    mockGetAirQuality.mockResolvedValue({
+      ...PARIS_GLOBAL_POLLEN,
+      current: { time: '2026-12-15T06:00', interval: 3600, pm2_5: null, grass_pollen: null },
+      hourly_units: { time: 'iso8601', pm2_5: 'μg/m³', grass_pollen: 'grains/m³' },
+      hourly: {
+        time: ['2021-07-01T00:00', '2021-07-01T01:00'],
+        pm2_5: [null, null],
+        grass_pollen: [null, null],
+      },
+    });
+
+    const mixed = await runToolContract(openmeteoGetAirQualityTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      start_date: '2021-07-01',
+      end_date: '2021-07-01',
+      current_variables: ['pm2_5', 'grass_pollen'],
+      hourly_variables: ['pm2_5', 'grass_pollen'],
+      domains: 'cams_global',
+    });
+
+    const mixedNotice = String((mixed.structuredContent as { notice?: string }).notice ?? '');
+    expect(mixedNotice).toContain('No current value for pm2_5 — the value is null even though');
+    expect(mixedNotice).toContain('No current value for grass_pollen under domains: "cams_global"');
+    expect(mixedNotice).toContain('No hourly data for pm2_5 anywhere in the requested window');
+    expect(mixedNotice).toContain('No hourly data for grass_pollen under domains: "cams_global"');
+  });
+
+  it('qualifies August 2022 archive start as cams_global while noting earlier cams_europe coverage', () => {
+    const dateOutOfRange = openmeteoGetAirQualityTool.errors?.find(
+      (e) => e.reason === 'date_out_of_range',
+    );
+    for (const text of [
+      openmeteoGetAirQualityTool.description,
+      openmeteoGetAirQualityTool.input.shape.start_date.description ?? '',
+      dateOutOfRange?.recovery ?? '',
+    ]) {
+      expect(text).toContain('cams_global');
+      expect(text).toContain('cams_europe');
+      expect(text).toContain('August 2022');
+    }
   });
 });

@@ -431,12 +431,13 @@ describe('openmeteoGetClimateTool', () => {
     });
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #115, #131) --------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetClimateTool.input.parse({
+  it('treats an empty timezone as the tool default ("GMT") (#115, #131)', async () => {
+    mockGetClimate.mockResolvedValue(MOCK_SINGLE_MODEL_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetClimateTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetClimateTool.errors });
+    const withEmpty = openmeteoGetClimateTool.input.parse({
       latitude: 47.6,
       longitude: -122.33,
       start_date: '2049-01-01',
@@ -444,18 +445,49 @@ describe('openmeteoGetClimateTool', () => {
       daily_variables: ['temperature_2m_max'],
       timezone: '',
     });
-    await expect(wireError(openmeteoGetClimateTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetClimateTool.input.parse({
+      latitude: 47.6,
+      longitude: -122.33,
+      start_date: '2049-01-01',
+      end_date: '2049-01-02',
+      daily_variables: ['temperature_2m_max'],
     });
-    expect(mockGetClimate).not.toHaveBeenCalled();
+    await openmeteoGetClimateTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetClimateTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetClimate).toHaveBeenCalledTimes(2);
+    expect(mockGetClimate.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetClimate.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetClimate.mock.calls[0]?.[2]).toMatchObject({ timezone: 'GMT' });
   });
 
-  it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call and names GMT default (#38, #115, #131)',
+    async (timezone) => {
+      const input = openmeteoGetClimateTool.input.parse({
+        latitude: 47.6,
+        longitude: -122.33,
+        start_date: '2049-01-01',
+        end_date: '2049-01-02',
+        daily_variables: ['temperature_2m_max'],
+        timezone,
+      });
+      const error = await wireError(openmeteoGetClimateTool, input);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('"GMT" default') },
+        },
+      });
+      expect(error.message).toContain('"GMT"');
+      expect(error.message).not.toContain('"auto"');
+      expect(mockGetClimate).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reclassifies the upstream Invalid timezone envelope away from invalid_variable and names GMT default (#38, #115)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
     mockGetClimate.mockResolvedValue({
       ...MOCK_SINGLE_MODEL_RESPONSE,
@@ -470,17 +502,20 @@ describe('openmeteoGetClimateTool', () => {
       daily_variables: ['temperature_2m_max'],
       timezone: 'Mars/Olympus',
     });
-    await expect(wireError(openmeteoGetClimateTool, input)).resolves.toMatchObject({
+    const error = await wireError(openmeteoGetClimateTool, input);
+    expect(error).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       message: expect.stringContaining('Open-Meteo rejected the requested timezone'),
       data: {
         reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('auto') },
+        recovery: { hint: expect.stringContaining('"GMT" default') },
       },
     });
+    expect(error.message).toContain('Use "GMT"');
+    expect(error.message).not.toContain('Use "auto"');
   });
 
-  it('still defaults an omitted timezone to auto (#38)', async () => {
+  it('defaults an omitted timezone to GMT (#115)', async () => {
     mockGetClimate.mockResolvedValue(MOCK_SINGLE_MODEL_RESPONSE);
     const ctx = createMockContext({ errors: openmeteoGetClimateTool.errors });
     const input = openmeteoGetClimateTool.input.parse({
@@ -494,9 +529,130 @@ describe('openmeteoGetClimateTool', () => {
     expect(mockGetClimate).toHaveBeenCalledWith(
       47.6,
       -122.33,
-      expect.objectContaining({ timezone: 'auto' }),
+      expect.objectContaining({ timezone: 'GMT' }),
       ctx,
     );
+  });
+
+  it('emits the positive-offset daily date shift notice on both surfaces when utc_offset_seconds > 0 (#115)', async () => {
+    // Verbatim live captures from /v1/climate at Paris (48.86, 2.35, 2040-07-01..04).
+    const positiveCases = [
+      {
+        requestedTimezone: 'auto',
+        response: {
+          latitude: 48.90001,
+          longitude: 2.4000092,
+          generationtime_ms: 0.2,
+          utc_offset_seconds: 3600,
+          timezone: 'Europe/Paris',
+          timezone_abbreviation: 'GMT+1',
+          elevation: 50,
+          daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+          daily: {
+            time: ['2040-07-01', '2040-07-02', '2040-07-03', '2040-07-04'],
+            temperature_2m_max: [23.6, 21.8, 21.1, 20.2],
+          },
+        },
+      },
+      {
+        requestedTimezone: 'Etc/GMT-1',
+        response: {
+          latitude: 48.90001,
+          longitude: 2.4000092,
+          generationtime_ms: 0.13,
+          utc_offset_seconds: 3600,
+          timezone: 'Etc/GMT-1',
+          timezone_abbreviation: 'GMT+1',
+          elevation: 50,
+          daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+          daily: {
+            time: ['2040-07-01', '2040-07-02', '2040-07-03', '2040-07-04'],
+            temperature_2m_max: [23.6, 21.8, 21.1, 20.2],
+          },
+        },
+      },
+    ];
+
+    for (const { requestedTimezone, response } of positiveCases) {
+      mockGetClimate.mockResolvedValue(response);
+      const result = await runToolContract(openmeteoGetClimateTool, {
+        latitude: 48.86,
+        longitude: 2.35,
+        start_date: '2040-07-01',
+        end_date: '2040-07-04',
+        daily_variables: ['temperature_2m_max'],
+        timezone: requestedTimezone,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { timezone: string; notice?: string };
+      expect(structured.timezone).toBe(response.timezone);
+      expect(structured.notice).toContain(response.timezone);
+      expect(structured.notice).toContain('UTC+01:00');
+      expect(structured.notice).toContain('one day after its model date');
+      expect(structured.notice).toContain('timezone: "GMT"');
+      const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(allText).toContain('one day after its model date');
+      expect(allText).toContain('timezone: "GMT"');
+    }
+  });
+
+  it('emits no daily date shift notice for GMT or POSIX-inverted negative Etc/GMT+1 (#115)', async () => {
+    const nonPositiveCases = [
+      {
+        requestedTimezone: undefined,
+        response: {
+          latitude: 48.90001,
+          longitude: 2.4000092,
+          generationtime_ms: 0.47,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          timezone_abbreviation: 'GMT',
+          elevation: 50,
+          daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+          daily: {
+            time: ['2040-07-01', '2040-07-02', '2040-07-03', '2040-07-04'],
+            temperature_2m_max: [21.8, 21.1, 20.2, 21.1],
+          },
+        },
+      },
+      {
+        requestedTimezone: 'Etc/GMT+1',
+        response: {
+          latitude: 48.90001,
+          longitude: 2.4000092,
+          generationtime_ms: 0.11,
+          utc_offset_seconds: -3600,
+          timezone: 'Etc/GMT+1',
+          timezone_abbreviation: 'GMT-1',
+          elevation: 50,
+          daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+          daily: {
+            time: ['2040-07-01', '2040-07-02', '2040-07-03', '2040-07-04'],
+            temperature_2m_max: [21.8, 21.1, 20.2, 21.1],
+          },
+        },
+      },
+    ];
+
+    for (const { requestedTimezone, response } of nonPositiveCases) {
+      mockGetClimate.mockResolvedValue(response);
+      const result = await runToolContract(openmeteoGetClimateTool, {
+        latitude: 48.86,
+        longitude: 2.35,
+        start_date: '2040-07-01',
+        end_date: '2040-07-04',
+        daily_variables: ['temperature_2m_max'],
+        ...(requestedTimezone !== undefined && { timezone: requestedTimezone }),
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { timezone: string; notice?: string };
+      expect(structured.timezone).toBe(response.timezone);
+      expect(structured.notice).toBeUndefined();
+      const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(allText).not.toContain('one day after its model date');
+    }
   });
 
   it('passes a valid IANA zone through unchanged (#38)', async () => {

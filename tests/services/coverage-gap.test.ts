@@ -13,6 +13,8 @@ import {
 
 const SWITCH_MODELS =
   "Switch to a model whose domain includes this coordinate (any global model does), or omit models to use the tool's global default. Retrying returns the same response.";
+const AIR_QUALITY_DOMAIN =
+  'The requested CAMS domain does not cover this coordinate — cams_europe covers Europe only. Set domains to "cams_global" for global coverage, or omit domains to let Open-Meteo choose automatically. Retrying returns the same response.';
 const grid = (dataset: string) =>
   `The ${dataset} dataset's grid does not cover this coordinate — request a point inside its coverage. Retrying returns the same response.`;
 
@@ -24,8 +26,8 @@ describe('coverageGapRecovery', () => {
     ['ensemble', undefined, SWITCH_MODELS],
     ['climate', undefined, SWITCH_MODELS],
     ['flood', ['seamless_v4'], grid('flood')],
-    ['air-quality', undefined, grid('air-quality')],
-  ] as const)('words %s with models %j as before', (operation, models, expected) => {
+    ['air-quality', undefined, AIR_QUALITY_DOMAIN],
+  ] as const)('words %s with models %j', (operation, models, expected) => {
     expect(coverageGapRecovery(operation as OpenMeteoOperation, models)).toBe(expected);
   });
 

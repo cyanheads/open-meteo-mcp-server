@@ -17,6 +17,7 @@ import {
   describeCoverageGaps,
   describeCurrentGaps,
   describeDroppedModels,
+  describeHistoricalForecastRows,
   describeInstantOffsets,
   describeModelUnserved,
   describeUnservedColumns,
@@ -1083,7 +1084,7 @@ describe('describeCoverageGaps', () => {
     );
   });
 
-  // --- negligible partial gaps (#52) -----------------------------------------
+  // --- under-floor partial gaps (#52, #91, #118) ------------------------------
 
   const partial = (over: Partial<CoverageGap> = {}): CoverageGap => ({
     cadence: 'daily',
@@ -1097,30 +1098,57 @@ describe('describeCoverageGaps', () => {
   });
 
   it.each([
-    ['leading', { first: '1950-01-02', last: '2050-12-31' }],
-    ['interior', { first: '1950-01-01', last: '2050-12-31' }],
-    ['trailing', { first: '1950-01-01', last: '2050-12-30' }],
-  ])('says nothing about a single %s null in an otherwise full series (#52)', (_where, edges) => {
-    // Live: a climate pull returns one null row of 36,890 and used to get the same
-    // sentence a model-horizon gap gets, so a caller skimming the notice could not
-    // tell a stray null from a real gap.
-    expect(describeCoverageGaps([partial(edges)])).toBeUndefined();
-  });
+    [
+      'leading',
+      { first: '1950-01-02', last: '2050-12-31', leadingNullRows: 1, trailingNullRows: 0 },
+      'Isolated nulls: temperature_2m_max 1 of 36890 rows (data starts 1950-01-02).',
+    ],
+    [
+      'interior',
+      { first: '1950-01-01', last: '2050-12-31', leadingNullRows: 0, trailingNullRows: 0 },
+      'Isolated nulls: temperature_2m_max 1 of 36890 rows.',
+    ],
+    [
+      'trailing',
+      { first: '1950-01-01', last: '2050-12-30', leadingNullRows: 0, trailingNullRows: 1 },
+      'Isolated nulls: temperature_2m_max 1 of 36890 rows (data ends 2050-12-30).',
+    ],
+    [
+      'both edges',
+      {
+        first: '1950-01-02',
+        last: '2050-12-30',
+        leadingNullRows: 1,
+        trailingNullRows: 1,
+        nullRows: 2,
+      },
+      'Isolated nulls: temperature_2m_max 2 of 36890 rows (data 1950-01-02 to 2050-12-30).',
+    ],
+  ])(
+    'reports a single %s under-floor null in one compact sentence (#52, #118)',
+    (_where, edges, expected) => {
+      // Live: a climate pull returns one null row of 36,890. It stays below the full-sentence
+      // floor so it does not read like a model horizon, yet still surfaces the missing row.
+      expect(describeCoverageGaps([partial(edges)])).toBe(expected);
+    },
+  );
 
-  it('keeps an interior run under the floor quiet and reports a short edge run (#52, #91)', () => {
-    // An interior run of 5 of 16 is a stray hole; 6 meets the floor. A trailing run of
-    // 1 of 16 is a model's horizon on a short window, which the caller acts on.
-    expect(describeCoverageGaps([partial({ nullRows: 5, totalRows: 16 })])).toBeUndefined();
+  it('gives an interior run under the floor the compact sentence and a short edge run the full one (#52, #91, #118)', () => {
+    // An interior run of 5 of 16 is under the floor (compact sentence); 6 meets it (full sentence).
+    // A trailing run of 1 of 16 is a model's horizon on a short window (full sentence).
+    expect(describeCoverageGaps([partial({ nullRows: 5, totalRows: 16 })])).toBe(
+      'Isolated nulls: temperature_2m_max 5 of 16 rows.',
+    );
     expect(describeCoverageGaps([partial({ nullRows: 6, totalRows: 16 })])).toContain(
-      '6 of 16 rows are null',
+      'Partial daily coverage for temperature_2m_max',
     );
     expect(
       describeCoverageGaps([partial({ nullRows: 1, totalRows: 16, trailingNullRows: 1 })]),
-    ).toContain('1 of 16 rows is null');
+    ).toContain('Partial daily coverage for temperature_2m_max');
   });
 
   it.each([
-    // [case, reported, nullRows, leadingNullRows, trailingNullRows, totalRows]
+    // [case, fullSentence, nullRows, leadingNullRows, trailingNullRows, totalRows]
     ['interior 5 of 16', false, 5, 0, 0, 16],
     ['interior 6 of 16', true, 6, 0, 0, 16],
     ['trailing 1 of 16', true, 1, 0, 1, 16],
@@ -1137,13 +1165,19 @@ describe('describeCoverageGaps', () => {
     ['under both bounds: 1 leading + 4 interior of 300', false, 5, 1, 0, 300],
     ['a single trailing null of 36,890 (#52)', false, 1, 0, 1, 36_890],
   ] as const)(
-    '%s → reported: %s (#91)',
-    (_case, reported, nullRows, leadingNullRows, trailingNullRows, totalRows) => {
+    '%s → full sentence: %s (#91, #118)',
+    (_case, fullSentence, nullRows, leadingNullRows, trailingNullRows, totalRows) => {
       const text = describeCoverageGaps([
         partial({ nullRows, totalRows, leadingNullRows, trailingNullRows }),
       ]);
-      if (reported) expect(text).toContain(`${nullRows} of ${totalRows} rows`);
-      else expect(text).toBeUndefined();
+      expect(text).toContain(`${nullRows} of ${totalRows} rows`);
+      if (fullSentence) {
+        expect(text).toContain('Partial daily coverage for');
+        expect(text).not.toContain('Isolated nulls:');
+      } else {
+        expect(text).toMatch(/^Isolated nulls: /);
+        expect(text).not.toContain('Partial daily coverage');
+      }
     },
   );
 
@@ -1171,14 +1205,32 @@ describe('describeCoverageGaps', () => {
     expect(describeCoverageGaps(gaps)).toContain(expected);
   });
 
-  it('reports a large gap and drops a negligible one in the same response (#52)', () => {
+  it('keeps the full sentence for an over-floor gap and appends the compact one for an under-floor gap (#52, #118)', () => {
     const text = describeCoverageGaps([
-      partial({ variables: ['precipitation_sum'], nullRows: 2 }),
-      partial({ variables: ['temperature_2m_max'], nullRows: 65, totalRows: 72 }),
+      partial({
+        variables: ['precipitation_sum'],
+        nullRows: 1,
+        totalRows: 121,
+        first: '1940-01-02',
+        last: '1940-04-30',
+        leadingNullRows: 1,
+        trailingNullRows: 0,
+      }),
+      partial({
+        variables: ['temperature_2m_max'],
+        first: '1940-01-01',
+        last: '1940-02-25',
+        nullRows: 65,
+        totalRows: 121,
+        leadingNullRows: 0,
+        trailingNullRows: 65,
+      }),
     ]);
 
-    expect(text).toContain('temperature_2m_max');
-    expect(text).not.toContain('precipitation_sum');
+    expect(text).toBe(
+      'Partial daily coverage for temperature_2m_max: data runs 1940-01-01 to 1940-02-25, and 65 ' +
+        'of 121 rows are null. Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).',
+    );
   });
 
   it('never suppresses an all-null gap, however few rows it has (#52)', () => {
@@ -1190,9 +1242,10 @@ describe('describeCoverageGaps', () => {
     expect(text).toContain('No hourly data for river_discharge');
   });
 
-  it('leaves the gap analysis itself intact for a negligible gap (#52)', () => {
+  it('leaves the gap analysis intact and omits dates for an interior-only under-floor null (#52, #118)', () => {
     // The floor governs prominence in the message, not detection or grouping —
-    // findCoverageGaps still merges and reports the gap it found.
+    // findCoverageGaps still merges and reports the gap it found, and interior-only nulls
+    // carry only the count with no edge date.
     const time = hourlyTimes(48);
     const block: ColumnarBlock = {
       time,
@@ -1204,7 +1257,111 @@ describe('describeCoverageGaps', () => {
 
     expect(gaps).toHaveLength(1);
     expect(gaps[0]).toMatchObject({ kind: 'partial', nullRows: 1, variables: ['pm2_5', 'pm10'] });
-    expect(describeCoverageGaps(gaps)).toBeUndefined();
+    expect(describeCoverageGaps(gaps)).toBe('Isolated nulls: pm2_5, pm10 1 of 48 rows.');
+  });
+
+  it('matches the 1940-01-01 ERA5 121-day and 31,047-day leading-null shapes (#118)', () => {
+    // Live captures: 1940-01-01..1940-04-30 (121 rows) and 1940-01-01..2024-12-31 (31,047 rows)
+    // both have precipitation_sum null on 1940-01-01 only.
+    expect(
+      describeCoverageGaps([
+        partial({
+          variables: ['precipitation_sum'],
+          first: '1940-01-02',
+          last: '1940-04-30',
+          leadingNullRows: 1,
+          trailingNullRows: 0,
+          nullRows: 1,
+          totalRows: 121,
+        }),
+      ]),
+    ).toBe('Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).');
+
+    expect(
+      describeCoverageGaps([
+        partial({
+          variables: ['precipitation_sum'],
+          first: '1940-01-02',
+          last: '2024-12-31',
+          leadingNullRows: 1,
+          trailingNullRows: 0,
+          nullRows: 1,
+          totalRows: 31_047,
+        }),
+      ]),
+    ).toBe('Isolated nulls: precipitation_sum 1 of 31047 rows (data starts 1940-01-02).');
+  });
+
+  it('combines multi-cadence under-floor gaps into one Isolated nulls sentence and caps names and entries at MAX_NAMED (#118)', () => {
+    // Six variables sharing one gap + five distinct under-floor entries across cadences.
+    const hourlyGaps: CoverageGap[] = [
+      partial({
+        cadence: 'hourly',
+        variables: ['v1', 'v2', 'v3', 'v4', 'v5', 'v6'],
+        first: '2024-01-01T00:00+00:00',
+        last: '2024-01-02T23:00+00:00',
+        leadingNullRows: 0,
+        trailingNullRows: 0,
+        nullRows: 1,
+        totalRows: 48,
+      }),
+      partial({
+        cadence: 'hourly',
+        variables: ['h2'],
+        first: '2024-01-01T01:00+00:00',
+        last: '2024-01-02T23:00+00:00',
+        leadingNullRows: 1,
+        trailingNullRows: 0,
+        nullRows: 1,
+        totalRows: 200,
+      }),
+    ];
+    const dailyGaps: CoverageGap[] = [
+      partial({
+        variables: ['d1'],
+        first: '1940-01-02',
+        last: '1940-04-30',
+        leadingNullRows: 1,
+        trailingNullRows: 0,
+        nullRows: 1,
+        totalRows: 121,
+      }),
+      partial({
+        variables: ['d2'],
+        first: '1940-01-01',
+        last: '1940-04-29',
+        leadingNullRows: 0,
+        trailingNullRows: 1,
+        nullRows: 1,
+        totalRows: 121,
+      }),
+      partial({
+        variables: ['d3'],
+        first: '1940-01-02',
+        last: '1940-04-29',
+        leadingNullRows: 1,
+        trailingNullRows: 1,
+        nullRows: 2,
+        totalRows: 300,
+      }),
+      partial({
+        variables: ['d4'],
+        first: '1940-01-01',
+        last: '1940-04-30',
+        leadingNullRows: 0,
+        trailingNullRows: 0,
+        nullRows: 2,
+        totalRows: 121,
+      }),
+    ];
+
+    const text = describeCoverageGaps(hourlyGaps, dailyGaps);
+    expect(text).toBe(
+      'Isolated nulls: v1, v2, v3, v4, and 2 more 1 of 48 rows; ' +
+        'h2 1 of 200 rows (data starts 2024-01-01T01:00+00:00); ' +
+        'd1 1 of 121 rows (data starts 1940-01-02); ' +
+        'd2 1 of 121 rows (data ends 1940-04-29); and 2 more.',
+    );
   });
 });
 
@@ -1834,6 +1991,383 @@ describe('byEnsembleVariable (#98)', () => {
         // sits between 64× (linear) and 4096× (quadratic).
         expect(micros / baseMicros, `${size} characters`).toBeLessThan(256 * (size / (base * 64)));
       }
+    },
+    0,
+  );
+});
+
+describe('describeHistoricalForecastRows (#113)', () => {
+  const ANSWERED_AT = new Date('2026-12-15T05:41:00Z');
+
+  it('returns undefined when answeredAt is absent or invalid (no Date.now fallback)', () => {
+    const daily: ColumnarBlock = {
+      time: ['2099-01-01'],
+      temperature_2m_max: [15],
+    };
+    expect(
+      describeHistoricalForecastRows({
+        answeredAt: undefined,
+        utcOffsetSeconds: 0,
+        daily,
+        dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+      }),
+    ).toBeUndefined();
+    expect(
+      describeHistoricalForecastRows({
+        answeredAt: new Date('invalid'),
+        utcOffsetSeconds: 0,
+        daily,
+        dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('handles negative offset (Seattle UTC-8): distinguishes in-progress local today vs not-yet-started tomorrow and hourly rows after answeredAt', () => {
+    // At 2026-12-15T05:41Z, Seattle (-08:00) is 2026-12-14 21:41 PST.
+    const notice = describeHistoricalForecastRows({
+      answeredAt: ANSWERED_AT,
+      utcOffsetSeconds: -28800,
+      hourly: {
+        time: [
+          '2026-12-14T21:00-08:00', // 05:00Z — past
+          '2026-12-14T22:00-08:00', // 06:00Z — forecast
+          '2026-12-15T23:00-08:00', // next day 07:00Z — forecast
+        ],
+        temperature_2m: [10.9, 10.3, 6.0],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max: [9.1, 12.0, 9.4],
+      },
+      dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+    });
+
+    expect(notice).toBe(
+      'This archive response includes forecast data (Open-Meteo answered at 2026-12-15T05:41:00Z): ' +
+        '2 hourly rows (2026-12-14T22:00-08:00 to 2026-12-15T23:00-08:00, after response time); ' +
+        'daily row 2026-12-14 (local day still in progress — incomplete, mixes forecast hours); ' +
+        'daily row 2026-12-15 (local day not yet started — entirely forecast).',
+    );
+  });
+
+  it('handles zero offset (GMT): treats exact answeredAt hourly row as past and strictly later rows as forecast', () => {
+    const exact = new Date('2026-12-15T06:00:00Z');
+    const pastOnly = describeHistoricalForecastRows({
+      answeredAt: exact,
+      utcOffsetSeconds: 0,
+      hourly: {
+        time: ['2026-12-15T05:00+00:00', '2026-12-15T06:00+00:00'],
+        temperature_2m: [8.1, 8.2],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+    });
+    expect(pastOnly).toBeUndefined();
+
+    const oneAfter = describeHistoricalForecastRows({
+      answeredAt: exact,
+      utcOffsetSeconds: 0,
+      hourly: {
+        time: ['2026-12-15T06:00+00:00', '2026-12-15T07:00+00:00'],
+        temperature_2m: [8.2, 8.5],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+      daily: { time: ['2026-12-14', '2026-12-15'], temperature_2m_max: [10.0, 11.2] },
+      dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+    });
+    expect(oneAfter).toBe(
+      'This archive response includes forecast data (Open-Meteo answered at 2026-12-15T06:00:00Z): ' +
+        'hourly row 2026-12-15T07:00+00:00 (after response time); ' +
+        'daily row 2026-12-15 (local day still in progress — incomplete, mixes forecast hours).',
+    );
+  });
+
+  it('handles positive offset (Tokyo UTC+9): flags in-progress daytime and stays quiet once Tokyo passes local midnight', () => {
+    // At 2026-12-15T05:41Z, Tokyo (+09:00) is 2026-12-15 14:41 JST (local today is 2026-12-15).
+    const daytime = describeHistoricalForecastRows({
+      answeredAt: ANSWERED_AT,
+      utcOffsetSeconds: 32400,
+      hourly: {
+        time: ['2026-12-15T14:00+09:00', '2026-12-15T15:00+09:00', '2026-12-15T23:00+09:00'],
+        temperature_2m: [8.4, 8.1, 6.0],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+      daily: { time: ['2026-12-14', '2026-12-15'], temperature_2m_max: [9.9, 8.4] },
+      dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+    });
+    expect(daytime).toContain('2 hourly rows (2026-12-15T15:00+09:00 to 2026-12-15T23:00+09:00');
+    expect(daytime).toContain('daily row 2026-12-15 (local day still in progress');
+    expect(daytime).not.toContain('not yet started');
+
+    // At 2026-12-15T18:00Z, Tokyo (+09:00) is 2026-12-16 03:00 JST, so 2026-12-15 is wholly past!
+    const pastMidnight = describeHistoricalForecastRows({
+      answeredAt: new Date('2026-12-15T18:00:00Z'),
+      utcOffsetSeconds: 32400,
+      hourly: {
+        time: ['2026-12-15T22:00+09:00', '2026-12-15T23:00+09:00'],
+        temperature_2m: [6.4, 6.0],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+      daily: { time: ['2026-12-14', '2026-12-15'], temperature_2m_max: [9.9, 8.4] },
+      dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+    });
+    expect(pastMidnight).toBeUndefined();
+  });
+
+  it('ignores astronomical columns (plain and model-suffixed) and "undefined"-unit columns on lagging models', () => {
+    const notice = describeHistoricalForecastRows({
+      answeredAt: ANSWERED_AT,
+      utcOffsetSeconds: -28800,
+      hourly: {
+        time: ['2026-12-15T12:00-08:00'],
+        temperature_2m_era5: [null],
+        is_day: [1],
+        is_day_era5: [1],
+        uv_index: [null],
+      },
+      hourlyUnits: {
+        time: 'iso8601',
+        temperature_2m_era5: '°C',
+        is_day: '',
+        is_day_era5: '',
+        uv_index: 'undefined',
+      },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max_era5: [null, null, null],
+        sunrise_era5: [
+          '2026-12-13T07:48-08:00',
+          '2026-12-14T07:49-08:00',
+          '2026-12-15T07:50-08:00',
+        ],
+        sunset_era5: ['2026-12-13T16:17-08:00', '2026-12-14T16:18-08:00', '2026-12-15T16:18-08:00'],
+        daylight_duration_era5: [30557, 30517, 30482],
+      },
+      dailyUnits: {
+        time: 'iso8601',
+        temperature_2m_max_era5: '°C',
+        sunrise_era5: 'iso8601',
+        sunset_era5: 'iso8601',
+        daylight_duration_era5: 's',
+      },
+    });
+    expect(notice).toBeUndefined();
+  });
+
+  it('does not ignore cloud-dependent sunshine_duration and reports multi-day future ranges cleanly', () => {
+    const notice = describeHistoricalForecastRows({
+      answeredAt: ANSWERED_AT,
+      utcOffsetSeconds: -28800,
+      daily: {
+        time: ['2026-12-15', '2026-12-16'],
+        sunshine_duration: [12000, 14000],
+      },
+      dailyUnits: { time: 'iso8601', sunshine_duration: 's' },
+    });
+    expect(notice).toBe(
+      'This archive response includes forecast data (Open-Meteo answered at 2026-12-15T05:41:00Z): ' +
+        'daily rows 2026-12-15 to 2026-12-16 (local days not yet started — entirely forecast).',
+    );
+  });
+
+  it('stays quiet for strictly historical ranges', () => {
+    const notice = describeHistoricalForecastRows({
+      answeredAt: ANSWERED_AT,
+      utcOffsetSeconds: -28800,
+      hourly: {
+        time: ['2024-07-01T12:00-07:00', '2024-07-01T13:00-07:00'],
+        temperature_2m: [22.1, 23.4],
+      },
+      hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+      daily: { time: ['2024-07-01'], temperature_2m_max: [25.0] },
+      dailyUnits: { time: 'iso8601', temperature_2m_max: '°C' },
+    });
+    expect(notice).toBeUndefined();
+  });
+});
+
+describe('Previous Runs lead-column all-null notices (#130)', () => {
+  const day = hourlyTimes(24, '2023-12-01T00:00');
+  const allNull = day.map(() => null);
+  const values = day.map((_, i) => 10 + i * 0.1);
+
+  it('attributes an all-null lead column without models to horizon, archive start (Jan 2024), or 0–7 lead range — not location', () => {
+    const gaps = findCoverageGaps(
+      'hourly',
+      { time: day, temperature_2m_previous_day7: allNull },
+      { time: 'iso8601', temperature_2m_previous_day7: '°C' },
+    );
+    const notice = describeCoverageGaps(gaps);
+
+    expect(notice).toContain('No hourly data for temperature_2m_previous_day7');
+    expect(notice).toContain('forecast horizon');
+    expect(notice).toContain('January 2024');
+    expect(notice).toContain('0–7');
+    expect(notice).not.toContain('this location');
+  });
+
+  it('attributes an all-null out-of-range lead (_previous_day8) under a real unit to lead limits rather than location', () => {
+    // Live capture: issue-130/captures/03-previous-day8.txt
+    const gaps = findCoverageGaps(
+      'hourly',
+      { time: day, temperature_2m_previous_day8: allNull },
+      { time: 'iso8601', temperature_2m_previous_day8: '°C' },
+      undefined,
+      {
+        defaultModel: 'best_match',
+        models: ['ecmwf_ifs025'],
+        variables: ['temperature_2m_previous_day8'],
+      },
+    );
+    const notice = describeCoverageGaps(gaps);
+
+    expect(notice).toContain('temperature_2m_previous_day8');
+    expect(notice).toContain('0–7');
+    expect(notice).toContain('January 2024');
+    expect(notice).not.toContain('this location');
+    expect(notice).toContain('Try another model, or omit models to use the default.');
+  });
+
+  it('attributes multi-model <var>_previous_dayN_<model> columns cleanly and points to a serving model when one answered', () => {
+    const selection = {
+      defaultModel: 'best_match',
+      models: ['ecmwf_ifs025', 'ncep_gfs_seamless'],
+      variables: ['temperature_2m', 'temperature_2m_previous_day7'],
+    };
+    expect(columnModel('temperature_2m_previous_day7_ecmwf_ifs025', selection)).toBe(
+      'ecmwf_ifs025',
+    );
+    expect(columnModel('temperature_2m_previous_day7_ncep_gfs_seamless', selection)).toBe(
+      'ncep_gfs_seamless',
+    );
+
+    const gaps = findCoverageGaps(
+      'hourly',
+      {
+        time: day,
+        temperature_2m_ecmwf_ifs025: values,
+        temperature_2m_ncep_gfs_seamless: values,
+        temperature_2m_previous_day7_ecmwf_ifs025: allNull,
+        temperature_2m_previous_day7_ncep_gfs_seamless: values,
+      },
+      {
+        time: 'iso8601',
+        temperature_2m_ecmwf_ifs025: '°C',
+        temperature_2m_ncep_gfs_seamless: '°C',
+        temperature_2m_previous_day7_ecmwf_ifs025: '°C',
+        temperature_2m_previous_day7_ncep_gfs_seamless: '°C',
+      },
+      undefined,
+      selection,
+    );
+    expect(describeCoverageGaps(gaps)).toBe(
+      'ecmwf_ifs025 returned no hourly data for temperature_2m_previous_day7_ecmwf_ifs025 — all 24 values are null, while ncep_gfs_seamless returned values for the same variable. Read it from ncep_gfs_seamless.',
+    );
+  });
+
+  it('uses lead-specific wording when no selected model served a multi-model lead column', () => {
+    const selection = {
+      defaultModel: 'best_match',
+      models: ['ecmwf_ifs025', 'ncep_gfs_seamless'],
+      variables: ['temperature_2m_previous_day7'],
+    };
+    const gaps = findCoverageGaps(
+      'hourly',
+      {
+        time: day,
+        temperature_2m_previous_day7_ecmwf_ifs025: allNull,
+        temperature_2m_previous_day7_ncep_gfs_seamless: allNull,
+      },
+      {
+        time: 'iso8601',
+        temperature_2m_previous_day7_ecmwf_ifs025: '°C',
+        temperature_2m_previous_day7_ncep_gfs_seamless: '°C',
+      },
+      undefined,
+      selection,
+    );
+    const notice = describeCoverageGaps(gaps);
+
+    expect(notice).toContain('temperature_2m_previous_day7_ecmwf_ifs025');
+    expect(notice).toContain('temperature_2m_previous_day7_ncep_gfs_seamless');
+    expect(notice).toContain('forecast horizon');
+    expect(notice).toContain('January 2024');
+    expect(notice).toContain('0–7');
+    expect(notice).not.toContain('this location');
+  });
+
+  it('keeps lead and non-lead all-null columns in separate sentences with their respective wording', () => {
+    const gaps = findCoverageGaps(
+      'hourly',
+      {
+        time: day,
+        lightning_potential: allNull,
+        temperature_2m_previous_day7: allNull,
+      },
+      {
+        time: 'iso8601',
+        lightning_potential: 'J/kg',
+        temperature_2m_previous_day7: '°C',
+      },
+    );
+    expect(gaps).toHaveLength(2);
+    const notice = describeCoverageGaps(gaps) ?? '';
+
+    const sentences = notice.split(/(?<=\.) /);
+    expect(sentences).toHaveLength(2);
+    const nonLead = sentences.find((s) => s.includes('lightning_potential')) ?? '';
+    const lead = sentences.find((s) => s.includes('temperature_2m_previous_day7')) ?? '';
+    expect(nonLead).toContain('this location or the requested window');
+    expect(nonLead).not.toContain('temperature_2m_previous_day7');
+    expect(lead).toContain('forecast horizon');
+    expect(lead).toContain('January 2024');
+    expect(lead).not.toContain('this location');
+    expect(lead).not.toContain('lightning_potential');
+  });
+
+  it('gives lead-suffixed current gaps lead wording without blaming location, while keeping non-lead current gaps unchanged', () => {
+    const leadOnly = describeCurrentGaps(['temperature_2m_previous_day7']);
+    expect(leadOnly).toContain('temperature_2m_previous_day7');
+    expect(leadOnly).toContain('forecast horizon');
+    expect(leadOnly).toContain('0–7');
+    expect(leadOnly).not.toContain('this location');
+
+    const mixed = describeCurrentGaps(['alder_pollen', 'temperature_2m_previous_day7']) ?? '';
+    expect(mixed).toContain('alder_pollen');
+    expect(mixed).toContain('no coverage at this location and time');
+    expect(mixed).toContain('temperature_2m_previous_day7');
+    expect(mixed).toContain('forecast horizon');
+  });
+
+  it.each<[string, (size: number) => string]>([
+    ['single-line with trailing newline', (size) => `${'x_previous_day'.repeat(size / 14)}\n`],
+    ['repeated newlines', (size) => '_previous_day\n'.repeat(size / 14)],
+    ['long trailing digits', (size) => `temp_previous_day${'9'.repeat(size)}`],
+  ])(
+    'keeps lead-suffix gap scanning linear on %s (5k → 320k)',
+    (_label, makeName) => {
+      const CPU_MICROS_PER_CHAR = 1;
+      const BASE = 5_000;
+      const LARGEST = 320_000;
+      const timeAt = (size: number) => {
+        const col = makeName(size);
+        const block: ColumnarBlock = { time: ['2024-03-10T00:00'], [col]: [null] };
+        const units = { time: 'iso8601', [col]: '°C' };
+        return cpuMicrosPerCall(
+          () => findCoverageGaps('hourly', block, units),
+          Math.max(4, Math.ceil(400_000 / size)),
+        );
+      };
+
+      expect(timeAt(BASE)).toBeLessThan(BASE * CPU_MICROS_PER_CHAR);
+      let ratio = 1;
+      for (let size = BASE * 2; size <= LARGEST; size *= 2) {
+        const base = timeAt(BASE);
+        const atSize = timeAt(size);
+        expect(atSize, `${size} characters`).toBeLessThan(size * CPU_MICROS_PER_CHAR);
+        ratio = atSize / base;
+      }
+      expect(ratio).toBeLessThan(256);
     },
     0,
   );

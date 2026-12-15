@@ -106,7 +106,8 @@ export const UPSTREAM_TIMEOUT_ERROR = {
 } as const;
 
 /** The endpoints whose tools reach a coverage gap and declare `coverage_gap`. */
-type CoverageGapOperation = 'forecast' | 'ensemble' | 'historical' | 'marine' | 'flood';
+type CoverageGapOperation =
+  'forecast' | 'ensemble' | 'historical' | 'marine' | 'flood' | 'air-quality';
 
 /**
  * The `coverage_gap` entry for a tool that reaches the gap. Its recovery is the sentence

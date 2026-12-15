@@ -2,7 +2,8 @@
  * @fileoverview Server-specific environment variable configuration for open-meteo-mcp-server.
  * All fields are optional — the server works zero-config for non-commercial use.
  * OPENMETEO_DATAFRAME_DROP_ENABLED opts in to openmeteo_dataframe_drop; OPENMETEO_CLAMP_LIMITS
- * (on by default) lowers an over-cap count input to its cap instead of rejecting it.
+ * (on by default) lowers an over-cap count input to its cap and leaves weather variable/model
+ * lists uncapped instead of rejecting them.
  * @module config/server-config
  */
 
@@ -52,6 +53,10 @@ const ServerConfigSchema = z.object({
     'https://climate-api.open-meteo.com',
     'Base URL for the Open-Meteo Climate (CMIP6 projections) API',
   ),
+  previousRunsBaseUrl: baseUrl(
+    'https://previous-runs-api.open-meteo.com',
+    'Base URL for the Open-Meteo Previous Runs API (archived forecast runs by lead day)',
+  ),
   dataframeDropEnabled: z
     .stringbool()
     .default(false)
@@ -60,7 +65,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Lower a count input above its cap to the cap, with a notice; off advertises the cap as a maximum and rejects a larger value',
+      'Lower an over-cap count input to its cap with a notice and leave weather variable and model lists uncapped; off advertises those caps as maximums and rejects larger values',
     ),
 });
 
@@ -76,6 +81,7 @@ const ENV_VARS = {
   ensembleBaseUrl: 'OPEN_METEO_ENSEMBLE_BASE_URL',
   floodBaseUrl: 'OPEN_METEO_FLOOD_BASE_URL',
   climateBaseUrl: 'OPEN_METEO_CLIMATE_BASE_URL',
+  previousRunsBaseUrl: 'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
   dataframeDropEnabled: 'OPENMETEO_DATAFRAME_DROP_ENABLED',
   clampLimits: 'OPENMETEO_CLAMP_LIMITS',
 } as const satisfies Record<keyof ServerConfig, string>;

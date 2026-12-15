@@ -14,14 +14,17 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { elevationInput, elevationOutput } from '../elevation-input.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
 import { ARCHIVE_MODEL_LIST, ARCHIVE_MODEL_NAMES } from '../model-catalog.js';
-import { cleanNames, nameList } from '../name-input.js';
+import { cleanNames, findDelimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
+import { maskPrecipitationHours, withPrecipitationSumForHours } from '../precip-hours.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
   composeNotice,
   describeCoverageGaps,
   describeDroppedModels,
+  describeHistoricalForecastRows,
   describeInstantOffsets,
   describeUnservedColumns,
   findCoverageGaps,
@@ -36,14 +39,15 @@ import {
   inlineBudget,
   noCanvasLine,
   noCanvasNotice,
+  stagedPreviewSkipNotice,
+  stageInlineIfRequested,
   stageSpill,
-  unitsTrimmedNotice,
 } from '../spill-utils.js';
 import { azimuthInput, tiltInput, tiltNotice } from '../tilt-input.js';
 import {
-  BLANK_TIMEZONE_MESSAGE,
   frameInvalidTimezoneMessage,
   isInvalidTimezoneReason,
+  resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
   coverageGapContract,
@@ -77,6 +81,10 @@ const PAYLOAD_NARROWING =
 const VARIABLE_RECOVERY =
   'Check the variable name against Open-Meteo docs. Common hourly: temperature_2m, precipitation, wind_speed_10m, relative_humidity_2m, cloud_cover. Common daily: temperature_2m_max, temperature_2m_min, precipitation_sum.';
 
+const DEFAULT_TIMEZONE = 'auto';
+const FORMER_VARIABLE_CAP = 50;
+const FORMER_MODEL_CAP = 8;
+
 export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
   description:
     'Historical weather from the Open-Meteo reanalysis archive (1940–present). Requires ' +
@@ -90,7 +98,9 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     '(multi-year hourly) produce thousands of records — these spill to a DataCanvas when canvas ' +
     'is enabled, returning canvas_id and table_name with truncated: true; inspect the staged ' +
     'columns with openmeteo_dataframe_describe, then query the full set with ' +
-    'openmeteo_dataframe_query. With canvas disabled they return a bounded preview instead. ' +
+    'openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller ' +
+    'inline-sized results on a canvas too (returning all rows with truncated: false alongside ' +
+    'canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. ' +
     'At least one of hourly_variables or daily_variables is required.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
@@ -135,7 +145,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     {
       reason: 'invalid_timezone',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'timezone was blank, or upstream did not recognize the requested time zone.',
+      when: 'timezone contained only whitespace, or upstream did not recognize the requested time zone.',
       recovery:
         'Set timezone to "auto" or an exact IANA time-zone name such as "America/Los_Angeles", or omit it entirely to use the "auto" default.',
       retryable: false,
@@ -167,19 +177,20 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
         'Latitude in decimal degrees. Use openmeteo_search_locations to resolve a place name to coordinates.',
       ),
     longitude: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
+    elevation: elevationInput,
     start_date: CalendarDateSchema.describe(
       'Start date (YYYY-MM-DD, e.g., "2024-07-01"). The archive covers from 1940-01-01; how close to today it reaches depends on the model — the ERA5 family runs about a week behind, IFS HRES is current.',
     ),
     end_date: CalendarDateSchema.describe(
       'End date (YYYY-MM-DD, inclusive). Must be on or after start_date. For the last few days, either request models: ["ecmwf_ifs"] or use openmeteo_get_forecast with past_days.',
     ),
-    hourly_variables: nameList(50).describe(
+    hourly_variables: nameList(FORMER_VARIABLE_CAP).describe(
       'Hourly archive variables (e.g., ["temperature_2m", "precipitation", "wind_speed_10m", "relative_humidity_2m", "cloud_cover", "soil_moisture_0_to_7cm"]). Hourly names only — a daily aggregate such as precipitation_sum or wind_speed_10m_max belongs in daily_variables and is rejected here. At least one of hourly_variables or daily_variables required.',
     ),
-    daily_variables: nameList(50).describe(
+    daily_variables: nameList(FORMER_VARIABLE_CAP).describe(
       'Daily summary variables (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum", "wind_speed_10m_max"]). Daily names only — an hourly name such as cloud_cover or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary of an hourly variable use its published aggregate (cloud_cover_max, cloud_cover_mean, cloud_cover_min). At least one of hourly_variables or daily_variables required.',
     ),
-    models: nameList(8).describe(
+    models: nameList(FORMER_MODEL_CAP).describe(
       `Archive models to read from: ${ARCHIVE_MODEL_LIST}. Omit to use Open-Meteo's Best Match default, which blends IFS HRES, ERA5, and ERA5-Land — pin a model instead when a consistent source matters across the range. With 2+ models each variable column is suffixed with the model name. cerra covers Europe only: requested alone elsewhere it is rejected as a coverage gap, and beside another model the archive drops it and the notice says so. A name outside this list is sent upstream rather than rejected here.`,
     ),
     temperature_unit: z
@@ -202,10 +213,19 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       ),
     tilt: tiltInput,
     azimuth: azimuthInput,
-    timezone: z.string().default('auto').describe('IANA timezone or "auto". Default "auto".'),
+    timezone: z
+      .string()
+      .default(DEFAULT_TIMEZONE)
+      .describe('IANA timezone or "auto". Default "auto".'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token for multi-year or multi-variable queries. When a result is too large to return inline — driven by total payload size, so a wide multi-variable pull can spill at any row count — it spills to this canvas: pass the returned token to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it. Omit to create a fresh canvas.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full hourly/daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple windows can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
     ),
+    stage: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Stage the full hourly/daily rows on a DataCanvas even when the response fits inline (truncated: false), so you can query them with openmeteo_dataframe_query. Pass canvas_id alongside it to add a table to an existing canvas, or omit canvas_id to create a fresh one. Ignored when DataCanvas is disabled — the notice says so. Default false.',
+      ),
   }),
 
   output: z.object({
@@ -215,9 +235,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
         'Latitude of the grid cell that answered, picked by cell_selection (a land cell when omitted)',
       ),
     longitude: z.number().describe('Longitude of the grid cell that answered'),
-    elevation: z
-      .number()
-      .describe('Terrain elevation of the requested coordinate (meters), whichever cell answered'),
+    elevation: elevationOutput,
     timezone: z.string().describe('Resolved IANA timezone'),
     utc_offset_seconds: z
       .number()
@@ -279,7 +297,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present only when truncated is true AND DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) — absent otherwise, in which case the preview is all this response carries. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -299,7 +317,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the archive returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models the archive left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the archive returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models the archive left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; archive rows past the time Open-Meteo answered (or daily rows for the in-progress or future local day) that carry forecast values rather than historical observations; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown timestamp and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -319,6 +337,17 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
         'no_variables_requested',
         'Provide at least one of hourly_variables or daily_variables — blank or whitespace-only entries do not count.',
       );
+    }
+
+    const delimiterErr = findDelimiterOnlyError([
+      { field: 'hourly_variables', raw: args.hourly_variables, cleaned: input.hourly_variables },
+      { field: 'daily_variables', raw: args.daily_variables, cleaned: input.daily_variables },
+      { field: 'models', raw: args.models, cleaned: input.models },
+    ]);
+    if (delimiterErr) {
+      throw ctx.fail('invalid_variable', delimiterErr.message, {
+        recovery: { hint: delimiterErr.hint },
+      });
     }
 
     /*
@@ -351,24 +380,37 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       );
     }
 
-    /*
-     * A blank timezone is omitted by the URL builder, so it reaches upstream as an
-     * absent parameter and resolves to GMT rather than the documented "auto". Reject it
-     * before the call — no documented workflow asks a caller to send one.
-     */
-    if (input.timezone.trim() === '') {
-      throw ctx.fail('invalid_timezone', BLANK_TIMEZONE_MESSAGE);
-    }
+    const tz = resolveTimezoneInput(input.timezone, DEFAULT_TIMEZONE);
+    if (!tz.ok) throw ctx.fail('invalid_timezone', tz.message);
+
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_historical',
+      'hourly_variables',
+      input.hourly_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_historical',
+      'daily_variables',
+      input.daily_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(ctx, 'openmeteo_get_historical', 'models', input.models, FORMER_MODEL_CAP);
+
+    const { daily: upstreamDaily, addedSum } = withPrecipitationSumForHours(input.daily_variables);
 
     const service = getOpenMeteoService();
     const response = await service.getHistorical(
       input.latitude,
       input.longitude,
       {
+        elevation: input.elevation,
         start_date: input.start_date,
         end_date: input.end_date,
         hourly: input.hourly_variables,
-        daily: input.daily_variables,
+        daily: upstreamDaily,
         models: input.models,
         temperature_unit: input.temperature_unit,
         wind_speed_unit: input.wind_speed_unit,
@@ -376,7 +418,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
         cell_selection: input.cell_selection,
         tilt: input.tilt,
         azimuth: input.azimuth,
-        timezone: input.timezone,
+        timezone: tz.timezone,
       },
       ctx,
     );
@@ -414,24 +456,18 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     /*
      * Upstream renders every timestamp at the request-time offset; give each instant its
      * own before anything reads the blocks, so the notices, the inline budget, the
-     * records, and the staged rows all carry the same strings.
+     * records, and the staged rows all carry the same strings. Mask precipitation_hours
+     * against precipitation_sum right after, before inlineBudget, notices, reshaping, or
+     * staging read the daily block or its units.
      */
-    const { data, offsets } = applyInstantOffsets(response);
+    const { data: offsetData, offsets } = applyInstantOffsets(response);
+    const data = maskPrecipitationHours(offsetData, addedSum);
 
-    const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
-    const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
+    const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
+    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
 
-    /*
-     * Split the inline ceiling between the unit maps and the preview rows before
-     * anything is measured against it — the maps are part of the response, not free.
-     * The raw maps stay in scope: they drive the analysis below, so an entry the
-     * payload had to drop is still reported on.
-     */
-    const {
-      units: [hourlyUnits, dailyUnits],
-      omittedUnits,
-      rowBudget,
-    } = inlineBudget(undefined, rawHourlyUnits, rawDailyUnits);
+    // Charge full unit maps against the inline ceiling before measuring rows.
+    const { rowBudget } = inlineBudget(undefined, hourlyUnits, dailyUnits);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
@@ -451,7 +487,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       variables: [...(input.hourly_variables ?? []), ...(input.daily_variables ?? [])],
     };
     notice.add(
-      describeUnservedColumns(undefinedUnitColumns(rawHourlyUnits, rawDailyUnits), selection, {
+      describeUnservedColumns(undefinedUnitColumns(hourlyUnits, dailyUnits), selection, {
         server: 'the archive',
         servedBy:
           'forecast-only variables (uv_index, …) from openmeteo_get_forecast (its past_days reaches 92 days back), marine variables (wave_height, ocean_current_velocity, …) from openmeteo_get_marine, air-quality variables (pm2_5, ozone, …) from openmeteo_get_air_quality',
@@ -473,17 +509,25 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
      */
     notice.add(
       describeCoverageGaps(
-        findCoverageGaps('hourly', data.hourly, rawHourlyUnits, undefined, selection),
-        findCoverageGaps('daily', data.daily, rawDailyUnits, undefined, selection),
+        findCoverageGaps('hourly', data.hourly, hourlyUnits, undefined, selection),
+        findCoverageGaps('daily', data.daily, dailyUnits, undefined, selection),
       ),
+    );
+    // Best Match and ecmwf_ifs fill hours after answeredAt (and in-progress/future local days) from forecast runs.
+    notice.add(
+      describeHistoricalForecastRows({
+        answeredAt: data.answeredAt,
+        utcOffsetSeconds: data.utc_offset_seconds,
+        hourly: data.hourly,
+        hourlyUnits,
+        daily: data.daily,
+        dailyUnits,
+      }),
     );
     // A tilted variable computed on a plane upstream filled in, under a name that says otherwise.
     notice.add(tiltNotice(input, input.hourly_variables));
     // Daily aggregates upstream bounded at the request-time offset, not local midnight.
     notice.add(describeInstantOffsets(offsets));
-    notice.add(
-      unitsTrimmedNotice(omittedUnits, 'fewer hourly_variables / daily_variables, or fewer models'),
-    );
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : undefined;
@@ -513,6 +557,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
          * canvas, so the preview only has to show the columns and the leading rows.
          */
         const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, CANVAS_PREVIEW_CHARS);
+        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords, daily: dailyRecords }));
 
         return {
           latitude: data.latitude,
@@ -565,6 +610,15 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       };
     }
 
+    const staged = await stageInlineIfRequested({
+      canvas: getCanvas(),
+      canvasId: input.canvas_id,
+      ctx,
+      notice,
+      records: allRecords,
+      stage: input.stage,
+    });
+
     return {
       latitude: data.latitude,
       longitude: data.longitude,
@@ -573,13 +627,13 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       utc_offset_seconds: data.utc_offset_seconds,
       models: input.models,
       date_range: dateRange,
-      record_count: allRecords.length,
+      record_count: staged?.rowCount ?? allRecords.length,
       hourly: hourlyRecords,
       daily: dailyRecords,
       hourly_units: hourlyUnits,
       daily_units: dailyUnits,
-      canvas_id: undefined,
-      table_name: undefined,
+      canvas_id: staged?.canvasId,
+      table_name: staged?.tableName,
       truncated: false,
     };
   },
@@ -594,8 +648,10 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       `**Date range:** ${result.date_range.start} → ${result.date_range.end} | **Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
     ];
 
-    if (result.truncated && result.canvas_id) {
-      lines.push(`\n${canvasPointerLine(result.canvas_id, result.table_name ?? '')}`);
+    if (result.canvas_id) {
+      lines.push(
+        `\n${canvasPointerLine(result.canvas_id, result.table_name ?? '', result.truncated)}`,
+      );
     } else if (result.truncated) {
       lines.push(`\n${noCanvasLine(PAYLOAD_NARROWING)}`);
     }

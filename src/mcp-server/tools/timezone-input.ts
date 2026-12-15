@@ -1,14 +1,18 @@
 /**
- * @fileoverview Shared `timezone` input framing for the seven time-series tools. Covers
- * the ways a bad zone reaches a caller: a blank string, which `openMeteoUrl` omits from
- * the query so upstream falls back to GMT rather than the documented `auto`; and a
- * non-empty zone upstream rejects — one it does not recognize, or a comma-separated list
- * of zones — which arrives in the same `{"error":true,"reason":…}` envelope as an
- * unknown variable name and would otherwise be framed as one. Each tool declares its own
- * `invalid_timezone` contract entry and calls these for the message — the strings live
- * here so seven tools cannot drift apart.
+ * @fileoverview Shared `timezone` input normalization and error framing for the seven
+ * time-series tools. Maps an exact empty string `""` (what form clients submit for an
+ * optional field left empty) to the calling tool's own default timezone before the service
+ * call so `""` never reaches `openMeteoUrl`, which omits empty values. Rejects
+ * whitespace-only strings (`" "`, `"   "`, `"\t"`) before the network call, and frames
+ * upstream rejections — unrecognized zones or comma-separated lists of zones — which
+ * arrive in the same `{"error":true,"reason":…}` envelope as an unknown variable name.
+ * Each tool declares its own `invalid_timezone` contract entry and calls these helpers so
+ * all seven tools stay aligned. Also holds {@link dailyDateShiftNotice}, the positive-offset
+ * date-shift advisory for the daily-only model endpoints (`flood` and `climate`).
  * @module mcp-server/tools/timezone-input
  */
+
+import { formatUtcOffset } from './instant-offsets.js';
 
 /**
  * Upstream's rejection of an unrecognized zone — HTTP 400 with
@@ -34,19 +38,59 @@ export function isInvalidTimezoneReason(upstreamReason: string | undefined): boo
 }
 
 /**
- * Why a blank `timezone` is a caller error rather than a way to ask for the upstream
- * default: every tool schema defaults the field to `auto`, and no documented workflow
- * instructs a caller to send a blank value.
+ * Rejection message for a whitespace-only `timezone` value, naming the calling tool's own
+ * default timezone (`"auto"`, or `"GMT"` on tools that default to GMT).
  */
-export const BLANK_TIMEZONE_MESSAGE =
-  'timezone was blank. Use "auto" or an exact IANA time-zone name such as ' +
-  '"America/Los_Angeles", or omit timezone entirely to use the "auto" default.';
+export function whitespaceTimezoneMessage(defaultTimezone: string): string {
+  return `timezone contained only whitespace. Use "${defaultTimezone}" or an exact IANA time-zone name such as "America/Los_Angeles", or omit timezone (or leave it empty) to use the "${defaultTimezone}" default.`;
+}
 
-/** The surfaced message for an upstream rejection of the requested zone. */
-export function frameInvalidTimezoneMessage(upstreamReason: string | undefined): string {
+/**
+ * Normalizes a handler's `timezone` input against the tool's own default.
+ * An exact empty string `""` resolves to `defaultTimezone` so it never reaches
+ * `openMeteoUrl` (which omits `""`); a whitespace-only string (`" "`, `"   "`, `"\t"`)
+ * returns `{ ok: false, message }` so the handler rejects it as `invalid_timezone` before
+ * any upstream request. Every other string passes through unchanged.
+ */
+export function resolveTimezoneInput(
+  timezone: string,
+  defaultTimezone: string,
+): { ok: true; timezone: string } | { ok: false; message: string } {
+  if (timezone === '') return { ok: true, timezone: defaultTimezone };
+  if (timezone.trim() === '') {
+    return { ok: false, message: whitespaceTimezoneMessage(defaultTimezone) };
+  }
+  return { ok: true, timezone };
+}
+
+/**
+ * The surfaced message for an upstream rejection of the requested zone, naming the
+ * calling tool's default timezone (`"auto"` by default, or `"GMT"` on daily-only model
+ * tools).
+ */
+export function frameInvalidTimezoneMessage(
+  upstreamReason: string | undefined,
+  defaultTimezone = 'auto',
+): string {
   const raw = (upstreamReason ?? '').trim();
   const guidance = ZONE_LIST_REASON.test(raw)
-    ? 'Open-Meteo rejected the requested timezone: the comma made it a list of zones, one per coordinate, and this call has one coordinate. Use "auto" or one exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin").'
-    : 'Open-Meteo rejected the requested timezone. Use "auto" or an exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin").';
+    ? `Open-Meteo rejected the requested timezone: the comma made it a list of zones, one per coordinate, and this call has one coordinate. Use "${defaultTimezone}" or one exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin").`
+    : `Open-Meteo rejected the requested timezone. Use "${defaultTimezone}" or an exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin").`;
   return raw ? `${guidance} (Upstream: ${raw})` : guidance;
+}
+
+/**
+ * Advisory for daily-only model endpoints (`flood` and `climate`) when the response has
+ * a positive UTC offset (`utc_offset_seconds > 0`). Both endpoints serve fixed daily
+ * model rows, so a positive UTC offset labels each daily value one day after its model
+ * date; zero or negative offsets keep the model's own dates. Returns `undefined` when
+ * `utcOffsetSeconds <= 0` (or absent), so it composes straight into `NoticeComposer.add`.
+ */
+export function dailyDateShiftNotice(
+  utcOffsetSeconds: number | undefined,
+  timezone: string,
+): string | undefined {
+  if (utcOffsetSeconds === undefined || utcOffsetSeconds <= 0) return;
+  const offset = formatUtcOffset(utcOffsetSeconds);
+  return `This response used ${timezone} (UTC${offset}, positive UTC offset): Open-Meteo serves fixed daily model rows on this endpoint, so a positive UTC offset labels each daily value one day after its model date. Pass timezone: "GMT" (or omit timezone) to keep the original model dates.`;
 }

@@ -19,9 +19,10 @@ import {
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
-import { cleanNames, nameList } from '../name-input.js';
+import { cleanNames, findDelimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
 import { formatCurrent, formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
+  type CoverageGap,
   composeNotice,
   describeCoverageGaps,
   describeCurrentGaps,
@@ -39,15 +40,17 @@ import {
   inlineBudget,
   noCanvasLine,
   noCanvasNotice,
+  stagedPreviewSkipNotice,
+  stageInlineIfRequested,
   stageSpill,
-  unitsTrimmedNotice,
 } from '../spill-utils.js';
 import {
-  BLANK_TIMEZONE_MESSAGE,
   frameInvalidTimezoneMessage,
   isInvalidTimezoneReason,
+  resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
+  coverageGapContract,
   frameInvalidVariableMessage,
   frameRequestTooLargeMessage,
   isDateOutOfRangeReason,
@@ -68,29 +71,36 @@ import { undefinedUnitColumns } from '../variable-cadence.js';
 const PAYLOAD_NARROWING =
   'fewer past_days / forecast_days or a shorter start_date–end_date range, or fewer current_variables / hourly_variables';
 
+const DEFAULT_TIMEZONE = 'auto';
+const FORMER_VARIABLE_CAP = 50;
+const AIR_QUALITY_DOMAINS = ['auto', 'cams_global', 'cams_europe'] as const;
+
+/**
+ * Pollen variables are published only by `cams_europe` (`alder_pollen`, `birch_pollen`,
+ * `grass_pollen`, `mugwort_pollen`, `olive_pollen`, `ragweed_pollen`). Matching the
+ * `_pollen` suffix covers all six and any future pollen species without flagging
+ * non-pollen air-quality variables.
+ */
+function isPollenVariable(name: string): boolean {
+  return name.endsWith('_pollen');
+}
+
+function describeGlobalPollenCurrentGap(variables: readonly string[]): string | undefined {
+  if (variables.length === 0) return;
+  return `No current value for ${variables.join(', ')} under domains: "cams_global" — pollen variables are available only from cams_europe (Europe only). Set domains to "cams_europe" or omit domains to read pollen in Europe.`;
+}
+
+function describeGlobalPollenHourlyGap(
+  variables: readonly string[],
+  totalRows: number,
+): string | undefined {
+  if (variables.length === 0) return;
+  return `No hourly data for ${variables.join(', ')} under domains: "cams_global" — all ${totalRows} values are null because pollen variables are available only from cams_europe (Europe only). Set domains to "cams_europe" or omit domains to read pollen in Europe.`;
+}
+
 export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
   description:
-    'Modeled CAMS (Copernicus Atmosphere Monitoring Service) air quality: PM2.5, PM10, ' +
-    'nitrogen dioxide, sulphur dioxide, ozone, carbon monoxide, dust, pollen, and European/US AQI ' +
-    'indices. This is modeled grid data, not measured station readings — for measured data, use ' +
-    'openaq-mcp-server. Forecast horizon up to 7 days, with optional past_days (up to 92) for ' +
-    'recent history — or start_date and end_date together for an archive range; the CAMS global ' +
-    'archive begins in August 2022, and earlier dates return rows of nulls. One window per call: ' +
-    'a date range is mutually exclusive with forecast_days and past_days, and needs both ends — ' +
-    'a lone start_date or end_date is rejected. ' +
-    'Common variables: pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, sulphur_dioxide, ozone, ' +
-    'dust, european_aqi, us_aqi, alder_pollen, birch_pollen, grass_pollen, mugwort_pollen, ' +
-    'olive_pollen, ragweed_pollen. ' +
-    'Pollen is modeled for Europe only, and only in pollen season — elsewhere the pollen values ' +
-    'come back null, and the notice names them. ' +
-    'Set current_variables for pollutant and AQI values at this instant — returned as a current ' +
-    'object plus a current_units map, and enough on its own without hourly_variables; the ' +
-    'block’s interval field is its aggregation interval in seconds (3600 on this endpoint). ' +
-    'A wide window — a large past_days or date range plus many variables — produces thousands of ' +
-    'records; these spill to a DataCanvas when canvas is enabled, returning canvas_id and ' +
-    'table_name with truncated: true — inspect the staged columns with ' +
-    'openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. ' +
-    'With canvas disabled they return a bounded preview instead.',
+    'Modeled CAMS (Copernicus Atmosphere Monitoring Service) air quality: PM2.5, PM10, nitrogen dioxide, sulphur dioxide, ozone, carbon monoxide, dust, pollen, and European/US AQI indices. This is modeled grid data, not measured station readings — for measured data, use openaq-mcp-server. Forecast horizon up to 7 days, with optional past_days (up to 92) for recent history — or start_date and end_date together for an archive range; the cams_global archive begins in August 2022 (earlier dates return rows of nulls under cams_global), while cams_europe serves earlier European archive dates (e.g., 2021-07-01). Use domains ("auto", "cams_global", "cams_europe") to select a specific CAMS domain instead of automatic selection. One window per call: a date range is mutually exclusive with forecast_days and past_days, and needs both ends — a lone start_date or end_date is rejected. Common variables: pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, sulphur_dioxide, ozone, dust, european_aqi, us_aqi, alder_pollen, birch_pollen, grass_pollen, mugwort_pollen, olive_pollen, ragweed_pollen. Pollen is modeled for Europe only (cams_europe), and only in pollen season — elsewhere or under cams_global the pollen values come back null, and the notice names them. Set current_variables for pollutant and AQI values at this instant — returned as a current object plus a current_units map, and enough on its own without hourly_variables; the block’s interval field is its aggregation interval in seconds (3600 on this endpoint). A wide window — a large past_days or date range plus many variables — produces thousands of records; these spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -138,13 +148,13 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Upstream rejected start_date or end_date as outside the range the air-quality endpoint accepts; its message names that range.',
       recovery:
-        'Move start_date and end_date inside the range the message names — from the first day the endpoint accepts to the last day of its forecast — and retry. The CAMS global archive begins in August 2022, so earlier days return rows of nulls.',
+        'Move start_date and end_date inside the range the message names — from the first day the endpoint accepts to the last day of its forecast — and retry. The cams_global archive begins in August 2022 (earlier days return rows of nulls under cams_global), while cams_europe serves earlier European dates (e.g., 2021-07-01).',
       retryable: false,
     },
     {
       reason: 'invalid_timezone',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'timezone was blank, or upstream did not recognize the requested time zone.',
+      when: 'timezone contained only whitespace, or upstream did not recognize the requested time zone.',
       recovery:
         'Set timezone to "auto" or an exact IANA time-zone name such as "America/Los_Angeles", or omit it entirely to use the "auto" default.',
       retryable: false,
@@ -156,6 +166,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       recovery: `Narrow the request and retry: ${PAYLOAD_NARROWING}. Every requested name is valid — the size of the request is what was rejected, so re-checking spelling will not help.`,
       retryable: false,
     },
+    coverageGapContract('air-quality'),
     RATE_LIMITED_ERROR,
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
@@ -175,10 +186,10 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         'Latitude in decimal degrees. Use openmeteo_search_locations to resolve a place name.',
       ),
     longitude: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
-    current_variables: nameList(50).describe(
+    current_variables: nameList(FORMER_VARIABLE_CAP).describe(
       'Air quality variables to return for the current instant (e.g., ["pm2_5", "pm10", "european_aqi", "us_aqi"]). Uses Open-Meteo\'s current-conditions data, so it answers "what is the AQI now?" without requesting an hourly series and picking a row; the returned interval is the block\'s aggregation interval, 3600 seconds on this endpoint. Satisfies the variable requirement on its own.',
     ),
-    hourly_variables: nameList(50).describe(
+    hourly_variables: nameList(FORMER_VARIABLE_CAP).describe(
       'Hourly air quality variables (e.g., ["pm2_5", "pm10", "ozone", "nitrogen_dioxide", "european_aqi", "us_aqi"]). At least one of current_variables or hourly_variables is required.',
     ),
     forecast_days: z
@@ -200,15 +211,30 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         'Include this many days of past data before today (0–92). Use for recent history instead of a start_date/end_date range. Default 0. Must stay 0 when start_date/end_date are used.',
       ),
     start_date: CalendarDateSchema.optional().describe(
-      'Start date for the archive range (YYYY-MM-DD, e.g., "2024-07-01"). The CAMS global archive begins in August 2022; earlier dates return rows of nulls, and us_aqi starts a day later than the pollutant series (european_aqi starts with it). Requires end_date — the pair must be sent together, and neither combines with forecast_days or past_days.',
+      'Start date for the archive range (YYYY-MM-DD, e.g., "2024-07-01"). The cams_global archive begins in August 2022 (earlier dates return rows of nulls under cams_global), while cams_europe serves earlier European archive dates (e.g., 2021-07-01); us_aqi starts a day later than the cams_global pollutant series (european_aqi starts with it). Requires end_date — the pair must be sent together, and neither combines with forecast_days or past_days.',
     ),
     end_date: CalendarDateSchema.optional().describe(
       'End date for the archive range (YYYY-MM-DD, inclusive). Must be on or after start_date. Requires start_date — the pair must be sent together, and neither combines with forecast_days or past_days.',
     ),
-    timezone: z.string().default('auto').describe('IANA timezone or "auto". Default "auto".'),
+    domains: z
+      .enum(AIR_QUALITY_DOMAINS)
+      .optional()
+      .describe(
+        'CAMS domain to read from: "auto" (Open-Meteo selects cams_europe inside Europe and cams_global elsewhere), "cams_global" (global grid, archive from August 2022, no pollen), or "cams_europe" (European grid, includes pollen and earlier European archive dates such as 2021-07-01, fails as coverage_gap outside Europe). Omit for upstream\'s default domain selection; set "cams_global" to compare European and non-European locations on the same product.',
+      ),
+    timezone: z
+      .string()
+      .default(DEFAULT_TIMEZONE)
+      .describe('IANA timezone or "auto". Default "auto".'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token for wide past_days, archive-range, or multi-variable queries. When a result is too large to return inline — driven by total payload size, so a wide multi-variable pull can spill at any row count — it spills to this canvas: pass the returned token to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it. Omit to create a fresh canvas.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full hourly rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
     ),
+    stage: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Stage the full hourly rows on a DataCanvas even when the response fits inline (truncated: false), so you can query them with openmeteo_dataframe_query. Pass canvas_id alongside it to add a table to an existing canvas, or omit canvas_id to create a fresh one. Ignored when there are no hourly rows (a current_variables-only call) or when DataCanvas is disabled — the notice says so. Default false.',
+      ),
   }),
 
   output: z.object({
@@ -266,11 +292,17 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .describe(
         'Data source identifier — this is modeled CAMS data, forecast or archive, not measured station data.',
       ),
+    domains: z
+      .enum(AIR_QUALITY_DOMAINS)
+      .optional()
+      .describe(
+        'CAMS domain requested — echoes the domains parameter when supplied. Absent when domains was omitted; "auto" does not identify which underlying domain supplied the values.',
+      ),
     canvas_id: z
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present only when truncated is true AND DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) — absent otherwise, in which case the preview is all this response carries. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with hourly rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -290,7 +322,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage, with the timestamps that do carry values; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); pollen variables that came back null under domains: "cams_global" (hourly or current), noting pollen is available only from cams_europe; other current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage (such as cams_global before August 2022), with the timestamps that do carry values; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown timestamp and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no hourly rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -309,6 +341,16 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         'no_variables_requested',
         'Provide at least one air quality variable in current_variables or hourly_variables — blank or whitespace-only entries do not count.',
       );
+    }
+
+    const delimiterErr = findDelimiterOnlyError([
+      { field: 'current_variables', raw: args.current_variables, cleaned: input.current_variables },
+      { field: 'hourly_variables', raw: args.hourly_variables, cleaned: input.hourly_variables },
+    ]);
+    if (delimiterErr) {
+      throw ctx.fail('invalid_variable', delimiterErr.message, {
+        recovery: { hint: delimiterErr.hint },
+      });
     }
 
     /**
@@ -355,14 +397,23 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       ? { start_date: input.start_date, end_date: input.end_date }
       : { forecast_days: input.forecast_days, past_days: input.past_days };
 
-    /*
-     * A blank timezone is omitted by the URL builder, so it reaches upstream as an
-     * absent parameter and resolves to GMT rather than the documented "auto". Reject it
-     * before the call — no documented workflow asks a caller to send one.
-     */
-    if (input.timezone.trim() === '') {
-      throw ctx.fail('invalid_timezone', BLANK_TIMEZONE_MESSAGE);
-    }
+    const tz = resolveTimezoneInput(input.timezone, DEFAULT_TIMEZONE);
+    if (!tz.ok) throw ctx.fail('invalid_timezone', tz.message);
+
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_air_quality',
+      'current_variables',
+      input.current_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_air_quality',
+      'hourly_variables',
+      input.hourly_variables,
+      FORMER_VARIABLE_CAP,
+    );
 
     const service = getOpenMeteoService();
     const response = await service.getAirQuality(
@@ -371,8 +422,9 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       {
         current: input.current_variables,
         hourly: input.hourly_variables,
+        domains: input.domains,
         ...window,
-        timezone: input.timezone,
+        timezone: tz.timezone,
       },
       ctx,
     );
@@ -406,20 +458,11 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
      */
     const { data, offsets } = applyInstantOffsets(response);
 
-    const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
-    const rawCurrentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
+    const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
+    const currentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
 
-    /*
-     * Split the inline ceiling between the unit map and the preview rows before
-     * anything is measured against it — the map is part of the response, not free.
-     * The raw map stays in scope: it drives the analysis below, so an entry the
-     * payload had to drop is still reported on.
-     */
-    const {
-      units: [hourlyUnits, currentUnits],
-      omittedUnits,
-      rowBudget,
-    } = inlineBudget(data.current, rawHourlyUnits, rawCurrentUnits);
+    // Charge the current block and full unit maps against the inline ceiling before measuring rows.
+    const { rowBudget } = inlineBudget(data.current, hourlyUnits, currentUnits);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
@@ -430,7 +473,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
      * 200 and an all-null column whose unit is the literal string "undefined" rather
      * than an error. Left unsaid that reads as a genuine data gap.
      */
-    const emptyColumns = undefinedUnitColumns(rawHourlyUnits, rawCurrentUnits);
+    const emptyColumns = undefinedUnitColumns(hourlyUnits, currentUnits);
     if (emptyColumns.length > 0) {
       notice.add(
         `${emptyColumns.join(', ')} returned no data — Open-Meteo reported the unit as "undefined", which means the air-quality endpoint does not serve that name. Check it against the air-quality variable list (pm2_5, pm10, ozone, nitrogen_dioxide, european_aqi, us_aqi, …); weather variables belong in openmeteo_get_forecast.`,
@@ -441,12 +484,35 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
      * Coverage, the case the check above cannot see: pollen outside Europe, or an
      * archive range opening before CAMS begins, comes back with real units (grains/m³,
      * USAQI) and null values, so an all-null success is otherwise indistinguishable
-     * from a populated one.
+     * from a populated one. Under domains: "cams_global", pollen variables are null
+     * because pollen is published only by cams_europe, so those get domain-specific
+     * wording while non-pollen nulls keep normal coverage wording.
      */
-    notice.add(describeCurrentGaps(findCurrentGaps(data.current, rawCurrentUnits)));
-    notice.add(describeCoverageGaps(findCoverageGaps('hourly', data.hourly, rawHourlyUnits)));
+    const currentGaps = findCurrentGaps(data.current, currentUnits);
+    const hourlyGaps = findCoverageGaps('hourly', data.hourly, hourlyUnits);
+    if (input.domains === 'cams_global') {
+      const pollenCurrent = currentGaps.filter(isPollenVariable);
+      const otherCurrent = currentGaps.filter((name) => !isPollenVariable(name));
+      notice.add(describeCurrentGaps(otherCurrent));
+      notice.add(describeGlobalPollenCurrentGap(pollenCurrent));
+
+      const nonPollenHourlyGaps: CoverageGap[] = [];
+      for (const gap of hourlyGaps) {
+        if (gap.kind !== 'all-null') {
+          nonPollenHourlyGaps.push(gap);
+          continue;
+        }
+        const pollenVars = gap.variables.filter(isPollenVariable);
+        const otherVars = gap.variables.filter((name) => !isPollenVariable(name));
+        if (otherVars.length > 0) nonPollenHourlyGaps.push({ ...gap, variables: otherVars });
+        notice.add(describeGlobalPollenHourlyGap(pollenVars, gap.totalRows));
+      }
+      notice.add(describeCoverageGaps(nonPollenHourlyGaps));
+    } else {
+      notice.add(describeCurrentGaps(currentGaps));
+      notice.add(describeCoverageGaps(hourlyGaps));
+    }
     notice.add(describeInstantOffsets(offsets));
-    notice.add(unitsTrimmedNotice(omittedUnits, 'fewer current_variables / hourly_variables'));
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
 
@@ -457,6 +523,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         const instance = await canvas.acquire(input.canvas_id, ctx);
         const handle = await stageSpill(instance, hourlyRecords, ctx.signal);
         notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords }));
 
         return {
           latitude: data.latitude,
@@ -474,6 +541,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
           current_units: currentUnits,
           hourly_units: hourlyUnits,
           data_source: 'CAMS' as const,
+          ...(input.domains !== undefined && { domains: input.domains }),
           canvas_id: instance.canvasId,
           table_name: handle.tableName,
           truncated: true,
@@ -503,40 +571,58 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
         current_units: currentUnits,
         hourly_units: hourlyUnits,
         data_source: 'CAMS' as const,
+        ...(input.domains !== undefined && { domains: input.domains }),
         canvas_id: undefined,
         table_name: undefined,
         truncated: true,
       };
     }
 
+    const staged = await stageInlineIfRequested({
+      cadenceLabel: 'hourly',
+      canvas: getCanvas(),
+      canvasId: input.canvas_id,
+      ctx,
+      notice,
+      records: hourlyRecords ?? [],
+      stage: input.stage,
+    });
+
     return {
       latitude: data.latitude,
       longitude: data.longitude,
       timezone: data.timezone,
       utc_offset_seconds: data.utc_offset_seconds,
-      record_count: hourlyRecords?.length ?? 0,
+      record_count: staged?.rowCount ?? hourlyRecords?.length ?? 0,
       current: data.current,
       hourly: hourlyRecords,
       current_units: currentUnits,
       hourly_units: hourlyUnits,
       data_source: 'CAMS' as const,
-      canvas_id: undefined,
-      table_name: undefined,
+      ...(input.domains !== undefined && { domains: input.domains }),
+      canvas_id: staged?.canvasId,
+      table_name: staged?.tableName,
       truncated: false,
     };
   },
 
   format: (result) => {
+    const sourceLine = result.domains
+      ? `**Source:** ${result.data_source} modeled data (not measured station data) | **Domains:** ${result.domains}`
+      : `**Source:** ${result.data_source} modeled data (not measured station data)`;
     const lines = [
       '## CAMS air quality',
       `**Location:** ${result.latitude}, ${result.longitude} | **Timezone:** ${result.timezone} | **utc_offset_seconds:** ${result.utc_offset_seconds}`,
-      `**Source:** ${result.data_source} modeled data (not measured station data)`,
+      sourceLine,
       `**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
       '',
     ];
 
-    if (result.truncated && result.canvas_id) {
-      lines.push(canvasPointerLine(result.canvas_id, result.table_name ?? ''), '');
+    if (result.canvas_id) {
+      lines.push(
+        canvasPointerLine(result.canvas_id, result.table_name ?? '', result.truncated),
+        '',
+      );
     } else if (result.truncated) {
       lines.push(noCanvasLine(PAYLOAD_NARROWING), '');
     }

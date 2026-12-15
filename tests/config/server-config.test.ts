@@ -20,6 +20,7 @@ const ENV_VARS = [
   'OPEN_METEO_ENSEMBLE_BASE_URL',
   'OPEN_METEO_FLOOD_BASE_URL',
   'OPEN_METEO_CLIMATE_BASE_URL',
+  'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
   'OPENMETEO_DATAFRAME_DROP_ENABLED',
   'OPENMETEO_CLAMP_LIMITS',
 ] as const;
@@ -50,6 +51,7 @@ describe('getServerConfig', () => {
       ensembleBaseUrl: 'https://ensemble-api.open-meteo.com',
       floodBaseUrl: 'https://flood-api.open-meteo.com',
       climateBaseUrl: 'https://climate-api.open-meteo.com',
+      previousRunsBaseUrl: 'https://previous-runs-api.open-meteo.com',
     });
     // The first test pays the cold framework import after vi.resetModules().
   }, 20_000);
@@ -89,6 +91,24 @@ describe('getServerConfig', () => {
       code: JsonRpcErrorCode.ConfigurationError,
       message: expect.stringContaining(
         'OPEN_METEO_API_BASE_URL (apiBaseUrl): Expected an http:// or https:// URL',
+      ),
+    });
+  });
+
+  it('reads OPEN_METEO_PREVIOUS_RUNS_BASE_URL override, treats blank as unset, and rejects non-http(s) URLs naming the var', async () => {
+    vi.stubEnv('OPEN_METEO_PREVIOUS_RUNS_BASE_URL', 'http://127.0.0.1:9998');
+    expect((await loadConfig()).previousRunsBaseUrl).toBe('http://127.0.0.1:9998');
+
+    vi.stubEnv('OPEN_METEO_PREVIOUS_RUNS_BASE_URL', '');
+    expect((await loadConfig()).previousRunsBaseUrl).toBe(
+      'https://previous-runs-api.open-meteo.com',
+    );
+
+    vi.stubEnv('OPEN_METEO_PREVIOUS_RUNS_BASE_URL', 'ftp://previous-runs-api.open-meteo.com');
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining(
+        'OPEN_METEO_PREVIOUS_RUNS_BASE_URL (previousRunsBaseUrl): Expected an http:// or https:// URL',
       ),
     });
   });

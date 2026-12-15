@@ -10,6 +10,7 @@
  * @module tests/tools/canvas-preview.test
  */
 
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as definitions from '@/mcp-server/tools/definitions/index.js';
@@ -422,5 +423,426 @@ describe('inline preview budget per branch (#95)', () => {
         );
       },
     );
+  });
+
+  describe('explicit inline staging (#114)', () => {
+    const CURRENT_TOOLS = TOOLS.filter(
+      (c) => c.method === 'getForecast' || c.method === 'getMarine' || c.method === 'getAirQuality',
+    );
+
+    const runWithExtra = async (
+      toolCase: ToolCase,
+      rows: { daily: number; hourly: number },
+      extraInput: Record<string, unknown>,
+      upstreamOverride?: Record<string, unknown>,
+    ) => {
+      service[toolCase.method].mockResolvedValue(upstreamOverride ?? envelope(toolCase, rows));
+      const input = {
+        ...toolCase.input,
+        ...(toolCase.hourly && { hourly_variables: [...toolCase.hourly] }),
+        ...(toolCase.daily && { daily_variables: [...toolCase.daily] }),
+        ...extraInput,
+      };
+      const result = await runToolContract(toolCase.tool, input as never);
+      expect(result.isError).toBeFalsy();
+      return {
+        payload: result.structuredContent as unknown as Payload,
+        text: firstText(result.content),
+        allText: result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
+      };
+    };
+
+    it.each(TOOLS)(
+      '$tool.name stages inline rows on a fresh canvas when stage: true',
+      async (toolCase) => {
+        enableCanvas();
+        const { payload, text, allText } = await runWithExtra(toolCase, UNDER, { stage: true });
+
+        expect(payload.truncated).toBe(false);
+        expect(payload.canvas_id).toBe('canvas-preview');
+        expect(payload.table_name).toBe('spilled_preview');
+        expect(payload.record_count).toBe(stagedTotal(toolCase, UNDER));
+        if (toolCase.hourly) expect(payload.hourly).toHaveLength(UNDER.hourly);
+        if (toolCase.daily) expect(payload.daily).toHaveLength(UNDER.daily);
+        expect(canvas!.acquire).toHaveBeenCalledWith(undefined, expect.anything());
+        expect(mockSpillover).toHaveBeenCalledTimes(1);
+        expect(payload.notice).toContain('Staged');
+        expect(payload.notice).toContain('canvas canvas-preview');
+        expect(payload.notice).toContain('spilled_preview');
+        expect(text).toContain('`canvas-preview`');
+        expect(text).toContain('`spilled_preview`');
+        expect(text).not.toContain('⚠️ Large result');
+        expect(allText).toContain('openmeteo_dataframe_describe');
+        expect(allText).toContain('openmeteo_dataframe_query');
+      },
+    );
+
+    it.each(TOOLS)(
+      '$tool.name stages inline rows onto a supplied valid canvas_id even without stage: true',
+      async (toolCase) => {
+        const acquire = vi.fn().mockResolvedValue({ canvasId: 'existCv001' });
+        canvas = { acquire };
+        const { payload, text } = await runWithExtra(toolCase, UNDER, { canvas_id: 'existCv001' });
+
+        expect(payload.truncated).toBe(false);
+        expect(payload.canvas_id).toBe('existCv001');
+        expect(payload.table_name).toBe('spilled_preview');
+        expect(acquire).toHaveBeenCalledWith('existCv001', expect.anything());
+        expect(mockSpillover).toHaveBeenCalledTimes(1);
+        expect(payload.notice).toContain('canvas existCv001');
+        expect(text).toContain('`existCv001`');
+        expect(text).not.toContain('⚠️ Large result');
+      },
+    );
+
+    it.each(
+      TOOLS.flatMap((toolCase) => [
+        { ...toolCase, label: 'canvas_id alone', extra: { canvas_id: 'fakeCanv01' } },
+        {
+          ...toolCase,
+          label: 'canvas_id + stage: true',
+          extra: { canvas_id: 'fakeCanv01', stage: true },
+        },
+      ]),
+    )(
+      '$tool.name returns full inline rows with a not-found notice for unknown $label',
+      async ({ extra, ...toolCase }) => {
+        const acquire = vi.fn().mockRejectedValue(
+          new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
+            reason: 'canvas_not_found',
+          }),
+        );
+        canvas = { acquire };
+
+        const { payload, allText } = await runWithExtra(toolCase, UNDER, extra);
+
+        expect(payload.truncated).toBe(false);
+        expect(payload.canvas_id).toBeUndefined();
+        expect(payload.table_name).toBeUndefined();
+        if (toolCase.hourly) expect(payload.hourly).toHaveLength(UNDER.hourly);
+        if (toolCase.daily) expect(payload.daily).toHaveLength(UNDER.daily);
+        expect(acquire).toHaveBeenCalledTimes(1);
+        expect(mockSpillover).not.toHaveBeenCalled();
+        expect(payload.notice).toContain('fakeCanv01');
+        expect(payload.notice).toContain('stage: true');
+        expect(allText).toContain('fakeCanv01');
+      },
+    );
+
+    it('rethrows non-NotFound acquire errors on explicit inline staging', async () => {
+      const acquire = vi
+        .fn()
+        .mockRejectedValue(
+          new McpError(JsonRpcErrorCode.InternalError, 'DuckDB capacity reached.'),
+        );
+      canvas = { acquire };
+      const historical = TOOLS.find((c) => c.method === 'getHistorical')!;
+      service.getHistorical.mockResolvedValue(envelope(historical, UNDER));
+
+      const result = await runToolContract(historical.tool, {
+        ...historical.input,
+        daily_variables: ['temperature_2m_max'],
+        canvas_id: 'existCv001',
+      } as never);
+
+      expect(result.isError).toBe(true);
+      expect(mockSpillover).not.toHaveBeenCalled();
+    });
+
+    it('keeps canvas_not_found error on spill-sized calls with an unknown canvas_id', async () => {
+      const acquire = vi.fn().mockRejectedValue(
+        new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
+          reason: 'canvas_not_found',
+        }),
+      );
+      canvas = { acquire };
+      const historical = TOOLS.find((c) => c.method === 'getHistorical')!;
+      service.getHistorical.mockResolvedValue(envelope(historical, OVER));
+
+      const result = await runToolContract(historical.tool, {
+        ...historical.input,
+        hourly_variables: ['temperature_2m'],
+        daily_variables: ['temperature_2m_max'],
+        canvas_id: 'fakeCanv01',
+      } as never);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'canvas_not_found' } },
+      });
+    });
+
+    it.each(TOOLS)(
+      '$tool.name returns inline rows with a disabled-canvas notice when stage: true and CANVAS_PROVIDER_TYPE=none',
+      async (toolCase) => {
+        canvas = undefined;
+        const { payload, allText } = await runWithExtra(toolCase, UNDER, { stage: true });
+
+        expect(payload.truncated).toBe(false);
+        expect(payload.canvas_id).toBeUndefined();
+        expect(payload.table_name).toBeUndefined();
+        if (toolCase.hourly) expect(payload.hourly).toHaveLength(UNDER.hourly);
+        if (toolCase.daily) expect(payload.daily).toHaveLength(UNDER.daily);
+        expect(payload.notice).toContain('CANVAS_PROVIDER_TYPE=none');
+        expect(allText).toContain('CANVAS_PROVIDER_TYPE=none');
+      },
+    );
+
+    it.each(CURRENT_TOOLS)(
+      '$tool.name returns inline with a no-rows notice without acquiring canvas for current_variables-only + stage: true',
+      async (toolCase) => {
+        enableCanvas();
+        const currentVar = toolCase.hourly![0]!;
+        service[toolCase.method].mockResolvedValue({
+          latitude: 47.6,
+          longitude: -122.3,
+          elevation: 59,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          current_units: { time: 'iso8601', interval: 'seconds', [currentVar]: 'u' },
+          current: { time: '2026-01-01T00:00', interval: 900, [currentVar]: 12.5 },
+        });
+        const result = await runToolContract(toolCase.tool, {
+          ...toolCase.input,
+          current_variables: [currentVar],
+          stage: true,
+        } as never);
+        expect(result.isError).toBeFalsy();
+        const payload = result.structuredContent as unknown as Payload;
+        const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+        expect(payload.truncated).toBe(false);
+        expect(payload.canvas_id).toBeUndefined();
+        expect(payload.table_name).toBeUndefined();
+        expect(canvas!.acquire).not.toHaveBeenCalled();
+        expect(mockSpillover).not.toHaveBeenCalled();
+        expect(payload.notice).toContain('Nothing was staged');
+        expect(allText).toContain('Nothing was staged');
+      },
+    );
+  });
+
+  describe('full unit maps on extreme fan-outs (#121)', () => {
+    it.each([
+      ['DataCanvas enabled', true],
+      ['CANVAS_PROVIDER_TYPE=none', false],
+    ])(
+      'openmeteo_get_ensemble preserves all 1,371 hourly_units with no omitted-units notice (%s)',
+      async (_label, canvasEnabled) => {
+        if (canvasEnabled) enableCanvas();
+        const vars = [
+          'temperature_2m',
+          'precipitation',
+          'wind_speed_10m',
+          'wind_direction_10m',
+          'relative_humidity_2m',
+          'pressure_msl',
+          'dew_point_2m',
+          'cloud_cover',
+          'weather_code',
+          'surface_pressure',
+          'apparent_temperature',
+          'shortwave_radiation',
+          'rain',
+          'snowfall',
+          'is_day',
+          'wind_gusts_10m',
+          'cloud_cover_low',
+          'cloud_cover_mid',
+          'cloud_cover_high',
+          'direct_radiation',
+        ];
+        const columns: string[] = [];
+        for (const v of vars) {
+          columns.push(`${v}_ecmwf_ifs025_ensemble`);
+          for (let m = 1; m <= 50; m++) {
+            columns.push(`${v}_member${String(m).padStart(2, '0')}_ecmwf_ifs025_ensemble`);
+          }
+          columns.push(`${v}_gem_global_ensemble`);
+          for (let m = 1; m <= 20; m++) {
+            columns.push(`${v}_member${String(m).padStart(2, '0')}_gem_global_ensemble`);
+          }
+        }
+        // 20 * (51 + 21) = 1,440 columns — trim to exact 1,370 variable cols + time = 1,371 like #121
+        const exactCols = columns.slice(0, 1370);
+        // Ensure direct_radiation_gem_global_ensemble sits at the tail so trimming would have dropped it
+        const target = 'direct_radiation_gem_global_ensemble';
+        if (!exactCols.includes(target)) exactCols[exactCols.length - 1] = target;
+        const times = hourlyTimes(24);
+        const hourlyUnits: UnitsMap = {
+          time: 'iso8601',
+          ...Object.fromEntries(exactCols.map((c) => [c, c === target ? 'W/m²' : '°C'])),
+        };
+        const hourlyBlock = {
+          time: times,
+          ...Object.fromEntries(exactCols.map((c) => [c, times.map(() => 0)])),
+        };
+        service.getEnsemble.mockResolvedValue({
+          latitude: 47.61,
+          longitude: -122.33,
+          elevation: 59,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          hourly_units: hourlyUnits,
+          hourly: hourlyBlock,
+        });
+
+        const result = await runToolContract(definitions.openmeteoGetEnsembleTool, {
+          latitude: 47.61,
+          longitude: -122.33,
+          forecast_days: 1,
+          hourly_variables: vars,
+          models: ['ecmwf_ifs025_ensemble', 'gem_global_ensemble'],
+        } as never);
+        expect(result.isError).toBeFalsy();
+        const payload = result.structuredContent as unknown as Payload;
+        const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+        expect(Object.keys(payload.hourly_units ?? {})).toHaveLength(1371);
+        expect(payload.hourly_units?.[target]).toBe('W/m²');
+        expect(allText).toContain(`${target}: W/m²`);
+        expect(payload.notice ?? '').not.toContain('unit entries were omitted');
+        expect(allText).not.toContain('unit entries were omitted');
+        expect(payload.truncated).toBe(true);
+      },
+    );
+  });
+
+  describe('leading-null preview-skip disclosure on truncated staged previews (#132)', () => {
+    const blockWithLeadingNulls = (
+      time: string[],
+      variables: readonly string[],
+      leadingNulls: number,
+    ) => ({
+      time,
+      ...Object.fromEntries(
+        variables.map((name) => [name, time.map((_, i) => (i < leadingNulls ? null : 12.5))]),
+      ),
+    });
+
+    it.each(TOOLS)(
+      '$tool.name discloses a single skipped leading all-null row on both surfaces',
+      async (toolCase) => {
+        enableCanvas();
+        const isHourlyOnly = Boolean(toolCase.hourly && !toolCase.daily);
+        const env = {
+          latitude: 47.6,
+          longitude: -122.3,
+          elevation: 59,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          ...(toolCase.hourly && {
+            hourly_units: units(toolCase.hourly),
+            hourly: blockWithLeadingNulls(
+              hourlyTimes(OVER.hourly),
+              toolCase.hourly,
+              isHourlyOnly ? 1 : 0,
+            ),
+          }),
+          ...(toolCase.daily && {
+            daily_units: units(toolCase.daily),
+            daily: blockWithLeadingNulls(dailyDates(OVER.daily), toolCase.daily, 1),
+          }),
+        };
+        service[toolCase.method].mockResolvedValue(env);
+
+        const result = await runToolContract(toolCase.tool, {
+          ...toolCase.input,
+          ...(toolCase.hourly && { hourly_variables: [...toolCase.hourly] }),
+          ...(toolCase.daily && { daily_variables: [...toolCase.daily] }),
+        } as never);
+        expect(result.isError).toBeFalsy();
+        const payload = result.structuredContent as unknown as Payload;
+        const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+        const expected = isHourlyOnly
+          ? 'The hourly preview starts at 2026-01-01T01:00+00:00, the first row with data; the 1 row before it is null and is on the canvas.'
+          : 'The daily preview starts at 2026-01-02, the first row with data; the 1 row before it is null and is on the canvas.';
+        expect(payload.truncated).toBe(true);
+        expect(payload.notice).toContain(expected);
+        expect(allText).toContain(expected);
+      },
+    );
+
+    it('discloses both cadences with plural grammar when hourly and daily each skip multiple leading all-null rows', async () => {
+      enableCanvas();
+      const forecast = TWO_CADENCE.find((c) => c.method === 'getForecast')!;
+      service.getForecast.mockResolvedValue({
+        latitude: 47.6,
+        longitude: -122.3,
+        elevation: 59,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        hourly_units: units(forecast.hourly!),
+        hourly: blockWithLeadingNulls(hourlyTimes(OVER.hourly), forecast.hourly!, 3),
+        daily_units: units(forecast.daily!),
+        daily: blockWithLeadingNulls(dailyDates(OVER.daily), forecast.daily!, 2),
+      });
+
+      const result = await runToolContract(forecast.tool, {
+        ...forecast.input,
+        hourly_variables: [...forecast.hourly!],
+        daily_variables: [...forecast.daily!],
+      } as never);
+      expect(result.isError).toBeFalsy();
+      const payload = result.structuredContent as unknown as Payload;
+      const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+      const hourlySentence =
+        'The hourly preview starts at 2026-01-01T03:00+00:00, the first row with data; the 3 rows before it are null and are on the canvas.';
+      const dailySentence =
+        'The daily preview starts at 2026-01-03, the first row with data; the 2 rows before it are null and are on the canvas.';
+      expect(payload.notice).toContain(hourlySentence);
+      expect(payload.notice).toContain(dailySentence);
+      expect(allText).toContain(hourlySentence);
+      expect(allText).toContain(dailySentence);
+    });
+
+    it('stays silent when row 0 has data, when all rows are null, or when staged inline (truncated: false)', async () => {
+      enableCanvas();
+      const historical = TWO_CADENCE.find((c) => c.method === 'getHistorical')!;
+
+      // Case 1: row 0 has data (spilled)
+      const normal = await run(historical, OVER);
+      expect(normal.payload.notice ?? '').not.toContain('preview starts at');
+
+      // Case 2: all rows null (spilled)
+      service.getHistorical.mockResolvedValue({
+        latitude: 47.6,
+        longitude: -122.3,
+        elevation: 59,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        daily_units: units(historical.daily!),
+        daily: blockWithLeadingNulls(dailyDates(OVER.daily), historical.daily!, OVER.daily),
+      });
+      const allNullRes = await runToolContract(historical.tool, {
+        ...historical.input,
+        daily_variables: [...historical.daily!],
+      } as never);
+      const allNullPayload = allNullRes.structuredContent as unknown as Payload;
+      expect(allNullPayload.truncated).toBe(true);
+      expect(allNullPayload.notice ?? '').not.toContain('preview starts at');
+
+      // Case 3: inline-staged (#114, truncated: false) with leading null row — nothing skipped
+      service.getHistorical.mockResolvedValue({
+        latitude: 47.6,
+        longitude: -122.3,
+        elevation: 59,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        daily_units: units(historical.daily!),
+        daily: blockWithLeadingNulls(dailyDates(5), historical.daily!, 1),
+      });
+      const inlineStagedRes = await runToolContract(historical.tool, {
+        ...historical.input,
+        daily_variables: [...historical.daily!],
+        stage: true,
+      } as never);
+      const inlineStagedPayload = inlineStagedRes.structuredContent as unknown as Payload;
+      expect(inlineStagedPayload.truncated).toBe(false);
+      expect(inlineStagedPayload.canvas_id).toBe('canvas-preview');
+      expect(inlineStagedPayload.notice ?? '').not.toContain('preview starts at');
+    });
   });
 });

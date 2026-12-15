@@ -7,7 +7,10 @@
  */
 
 import type { CanvasInstance } from '@cyanheads/mcp-ts-core/canvas';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
+import { composeNotice } from '@/mcp-server/tools/response-notice.js';
 import {
   boundedPreview,
   boundedPreviewByCadence,
@@ -20,8 +23,9 @@ import {
   inlineBudget,
   noCanvasLine,
   noCanvasNotice,
+  stagedPreviewSkipNotice,
+  stageInlineIfRequested,
   stageSpill,
-  unitsTrimmedNotice,
 } from '@/mcp-server/tools/spill-utils.js';
 import type { TimeRecord, UnitsMap } from '@/services/open-meteo/types.js';
 
@@ -142,9 +146,8 @@ describe('inlineBudget', () => {
 
   it('charges the unit maps against the ceiling so rows only get what is left', () => {
     const hourly = unitsWith(200);
-    const { rowBudget, omittedUnits, units } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget(undefined, hourly);
 
-    expect(omittedUnits).toBe(0);
     expect(units[0]).toBe(hourly); // untouched, same object
     expect(rowBudget).toBeLessThan(BARE_BUDGET);
     expect(rowBudget + JSON.stringify(hourly).length).toBe(BARE_BUDGET);
@@ -168,26 +171,22 @@ describe('inlineBudget', () => {
     // The realistic case: even a wide fan-out fits, so nothing is dropped and the
     // rows plus the maps plus the reserved scaffold land under the ceiling.
     const hourly = unitsWith(400);
-    const { rowBudget, units, omittedUnits } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget(undefined, hourly);
 
-    expect(omittedUnits).toBe(0);
     expect(Object.keys(units[0] ?? {})).toHaveLength(401);
     expect(rowBudget + JSON.stringify(units[0]).length).toBeLessThanOrEqual(INLINE_CHARS);
   });
 
-  it('trims the maps and reports the count when they would leave no room for rows', () => {
+  it('keeps extreme unit maps whole and floors rowBudget at CANVAS_PREVIEW_CHARS (#121)', () => {
     // 40 variables against a 51-member model publishes a unit entry per member per
-    // variable — the maps alone outweigh the whole ceiling.
+    // variable — the maps alone outweigh the whole ceiling, but physical units are never
+    // written to DuckDB so every entry must survive.
     const hourly = unitsWith(2500);
-    const { rowBudget, units, omittedUnits } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget(undefined, hourly);
 
-    expect(omittedUnits).toBeGreaterThan(0);
-    expect(Object.keys(units[0] ?? {}).length).toBeLessThan(2501);
-    // Rows still get a real share, and the pair still fits the ceiling.
-    expect(rowBudget).toBeGreaterThan(0);
-    expect(rowBudget + JSON.stringify(units[0]).length).toBeLessThanOrEqual(INLINE_CHARS);
-    // What survived is a prefix of what came in, not a resampling.
-    expect(Object.keys(units[0] ?? {})[0]).toBe('time');
+    expect(units[0]).toBe(hourly);
+    expect(Object.keys(units[0] ?? {})).toHaveLength(2501);
+    expect(rowBudget).toBe(CANVAS_PREVIEW_CHARS);
   });
 
   it('charges a fixed payload in full before anything else is divided (#42)', () => {
@@ -209,9 +208,7 @@ describe('inlineBudget', () => {
     );
   });
 
-  it('takes the fixed payload out of the units cap, so rows keep their floor', () => {
-    // A payload big enough to matter alongside maps already over the cap: the extra
-    // characters come out of what the maps may keep, never out of the row floor.
+  it('keeps the unit maps whole and rowBudget floored when a fixed payload pushes past the ceiling (#121)', () => {
     const hourly = unitsWith(2500);
     const wideCurrent: Record<string, number | string> = {
       time: '2026-05-30T14:15',
@@ -222,19 +219,10 @@ describe('inlineBudget', () => {
     const bare = inlineBudget(undefined, hourly);
     const withFixed = inlineBudget(wideCurrent, hourly);
 
-    expect(withFixed.omittedUnits).toBeGreaterThan(bare.omittedUnits);
+    expect(withFixed.units[0]).toBe(hourly);
+    expect(Object.keys(withFixed.units[0] ?? {})).toHaveLength(2501);
+    expect(withFixed.rowBudget).toBe(CANVAS_PREVIEW_CHARS);
     expect(withFixed.rowBudget).toBe(bare.rowBudget);
-    const carried = JSON.stringify(withFixed.units[0]).length + JSON.stringify(wideCurrent).length;
-    expect(withFixed.rowBudget + carried).toBeLessThanOrEqual(INLINE_CHARS);
-  });
-
-  it('reports the trim in a notice that names the levers, and stays silent otherwise', () => {
-    expect(unitsTrimmedNotice(0, 'fewer hourly_variables')).toBeUndefined();
-
-    const text = unitsTrimmedNotice(1200, 'fewer hourly_variables');
-    expect(text).toContain('1200 unit entries were omitted');
-    expect(text).toContain('not staged on the canvas');
-    expect(text).toContain('fewer hourly_variables');
   });
 });
 
@@ -684,7 +672,7 @@ describe('CANVAS_PREVIEW_CHARS (#95)', () => {
   });
 
   it('never exceeds the row budget that ruled a result oversized', () => {
-    // The floor inlineBudget guarantees: a trimmed units map leaves rows exactly 8,000,
+    // The floor inlineBudget guarantees: extreme unit maps floor rows at 8,000,
     // and every other shape leaves them more.
     const current: TimeRecord = { time: '2026-05-30T14:15', interval: 900 };
     for (let i = 0; i < 50; i++) current[`current_variable_number_${i}`] = 100.5 + i;
@@ -793,11 +781,182 @@ describe('canvas pointers', () => {
   it('names both tools in the same order in the format() line', () => {
     const text = canvasPointerLine('VST_9urb2C', 'spilled_abc123');
 
+    expect(text).toContain('⚠️ Large result —');
     expect(text).toContain('`VST_9urb2C`');
     expect(text).toContain('`spilled_abc123`');
     expect(text.indexOf('openmeteo_dataframe_describe')).toBeLessThan(
       text.indexOf('openmeteo_dataframe_query'),
     );
+  });
+
+  it('omits the Large result prefix when truncated is false (#114)', () => {
+    const text = canvasPointerLine('VST_9urb2C', 'spilled_abc123', false);
+
+    expect(text).not.toContain('⚠️ Large result');
+    expect(text).toContain('Full data staged on canvas `VST_9urb2C`, table `spilled_abc123`.');
+    expect(text.indexOf('openmeteo_dataframe_describe')).toBeLessThan(
+      text.indexOf('openmeteo_dataframe_query'),
+    );
+  });
+});
+
+describe('stagedPreviewSkipNotice (#132)', () => {
+  it('uses singular grammar when 1 leading all-null row is skipped', () => {
+    const daily: TimeRecord[] = [
+      { time: '1940-01-01', precipitation_sum: null },
+      { time: '1940-01-02', precipitation_sum: 1.1 },
+    ];
+    expect(stagedPreviewSkipNotice({ daily })).toBe(
+      'The daily preview starts at 1940-01-02, the first row with data; the 1 row before it is null and is on the canvas.',
+    );
+  });
+
+  it('uses plural grammar when multiple leading all-null rows are skipped', () => {
+    const hourly: TimeRecord[] = [
+      { time: '2026-07-01T00:00+00:00', temperature_2m: null },
+      { time: '2026-07-01T01:00+00:00', temperature_2m: null },
+      { time: '2026-07-01T02:00+00:00', temperature_2m: 15.2 },
+    ];
+    expect(stagedPreviewSkipNotice({ hourly })).toBe(
+      'The hourly preview starts at 2026-07-01T02:00+00:00, the first row with data; the 2 rows before it are null and are on the canvas.',
+    );
+  });
+
+  it('emits a sentence for each cadence when both hourly and daily skip leading all-null rows', () => {
+    const hourly: TimeRecord[] = [
+      { time: '2026-07-01T00:00+00:00', temperature_2m: null },
+      { time: '2026-07-01T01:00+00:00', temperature_2m: 15.2 },
+    ];
+    const daily: TimeRecord[] = [
+      { time: '2026-07-01', temperature_2m_max: null },
+      { time: '2026-07-02', temperature_2m_max: null },
+      { time: '2026-07-03', temperature_2m_max: 22.0 },
+    ];
+    expect(stagedPreviewSkipNotice({ hourly, daily })).toBe(
+      'The hourly preview starts at 2026-07-01T01:00+00:00, the first row with data; the 1 row before it is null and is on the canvas. ' +
+        'The daily preview starts at 2026-07-03, the first row with data; the 2 rows before it are null and are on the canvas.',
+    );
+  });
+
+  it('returns undefined when row 0 has data, when all rows are null, or when empty', () => {
+    expect(
+      stagedPreviewSkipNotice({
+        daily: [{ time: '2026-07-01', precipitation_sum: 0 }],
+      }),
+    ).toBeUndefined();
+    expect(
+      stagedPreviewSkipNotice({
+        daily: [
+          { time: '2026-07-01', precipitation_sum: null },
+          { time: '2026-07-02', precipitation_sum: null },
+        ],
+      }),
+    ).toBeUndefined();
+    expect(stagedPreviewSkipNotice({ daily: [], hourly: undefined })).toBeUndefined();
+  });
+});
+
+describe('stageInlineIfRequested (#114)', () => {
+  const sampleRows: TimeRecord[] = [
+    { time: '2026-07-01', temperature_2m_max: 21.5 },
+    { time: '2026-07-02', temperature_2m_max: 22.0 },
+  ];
+
+  it('returns undefined without calling canvas.acquire when neither stage nor canvasId is set', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+    const acquire = vi.fn();
+
+    const handle = await stageInlineIfRequested({
+      canvas: { acquire } as never,
+      canvasId: undefined,
+      ctx,
+      notice,
+      records: sampleRows,
+      stage: false,
+    });
+
+    expect(handle).toBeUndefined();
+    expect(acquire).not.toHaveBeenCalled();
+    expect(getEnrichment(ctx).notice).toBeUndefined();
+  });
+
+  it('adds a no-rows notice without acquiring canvas when records is empty', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+    const acquire = vi.fn();
+
+    const handle = await stageInlineIfRequested({
+      canvas: { acquire } as never,
+      canvasId: undefined,
+      ctx,
+      notice,
+      records: [],
+      stage: true,
+    });
+
+    expect(handle).toBeUndefined();
+    expect(acquire).not.toHaveBeenCalled();
+    expect(getEnrichment(ctx).notice).toContain('no hourly or daily rows');
+  });
+
+  it('adds a disabled-canvas notice when canvas is undefined', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+
+    const handle = await stageInlineIfRequested({
+      canvas: undefined,
+      canvasId: undefined,
+      ctx,
+      notice,
+      records: sampleRows,
+      stage: true,
+    });
+
+    expect(handle).toBeUndefined();
+    expect(getEnrichment(ctx).notice).toContain('CANVAS_PROVIDER_TYPE=none');
+  });
+
+  it('catches NotFound on explicit canvasId (even with stage: true) and adds not-found notice', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+    const acquire = vi.fn().mockRejectedValue(
+      new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
+        reason: 'canvas_not_found',
+      }),
+    );
+
+    const handle = await stageInlineIfRequested({
+      canvas: { acquire } as never,
+      canvasId: 'fakeCanv01',
+      ctx,
+      notice,
+      records: sampleRows,
+      stage: true,
+    });
+
+    expect(handle).toBeUndefined();
+    expect(acquire).toHaveBeenCalledWith('fakeCanv01', ctx);
+    expect(getEnrichment(ctx).notice).toContain('fakeCanv01');
+    expect(getEnrichment(ctx).notice).toContain('stage: true');
+  });
+
+  it('rethrows non-NotFound errors from canvas.acquire', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+    const err = new McpError(JsonRpcErrorCode.InternalError, 'DB failure');
+    const acquire = vi.fn().mockRejectedValue(err);
+
+    await expect(
+      stageInlineIfRequested({
+        canvas: { acquire } as never,
+        canvasId: 'existCv001',
+        ctx,
+        notice,
+        records: sampleRows,
+        stage: false,
+      }),
+    ).rejects.toBe(err);
   });
 });
 

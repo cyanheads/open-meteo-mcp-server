@@ -15,9 +15,11 @@ import { openmeteoGetForecastTool } from '@/mcp-server/tools/definitions/get-for
 import { openmeteoGetMarineTool } from '@/mcp-server/tools/definitions/get-marine.tool.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '@/mcp-server/tools/reshape-utils.js';
 import {
+  type ForecastParams,
   getOpenMeteoService,
   initOpenMeteoService,
 } from '@/services/open-meteo/open-meteo-service.js';
+import { cpuMicrosPerCall } from '../helpers/cpu-time.js';
 import { wireError } from '../helpers/wire-error.js';
 
 const fetchMock = vi.fn();
@@ -380,19 +382,31 @@ describe('OpenMeteoService upstream classification', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('gives the air-quality endpoint the same non-model wording by construction (#45)', async () => {
-    // No live case triggers the gap here today — the CAMS grid is global — so the
-    // guarantee is structural: an endpoint with no models input never draws the models
-    // wording.
+  it('gives the air-quality endpoint the CAMS domain recovery wording (#45, #128)', async () => {
+    // Live: domains=cams_europe at Delhi (28.61, 77.21) answers HTTP 400
+    // "No data is available for this location" — fixed by cams_global or omitting domains.
     respondWith('{"error":true,"reason":"No data is available for this location"}', 400);
 
     const error = await getOpenMeteoService()
-      .getAirQuality(90, 0, { hourly: ['pm2_5'] }, createMockContext())
+      .getAirQuality(
+        28.61,
+        77.21,
+        {
+          hourly: ['pm2_5'],
+          start_date: '2024-11-16',
+          end_date: '2024-11-16',
+          domains: 'cams_europe',
+        },
+        createMockContext(),
+      )
       .catch((e: Error) => e);
 
     if (!(error instanceof Error)) throw new Error('Expected air-quality to reject');
-    expect(error.message).toContain('90, 0');
-    expect(error.message).toContain("air-quality dataset's grid does not cover this coordinate");
+    expect(error).toMatchObject({ data: { reason: 'coverage_gap' } });
+    expect(error.message).toContain('28.61, 77.21');
+    expect(error.message).toContain('cams_global');
+    expect(error.message).toContain('omit domains');
+    expect(error.message).not.toContain("dataset's grid does not cover this coordinate");
     expect(error.message).not.toMatch(/model/i);
   });
 
@@ -591,7 +605,7 @@ describe('OpenMeteoService upstream classification', () => {
 describe('OpenMeteoService flood ensemble members (#111)', () => {
   /** The URL every flood call sent before ensemble existed, for a 30-day outlook at the Columbia. */
   const PLAIN_URL =
-    'https://flood-api.open-meteo.com/v1/flood?latitude=45.6&longitude=-121.18&daily=river_discharge&forecast_days=30&timezone=auto';
+    'https://flood-api.open-meteo.com/v1/flood?latitude=45.6&longitude=-121.18&daily=river_discharge&forecast_days=30&timezone=GMT';
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1536,6 +1550,51 @@ describe('OpenMeteoService request encoding', () => {
     expect(forecastUrl).not.toContain('%2C');
   });
 
+  it('defaults getFlood and getClimate to timezone=GMT while keeping auto on air quality and forecast (#115)', async () => {
+    const ctx = createMockContext();
+    const service = getOpenMeteoService();
+    await service.getFlood(50.625, 5.575, { daily: ['river_discharge'] }, ctx);
+    await service.getClimate(
+      48.86,
+      2.35,
+      { start_date: '2040-07-01', end_date: '2040-07-04', daily: ['temperature_2m_max'] },
+      ctx,
+    );
+    await service.getAirQuality(48.86, 2.35, { hourly: ['pm2_5'] }, ctx);
+    await service.getForecast(48.86, 2.35, { hourly: ['temperature_2m'] }, ctx);
+
+    const [floodUrl, climateUrl, airQualityUrl, forecastUrl] = requestedUrls();
+    expect(new URL(floodUrl ?? '').searchParams.get('timezone')).toBe('GMT');
+    expect(new URL(climateUrl ?? '').searchParams.get('timezone')).toBe('GMT');
+    expect(new URL(airQualityUrl ?? '').searchParams.get('timezone')).toBe('auto');
+    expect(new URL(forecastUrl ?? '').searchParams.get('timezone')).toBe('auto');
+  });
+
+  it('forwards domains on getAirQuality only when set and keeps the omitted URL unchanged (#128)', async () => {
+    const ctx = createMockContext();
+    const service = getOpenMeteoService();
+    const base = {
+      hourly: ['pm2_5'],
+      start_date: '2024-11-16',
+      end_date: '2024-11-16',
+    };
+    const expectedOmitted =
+      'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=48.86&longitude=2.35&hourly=pm2_5&start_date=2024-11-16&end_date=2024-11-16&timezone=auto';
+
+    await service.getAirQuality(48.86, 2.35, base, ctx);
+    await service.getAirQuality(48.86, 2.35, { ...base, domains: 'auto' }, ctx);
+    await service.getAirQuality(48.86, 2.35, { ...base, domains: 'cams_global' }, ctx);
+    await service.getAirQuality(48.86, 2.35, { ...base, domains: 'cams_europe' }, ctx);
+
+    const [omittedUrl, autoUrl, globalUrl, europeUrl] = requestedUrls();
+    expect(omittedUrl).toBe(expectedOmitted);
+    expect(omittedUrl).not.toContain('domains=');
+    expect(new URL(autoUrl ?? '').searchParams.get('domains')).toBe('auto');
+    expect(new URL(globalUrl ?? '').searchParams.get('domains')).toBe('cams_global');
+    expect(new URL(europeUrl ?? '').searchParams.get('domains')).toBe('cams_europe');
+    expect(globalUrl?.replace('&domains=cams_global', '')).toBe(expectedOmitted);
+  });
+
   it('sends a marine call that names no current or unit input exactly as before (#81)', async () => {
     // Characterization: the request every existing marine caller makes, end to end
     // through the tool's schema defaults and the URL builder. A success body carries
@@ -1753,6 +1812,183 @@ describe('OpenMeteoService request encoding', () => {
       [['0'], ['0']],
       [['33.5'], ['-180']],
     ]);
+  });
+
+  it.each([
+    [
+      'forecast',
+      (elevation: number | undefined, ctx: ReturnType<typeof createMockContext>) =>
+        getOpenMeteoService().getForecast(
+          46.85,
+          -121.76,
+          { daily: ['temperature_2m_min'], elevation },
+          ctx,
+        ),
+    ],
+    [
+      'archive',
+      (elevation: number | undefined, ctx: ReturnType<typeof createMockContext>) =>
+        getOpenMeteoService().getHistorical(
+          46.85,
+          -121.76,
+          {
+            start_date: '2024-11-01',
+            end_date: '2024-11-02',
+            daily: ['temperature_2m_min'],
+            elevation,
+          },
+          ctx,
+        ),
+    ],
+    [
+      'ensemble',
+      (elevation: number | undefined, ctx: ReturnType<typeof createMockContext>) =>
+        getOpenMeteoService().getEnsemble(
+          46.85,
+          -121.76,
+          { daily: ['temperature_2m_min'], elevation },
+          ctx,
+        ),
+    ],
+    [
+      'climate',
+      (elevation: number | undefined, ctx: ReturnType<typeof createMockContext>) =>
+        getOpenMeteoService().getClimate(
+          46.85,
+          -121.76,
+          {
+            start_date: '2040-07-01',
+            end_date: '2040-07-01',
+            daily: ['temperature_2m_max'],
+            elevation,
+          },
+          ctx,
+        ),
+    ],
+  ])(
+    'sends elevation on the %s request only when set, including 0, negative, and decimal (#129)',
+    async (_label, send) => {
+      const ctx = createMockContext();
+      for (const elevation of [undefined, 0, -430, 3400, 3400.5]) await send(elevation, ctx);
+
+      const sent = requestedUrls().map((url) => new URL(url).searchParams.getAll('elevation'));
+      expect(sent).toEqual([[], ['0'], ['-430'], ['3400'], ['3400.5']]);
+    },
+  );
+
+  describe('Previous Runs API routing (#130)', () => {
+    it.each<[string, ForecastParams]>([
+      ['hourly _previous_day0', { hourly: ['temperature_2m_previous_day0'] }],
+      ['hourly _previous_day1', { hourly: ['temperature_2m', 'temperature_2m_previous_day1'] }],
+      ['hourly _previous_day7', { hourly: ['temperature_2m_previous_day7'] }],
+      ['current _previous_day1', { current: ['temperature_2m_previous_day1'] }],
+      ['current _previous_day0', { current: ['temperature_2m_previous_day0'] }],
+      [
+        'combined hourly + daily + current + models + elevation',
+        {
+          hourly: [
+            'temperature_2m',
+            'temperature_2m_previous_day1',
+            'temperature_2m_previous_day3',
+          ],
+          daily: ['temperature_2m_max'],
+          current: ['temperature_2m'],
+          models: ['ecmwf_ifs025'],
+          elevation: 500,
+          start_date: '2026-12-10',
+          end_date: '2026-12-10',
+        },
+      ],
+    ])(
+      'routes getForecast to previous-runs-api.open-meteo.com for %s in 1 request',
+      async (_label, params) => {
+        const ctx = createMockContext();
+        await getOpenMeteoService().getForecast(47.61, -122.33, params, ctx);
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const url = new URL(requestedUrls()[0] ?? '');
+        expect(url.origin).toBe('https://previous-runs-api.open-meteo.com');
+        expect(url.pathname).toBe('/v1/forecast');
+        if (params.elevation !== undefined) {
+          expect(url.searchParams.get('elevation')).toBe(String(params.elevation));
+        }
+        if (params.daily) expect(url.searchParams.get('daily')).toBe(params.daily.join(','));
+        if (params.current) expect(url.searchParams.get('current')).toBe(params.current.join(','));
+      },
+    );
+
+    it.each<[string, ForecastParams]>([
+      ['plain hourly variable', { hourly: ['temperature_2m'] }],
+      ['plain current variable', { current: ['temperature_2m'] }],
+      ['hourly _previous_day8 (out of 0–7 range)', { hourly: ['temperature_2m_previous_day8'] }],
+      ['hourly _previous_day10', { hourly: ['temperature_2m_previous_day10'] }],
+      ['daily _previous_day1 only', { daily: ['temperature_2m_max_previous_day1'] }],
+    ])('keeps getForecast on api.open-meteo.com for %s', async (_label, params) => {
+      const ctx = createMockContext();
+      await getOpenMeteoService().getForecast(47.61, -122.33, params, ctx);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const url = new URL(requestedUrls()[0] ?? '');
+      expect(url.origin).toBe('https://api.open-meteo.com');
+      expect(url.pathname).toBe('/v1/forecast');
+    });
+
+    it('honors OPEN_METEO_PREVIOUS_RUNS_BASE_URL override when routing Previous Runs calls', async () => {
+      vi.stubEnv('OPEN_METEO_PREVIOUS_RUNS_BASE_URL', 'http://127.0.0.1:19876');
+      try {
+        vi.resetModules();
+        const { getOpenMeteoService: getSvc, initOpenMeteoService: initSvc } = await import(
+          '@/services/open-meteo/open-meteo-service.js'
+        );
+        initSvc();
+
+        const ctx = createMockContext();
+        await getSvc().getForecast(
+          47.61,
+          -122.33,
+          { hourly: ['temperature_2m_previous_day1'] },
+          ctx,
+        );
+
+        expect(requestedUrls()).toEqual([
+          'http://127.0.0.1:19876/v1/forecast?latitude=47.61&longitude=-122.33&hourly=temperature_2m_previous_day1&timezone=auto',
+        ]);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    });
+
+    it.each<[string, (size: number) => string]>([
+      ['single-line with trailing newline', (size) => `${'a_previous_day1'.repeat(size / 15)}\n`],
+      ['repeated newlines', (size) => '_previous_day1\n'.repeat(size / 15)],
+    ])(
+      'keeps Previous Runs suffix check linear on %s (5k → 320k)',
+      async (_label, makeName) => {
+        const { isPreviousRunVariable } = await import('@/services/open-meteo/previous-runs.js');
+        const CPU_MICROS_PER_CHAR = 1;
+        const BASE = 5_000;
+        const LARGEST = 320_000;
+        const timeAt = (size: number) => {
+          const input = makeName(size);
+          return cpuMicrosPerCall(
+            () => isPreviousRunVariable(input),
+            Math.max(4, Math.ceil(400_000 / size)),
+          );
+        };
+
+        expect(timeAt(BASE)).toBeLessThan(BASE * CPU_MICROS_PER_CHAR);
+        let ratio = 1;
+        for (let size = BASE * 2; size <= LARGEST; size *= 2) {
+          const base = timeAt(BASE);
+          const atSize = timeAt(size);
+          expect(atSize, `${size} characters`).toBeLessThan(size * CPU_MICROS_PER_CHAR);
+          ratio = atSize / base;
+        }
+        expect(ratio).toBeLessThan(256);
+      },
+      0,
+    );
   });
 
   it('sends the climate models list with a literal comma so upstream isolates the offender (#34)', async () => {

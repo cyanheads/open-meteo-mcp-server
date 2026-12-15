@@ -207,27 +207,52 @@ describe('openmeteoGetMarineTool', () => {
     expect(getEnrichment(ctx).notice).toBeUndefined();
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #131) --------------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetMarineTool.input.parse({
+  it('treats an empty timezone as the tool default ("auto") (#131)', async () => {
+    mockGetMarine.mockResolvedValue(MOCK_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetMarineTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetMarineTool.errors });
+    const withEmpty = openmeteoGetMarineTool.input.parse({
       latitude: 47.8,
       longitude: -122.5,
       hourly_variables: ['wave_height'],
       timezone: '',
     });
-    await expect(wireError(openmeteoGetMarineTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetMarineTool.input.parse({
+      latitude: 47.8,
+      longitude: -122.5,
+      hourly_variables: ['wave_height'],
     });
-    expect(mockGetMarine).not.toHaveBeenCalled();
+    await openmeteoGetMarineTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetMarineTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetMarine).toHaveBeenCalledTimes(2);
+    expect(mockGetMarine.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetMarine.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetMarine.mock.calls[0]?.[2]).toMatchObject({ timezone: 'auto' });
   });
+
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call (#38, #131)',
+    async (timezone) => {
+      const input = openmeteoGetMarineTool.input.parse({
+        latitude: 47.8,
+        longitude: -122.5,
+        hourly_variables: ['wave_height'],
+        timezone,
+      });
+      await expect(wireError(openmeteoGetMarineTool, input)).resolves.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('IANA') },
+        },
+      });
+      expect(mockGetMarine).not.toHaveBeenCalled();
+    },
+  );
 
   it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
@@ -2242,9 +2267,9 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
     );
   });
 
-  it('offers fewer models in the units-trimmed notice of a multi-model call', async () => {
+  it('keeps wide multi-model unit maps whole with no omitted-units notice (#121)', async () => {
     // Every marine model over 50 hourly and 50 daily names: a suffixed unit map wide
-    // enough to pass the units ceiling.
+    // enough to exceed the former units cap must stay complete on both surfaces.
     const models = MARINE_MODELS.map((m) => m.name);
     const named = (cadence: string) =>
       Array.from({ length: 50 }, (_, i) =>
@@ -2277,9 +2302,13 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
       models,
     });
 
-    expect(noticeOf(result)).toMatch(
-      /\d+ unit entries were omitted to keep this response within its inline size ceiling — the units map is incomplete\. Units are not staged on the canvas, so re-run with a narrower column set to see them all: fewer current_variables \/ hourly_variables \/ daily_variables, or fewer models\./,
-    );
+    const structured = result.structuredContent as {
+      daily_units?: Record<string, string>;
+      hourly_units?: Record<string, string>;
+    };
+    expect(structured.hourly_units).toEqual(hourly.units);
+    expect(structured.daily_units).toEqual(daily.units);
+    expect(noticeOf(result) ?? '').not.toContain('unit entries were omitted');
   });
 
   it('rejects current_variables with two models before any request (current_multi_model)', async () => {
@@ -2469,15 +2498,28 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
     expectNoCanvasDisclosureOnce(result, 'daily_variables, or fewer models');
   });
 
-  it('caps models at the documented marine model count, and treats a blank list as omitted', async () => {
-    const parse = (count: number) =>
-      openmeteoGetMarineTool.input.safeParse({
+  it('leaves models uncapped by default (#127), caps them under OPENMETEO_CLAMP_LIMITS=false, and treats a blank list as omitted', async () => {
+    const parse = (tool: typeof openmeteoGetMarineTool, count: number) =>
+      tool.input.safeParse({
         ...MID_ATLANTIC,
         hourly_variables: ['wave_height'],
         models: Array.from({ length: count }, (_, i) => `m${i}`),
       }).success;
-    expect(parse(MARINE_MODELS.length)).toBe(true);
-    expect(parse(MARINE_MODELS.length + 1)).toBe(false);
+    expect(parse(openmeteoGetMarineTool, MARINE_MODELS.length)).toBe(true);
+    expect(parse(openmeteoGetMarineTool, MARINE_MODELS.length + 1)).toBe(true);
+
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'false');
+    try {
+      vi.resetModules();
+      const { openmeteoGetMarineTool: strictTool } = await import(
+        '@/mcp-server/tools/definitions/get-marine.tool.js'
+      );
+      expect(parse(strictTool, MARINE_MODELS.length)).toBe(true);
+      expect(parse(strictTool, MARINE_MODELS.length + 1)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
 
     mockGetMarine.mockResolvedValue(MOCK_RESPONSE);
     const result = await runToolContract(openmeteoGetMarineTool, {

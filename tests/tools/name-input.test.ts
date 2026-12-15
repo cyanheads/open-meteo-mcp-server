@@ -10,8 +10,8 @@
  * @module tests/tools/name-input.test
  */
 
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   openmeteoGetAirQualityTool,
   openmeteoGetClimateTool,
@@ -21,12 +21,24 @@ import {
   openmeteoGetHistoricalTool,
   openmeteoGetMarineTool,
 } from '@/mcp-server/tools/definitions/index.js';
-import { cleanNames, nameList } from '@/mcp-server/tools/name-input.js';
+import {
+  cleanNames,
+  delimiterOnlyError,
+  findDelimiterOnlyError,
+  nameList,
+} from '@/mcp-server/tools/name-input.js';
 import { firstText } from '../helpers/content.js';
 import { cpuMicrosPerCall } from '../helpers/cpu-time.js';
 import { upstream } from '../helpers/upstream-spy.js';
 import { type WireError, wireError } from '../helpers/wire-error.js';
 
+const overCapCounter = vi.hoisted(() => ({ add: vi.fn() }));
+const createCounter = vi.hoisted(() => vi.fn((_name: string) => overCapCounter));
+
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+  createCounter,
+}));
 vi.mock('@/services/canvas-accessor.js', () => ({ getCanvas: () => undefined }));
 vi.mock('@/services/open-meteo/open-meteo-service.js', () => import('../helpers/upstream-spy.js'));
 
@@ -137,6 +149,11 @@ async function callTool(tool: AnyTool, args: Record<string, unknown>) {
 
 beforeEach(() => {
   upstream.mockReset();
+  overCapCounter.add.mockClear();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe('cleanNames', () => {
@@ -182,13 +199,51 @@ describe('cleanNames', () => {
     ]);
   });
 
-  it('reads elements holding only commas and whitespace as not provided', () => {
-    expect(cleanNames([','])).toBeUndefined();
-    expect(cleanNames([' , ', ',,', ''])).toBeUndefined();
+  it('returns undefined when elements hold only commas and whitespace, and delimiterOnlyError flags them (#119)', () => {
+    for (const raw of [[','], [',,,'], [' , ', ',,', ''], [' ', ',']]) {
+      const cleaned = cleanNames(raw);
+      expect(cleaned).toBeUndefined();
+      expect(delimiterOnlyError('models', raw, cleaned)).toEqual({
+        message: expect.stringContaining('omit models'),
+        hint: expect.stringContaining('omit models'),
+      });
+      expect(delimiterOnlyError('hourly_variables', raw, cleaned)).toEqual({
+        message: expect.stringContaining('omit hourly_variables'),
+        hint: expect.stringContaining('omit hourly_variables'),
+      });
+    }
+    for (const raw of [undefined, [], [''], [' '], ['', ' ']]) {
+      expect(delimiterOnlyError('models', raw, cleanNames(raw))).toBeUndefined();
+    }
+    for (const raw of [
+      ['era5', ','],
+      [' , ', 'era5'],
+    ]) {
+      expect(delimiterOnlyError('models', raw, cleanNames(raw))).toBeUndefined();
+    }
+    expect(
+      findDelimiterOnlyError([
+        { field: 'hourly_variables', raw: ['temperature_2m'], cleaned: ['temperature_2m'] },
+        { field: 'models', raw: [',,,'], cleaned: undefined },
+      ]),
+    ).toEqual({
+      message: expect.stringContaining('models'),
+      hint: expect.stringContaining('omit models'),
+    });
+  });
+
+  it('keeps delimiter-only strings unsplit in nameList while splitting valid comma strings (#119)', () => {
+    expect(nameList().parse(',,,')).toEqual([',,,']);
+    expect(nameList().parse(' , ')).toEqual([' , ']);
+    expect(nameList().parse(',')).toEqual([',']);
+    expect(nameList().parse('')).toEqual(['']);
+    expect(nameList().parse(' ')).toEqual([' ']);
+    expect(nameList().parse('era5,')).toEqual(['era5', '']);
+    expect(nameList().parse('a,,b')).toEqual(['a', '', 'b']);
   });
 });
 
-describe('cleanNames running time', () => {
+describe('cleanNames and splitJoinedNames running time', () => {
   /** Generous CPU ceiling per character, in microseconds, held at every size. */
   const CPU_MICROS_PER_CHAR = 1;
   const BASE = 5_000;
@@ -211,9 +266,18 @@ describe('cleanNames running time', () => {
   it.each(SHAPES)(
     'stays linear on %s',
     (_shape, build) => {
+      const schema = nameList();
       const timeAt = (size: number) => {
         const names = build(size);
-        return cpuMicrosPerCall(() => cleanNames(names), Math.max(4, Math.ceil(400_000 / size)));
+        const joined = names[0] ?? '';
+        return cpuMicrosPerCall(
+          () => {
+            const parsed = schema.parse(joined);
+            const cleaned = cleanNames(names);
+            delimiterOnlyError('models', parsed, cleaned);
+          },
+          Math.max(4, Math.ceil(400_000 / size)),
+        );
       };
 
       expect(timeAt(BASE)).toBeLessThan(BASE * CPU_MICROS_PER_CHAR);
@@ -351,20 +415,34 @@ describe('list forms the framework already accepts', () => {
     expect(sentParams().daily).toEqual(['temperature_2m_max']);
   });
 
-  it('accepts 50 names in an array and rejects 51 as too big', async () => {
+  it('accepts 50 and 51 names in an array by default and counts/logs only above the former cap (#127)', async () => {
     await callTool(openmeteoGetForecastTool, { ...SEATTLE, hourly_variables: names(50) });
     expect(sentParams().hourly).toEqual(names(50));
+    expect(overCapCounter.add).not.toHaveBeenCalled();
 
     upstream.mockReset();
-    const error = await wireError(openmeteoGetForecastTool, {
+    const ctx = createMockContext({ errors: openmeteoGetForecastTool.errors });
+    const infoSpy = vi.spyOn(ctx.log, 'info');
+    upstream.mockRejectedValue(new Error('stop after the request is built'));
+    const parsed = openmeteoGetForecastTool.input.parse({
       ...SEATTLE,
       hourly_variables: names(51),
-    } as never);
-    expect(error.code).toBe(-32602);
-    expect(error.message).toBe(
-      'Input validation error: Invalid arguments for tool openmeteo_get_forecast: hourly_variables: Too big: expected array to have <=50 items',
+    });
+    await expect(openmeteoGetForecastTool.handler(parsed, ctx)).rejects.toThrow(
+      'stop after the request is built',
     );
-    expect(upstream).not.toHaveBeenCalled();
+    expect(sentParams().hourly).toEqual(names(51));
+    expect(overCapCounter.add).toHaveBeenCalledTimes(1);
+    expect(overCapCounter.add).toHaveBeenCalledWith(1, {
+      tool: 'openmeteo_get_forecast',
+      field: 'hourly_variables',
+    });
+    expect(infoSpy).toHaveBeenCalledWith('Weather name list exceeded former cap', {
+      tool: 'openmeteo_get_forecast',
+      field: 'hourly_variables',
+      count: 51,
+      formerCap: 50,
+    });
   });
 
   it('drops an underscore-prefixed spelling of the field, as for any undeclared _ key', async () => {
@@ -384,7 +462,7 @@ describe('list forms the framework already accepts', () => {
     expect(sentParams().hourly).toEqual(['temperature_2m']);
   });
 
-  it('advertises a name list as a plain optional string array', () => {
+  it('advertises a name list as a plain optional string array with no maxItems by default (#127)', () => {
     const advertised = openmeteoGetAirQualityTool.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
     }) as { properties: Record<string, unknown>; required?: string[] };
@@ -392,7 +470,6 @@ describe('list forms the framework already accepts', () => {
     expect(advertised.properties.hourly_variables).toStrictEqual({
       description:
         'Hourly air quality variables (e.g., ["pm2_5", "pm10", "ozone", "nitrogen_dioxide", "european_aqi", "us_aqi"]). At least one of current_variables or hourly_variables is required.',
-      maxItems: 50,
       type: 'array',
       items: { type: 'string' },
     });
@@ -400,7 +477,7 @@ describe('list forms the framework already accepts', () => {
   });
 });
 
-describe('a name list with no cap (#110)', () => {
+describe('nameList cap modes and OPENMETEO_CLAMP_LIMITS (#110, #127)', () => {
   /** The JSON Schema a field built from `schema` advertises, without the document's `$schema`. */
   const advertise = (schema: ReturnType<typeof nameList>) => {
     const { $schema: _, ...field } = schema['~standard'].jsonSchema.input({
@@ -409,13 +486,105 @@ describe('a name list with no cap (#110)', () => {
     return field;
   };
 
-  it('advertises a string array with no maxItems, beside a capped list that keeps its own', () => {
-    expect(advertise(nameList())).toStrictEqual({ type: 'array', items: { type: 'string' } });
-    expect(advertise(nameList(6))).toStrictEqual({
+  async function loadModule(clampLimits: string | undefined) {
+    vi.resetModules();
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', clampLimits);
+    const nameInput = await import('@/mcp-server/tools/name-input.js');
+    const forecast = await import('@/mcp-server/tools/definitions/get-forecast.tool.js');
+    const ensemble = await import('@/mcp-server/tools/definitions/get-ensemble.tool.js');
+    return {
+      ...nameInput,
+      forecastTool: forecast.openmeteoGetForecastTool,
+      ensembleTool: ensemble.openmeteoGetEnsembleTool,
+    };
+  }
+
+  it('advertises no maxItems by default, and emits maxItems only on capped lists when OPENMETEO_CLAMP_LIMITS=false', async () => {
+    const defaultMod = await loadModule(undefined);
+    expect(advertise(defaultMod.nameList())).toStrictEqual({
+      type: 'array',
+      items: { type: 'string' },
+    });
+    expect(advertise(defaultMod.nameList(6))).toStrictEqual({
+      type: 'array',
+      items: { type: 'string' },
+    });
+
+    const strictMod = await loadModule('false');
+    expect(advertise(strictMod.nameList())).toStrictEqual({
+      type: 'array',
+      items: { type: 'string' },
+    });
+    expect(advertise(strictMod.nameList(6))).toStrictEqual({
       maxItems: 6,
       type: 'array',
       items: { type: 'string' },
     });
+  });
+
+  it('creates the over-former-cap counter under openmeteo.weather.name_list_over_former_cap', async () => {
+    createCounter.mockClear();
+    await loadModule(undefined);
+    expect(createCounter.mock.calls.map(([name]) => name)).toContain(
+      'openmeteo.weather.name_list_over_former_cap',
+    );
+  });
+
+  it('does not read getServerConfig() eagerly at module import time', async () => {
+    vi.resetModules();
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'not-a-bool');
+    await expect(import('@/mcp-server/tools/name-input.js')).resolves.toBeDefined();
+    await expect(
+      import('@/mcp-server/tools/definitions/get-forecast.tool.js'),
+    ).resolves.toBeDefined();
+  });
+
+  it('under OPENMETEO_CLAMP_LIMITS=false rejects 51-element array and 51-part string as too_big while single joined element succeeds', async () => {
+    const { forecastTool, ensembleTool } = await loadModule('false');
+
+    await callTool(forecastTool, { ...SEATTLE, hourly_variables: names(50) });
+    expect(sentParams().hourly).toEqual(names(50));
+
+    upstream.mockReset();
+    const arrayErr = await wireError(forecastTool, {
+      ...SEATTLE,
+      hourly_variables: names(51),
+    } as never);
+    expect(arrayErr.code).toBe(-32602);
+    expect(arrayErr.message).toBe(
+      'Input validation error: Invalid arguments for tool openmeteo_get_forecast: hourly_variables: Too big: expected array to have <=50 items',
+    );
+    expect(upstream).not.toHaveBeenCalled();
+
+    const joinedErr = await wireError(forecastTool, {
+      ...SEATTLE,
+      hourly_variables: names(51).join(','),
+    } as never);
+    expect(joinedErr.code).toBe(-32602);
+    expect(joinedErr.message).toBe(
+      'Input validation error: Invalid arguments for tool openmeteo_get_forecast: hourly_variables: Too big: expected array to have <=50 items',
+    );
+    expect(upstream).not.toHaveBeenCalled();
+
+    overCapCounter.add.mockClear();
+    await callTool(forecastTool, { ...SEATTLE, hourly_variables: [names(51).join(',')] });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(sentParams().hourly).toEqual(names(51));
+    expect(overCapCounter.add).toHaveBeenCalledTimes(1);
+    expect(overCapCounter.add).toHaveBeenCalledWith(1, {
+      tool: 'openmeteo_get_forecast',
+      field: 'hourly_variables',
+    });
+
+    // Ensemble models stays uncapped even when OPENMETEO_CLAMP_LIMITS=false (#110).
+    upstream.mockReset();
+    await callTool(ensembleTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      models: names(60),
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(sentParams().models).toEqual(names(60));
   });
 
   it.each([
@@ -432,7 +601,7 @@ describe('a name list with no cap (#110)', () => {
   });
 });
 
-describe('comma-joined name lists (#96)', () => {
+describe('comma-joined name lists (#96, #127)', () => {
   it.each([
     ['a comma-joined pair', 'temperature_2m,precipitation'],
     ['padded names and a trailing comma', ' temperature_2m , precipitation ,'],
@@ -457,23 +626,25 @@ describe('comma-joined name lists (#96)', () => {
     },
   );
 
-  it('accepts 50 joined names and rejects 51 as too big', async () => {
+  it('accepts 50 and 51 joined names by default and counts/logs 51 consistently with arrays (#127)', async () => {
     await callTool(openmeteoGetForecastTool, {
       ...SEATTLE,
       hourly_variables: names(50).join(','),
     });
     expect(sentParams().hourly).toEqual(names(50));
+    expect(overCapCounter.add).not.toHaveBeenCalled();
 
     upstream.mockReset();
-    const error = await wireError(openmeteoGetForecastTool, {
+    await callTool(openmeteoGetForecastTool, {
       ...SEATTLE,
       hourly_variables: names(51).join(','),
-    } as never);
-    expect(error.code).toBe(-32602);
-    expect(error.message).toBe(
-      'Input validation error: Invalid arguments for tool openmeteo_get_forecast: hourly_variables: Too big: expected array to have <=50 items',
-    );
-    expect(upstream).not.toHaveBeenCalled();
+    });
+    expect(sentParams().hourly).toEqual(names(51));
+    expect(overCapCounter.add).toHaveBeenCalledTimes(1);
+    expect(overCapCounter.add).toHaveBeenCalledWith(1, {
+      tool: 'openmeteo_get_forecast',
+      field: 'hourly_variables',
+    });
   });
 
   it.each([

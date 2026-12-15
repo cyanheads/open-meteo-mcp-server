@@ -88,12 +88,14 @@ function marineRemedy(models: readonly string[]): string {
 
 /**
  * What a caller does about a coverage gap on `operation`, for a call that sent `models`
- * or none. Where switching models reaches the point, switching models; where "switch
- * models" would name a parameter the tool has no input for, or one that changes nothing
- * (flood), the honest statement is that the dataset's grid does not reach the coordinate
- * and only a different coordinate will. Marine is worded per call: with no models,
- * {@link MARINE_NO_WAVE_DATA} then {@link MARINE_NAME_A_MODEL}; with models, the move
- * {@link marineRemedy} names, then {@link MARINE_NO_WAVE_DATA}.
+ * or none. Where switching models reaches the point, switching models; on `air-quality`,
+ * `cams_europe` covers Europe only, so switching to `domains: "cams_global"` or omitting
+ * `domains` reaches coordinates outside Europe; where "switch models" would name a
+ * parameter the tool has no input for, or one that changes nothing (flood), the honest
+ * statement is that the dataset's grid does not reach the coordinate and only a different
+ * coordinate will. Marine is worded per call: with no models, {@link MARINE_NO_WAVE_DATA}
+ * then {@link MARINE_NAME_A_MODEL}; with models, the move {@link marineRemedy} names, then
+ * {@link MARINE_NO_WAVE_DATA}.
  *
  * Omitting `models` changes the request where it is offered: the gap fires only when
  * every sent model misses, so a call that reached the gap did not send its default. On
@@ -103,6 +105,9 @@ export function coverageGapRecovery(
   operation: OpenMeteoOperation,
   models?: readonly string[],
 ): string {
+  if (operation === 'air-quality') {
+    return 'The requested CAMS domain does not cover this coordinate — cams_europe covers Europe only. Set domains to "cams_global" for global coverage, or omit domains to let Open-Meteo choose automatically. Retrying returns the same response.';
+  }
   if (operation === 'marine') {
     const remedy = models?.length
       ? `${marineRemedy(models)} ${MARINE_NO_WAVE_DATA}`

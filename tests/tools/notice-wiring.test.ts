@@ -1024,3 +1024,142 @@ describe('daily boundaries and unresolvable zones of offset-suffixed timestamps 
     expect(daily[0]?.sunrise).toBe('2025-07-04T04:30-05:00');
   });
 });
+
+// --- forecast rows (#113), precipitation_hours (#117), isolated nulls (#118) ---
+
+describe('forecast rows, precipitation_hours masking, and isolated nulls (#113, #117, #118)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('openmeteo_get_historical: renders forecast-rows notice on both surfaces (#113)', async () => {
+    service.getHistorical.mockResolvedValue({
+      ...ENVELOPE,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      answeredAt: new Date('2026-12-15T05:41:00Z'),
+      daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max: [9.1, 12.0, 9.4],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '2026-12-13',
+      end_date: '2026-12-15',
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    const notice = noticeOf(result);
+    expect(notice).toContain(
+      'This archive response includes forecast data (Open-Meteo answered at 2026-12-15T05:41:00Z)',
+    );
+    expect(notice).toContain('daily row 2026-12-14');
+    expect(notice).toContain('daily row 2026-12-15');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('openmeteo_get_historical: masks era5_land precipitation_hours and emits the all-null notice on both surfaces (#117)', async () => {
+    service.getHistorical.mockResolvedValue({
+      ...ENVELOPE,
+      daily_units: { time: 'iso8601', precipitation_hours: 'h', precipitation_sum: 'mm' },
+      daily: {
+        time: ['2024-10-06', '2024-10-07'],
+        precipitation_hours: [0, 0],
+        precipitation_sum: [null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '2024-10-06',
+      end_date: '2024-10-07',
+      models: ['era5_land'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    const notice = noticeOf(result);
+    expect(notice).toContain('No daily data for precipitation_hours');
+    expect(notice).toContain('era5_land');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('openmeteo_get_historical: emits compact Isolated nulls notice for under-floor 1940-01-01 leading null (#118)', async () => {
+    const time = dates(121, '1940-01-01');
+    service.getHistorical.mockResolvedValue({
+      ...ENVELOPE,
+      daily_units: { time: 'iso8601', precipitation_sum: 'mm' },
+      daily: { time, precipitation_sum: time.map((_, row) => (row === 0 ? null : 1.1)) },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      start_date: '1940-01-01',
+      end_date: '1940-04-30',
+      models: ['era5'],
+      daily_variables: ['precipitation_sum'],
+    });
+
+    const notice = noticeOf(result);
+    expect(notice).toBe(
+      'Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+});
+
+// --- Previous Runs API routing and lead-column notices (#130) -----------------
+
+describe('Previous Runs routing and lead-column notices (#130)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('openmeteo_get_forecast: renders Previous Runs valid-time notice and lead all-null wording on both surfaces', async () => {
+    const time = ['2023-12-01T00:00', '2023-12-01T01:00'];
+    service.getForecast.mockResolvedValue({
+      ...ENVELOPE,
+      hourly_units: { time: 'iso8601', temperature_2m_previous_day7: '°C' },
+      hourly: { time, temperature_2m_previous_day7: [null, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...POINT,
+      start_date: '2023-12-01',
+      end_date: '2023-12-01',
+      timezone: 'GMT',
+      models: ['ecmwf_ifs025'],
+      hourly_variables: ['temperature_2m_previous_day7'],
+    });
+
+    const notice = noticeOf(result);
+    expect(notice).toContain('Previous Runs API');
+    expect(notice).toContain('valid time');
+    expect(notice).toContain('predicted N days earlier');
+    expect(notice).toContain('forecast horizon');
+    expect(notice).toContain('January 2024');
+    expect(notice).toContain('0–7');
+    expect(notice).not.toContain('this location');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('openmeteo_get_forecast: omits Previous Runs notice on standard forecast calls', async () => {
+    service.getForecast.mockResolvedValue({
+      ...ENVELOPE,
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time: ['2026-12-10T00:00'], temperature_2m: [11.1] },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...POINT,
+      timezone: 'GMT',
+      hourly_variables: ['temperature_2m'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { notice?: unknown }).notice).toBeUndefined();
+  });
+});

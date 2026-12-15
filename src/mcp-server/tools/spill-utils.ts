@@ -9,14 +9,18 @@
  * @module mcp-server/tools/spill-utils
  */
 
+import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   type CanvasInstance,
   type ColumnSchema,
+  type DataCanvas,
   inferSchemaFromRows,
   type RegisterTableResult,
   spillover,
 } from '@cyanheads/mcp-ts-core/canvas';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { TimeRecord, UnitsMap } from '@/services/open-meteo/types.js';
+import type { NoticeComposer } from './response-notice.js';
 
 /**
  * Ceiling for one complete inline surface, in characters.
@@ -31,10 +35,11 @@ import type { TimeRecord, UnitsMap } from '@/services/open-meteo/types.js';
  * alone. That is what keeps a response honest on `content[]` clients as well as
  * `structuredContent` ones.
  *
- * One documented exception, unchanged from the row-only budget this replaces: a
- * single record wider than the whole budget is still returned, because a response
- * carrying no data at all is worse than one that overshoots (see
- * {@link boundedPreview}).
+ * Two documented exceptions: a single record wider than the whole budget is still
+ * returned, because a response carrying no data at all is worse than one that overshoots
+ * (see {@link boundedPreview}); and unit maps are always returned whole, because DuckDB
+ * staged schemas carry SQL types only and never physical units — an extreme ensemble
+ * fan-out whose unit maps alone crowd the ceiling still spills and keeps every unit.
  */
 export const INLINE_CHARS = 80_000;
 
@@ -46,7 +51,7 @@ export const INLINE_CHARS = 80_000;
  * spill pointer or no-canvas line, section headings, and attribution footer.
  *
  * Sized against the widest of those: a climate response echoing seven model names,
- * plus a notice carrying the unit warning, a coverage gap, and the canvas pointer
+ * plus a notice carrying a coverage gap, preview-skip disclosure, and the canvas pointer
  * together, plus the longest of the two spill notices ({@link noCanvasNotice}).
  *
  * It covers only what the caller cannot make bigger. A `current` block scales with
@@ -56,19 +61,15 @@ export const INLINE_CHARS = 80_000;
 const RESPONSE_SCAFFOLD_CHARS = 3_500;
 
 /**
- * Rows a response is guaranteed regardless of how wide its unit maps are, and — by
- * the arithmetic below — the ceiling the unit maps themselves are held to.
+ * Minimum row budget a response receives regardless of how wide its unit maps are.
  *
- * Only the extreme fan-out shapes come near it: an ensemble request pairing dozens of
- * variables with a 51-member model publishes a unit entry per member per variable, so
- * the maps alone can outweigh the whole budget. Reserving this much for rows means the
- * maps are capped at `INLINE_CHARS - RESPONSE_SCAFFOLD_CHARS - MIN_ROW_CHARS`, and a
- * response that hits the cap says so rather than silently shipping a partial map.
+ * Only extreme fan-out shapes hit this floor — an ensemble request pairing dozens of
+ * variables with multi-model 51-member fan-outs publishes a unit entry per member per
+ * variable, so the maps alone can exceed the remaining ceiling. Flooring `rowBudget`
+ * here keeps {@link CANVAS_PREVIEW_CHARS} bounded at or below every response's
+ * `rowBudget` while leaving unit maps whole and unrecoverable physical units intact.
  */
 const MIN_ROW_CHARS = 8_000;
-
-/** Ceiling on the combined unit maps — the complement of {@link MIN_ROW_CHARS}. */
-const UNITS_CHARS = INLINE_CHARS - RESPONSE_SCAFFOLD_CHARS - MIN_ROW_CHARS;
 
 /**
  * Row budget for the preview a spilled response carries beside its canvas pointer, in the
@@ -111,21 +112,14 @@ function totalCost(records: readonly Record<string, unknown>[]): number {
 }
 
 /**
- * The unit maps a response can carry inline, the entries that cost it, and the
- * characters its preview rows have left.
+ * The unit maps a response carries inline and the characters its preview rows have left.
  *
  * @typeParam T - The unit-map tuple handed in, preserved position for position.
  */
 export interface InlineBudget<T> {
-  /**
-   * Entries dropped from the maps because they alone would have left no room for
-   * rows. `0` for every response that is not an extreme fan-out — the maps are
-   * returned untouched, and complete, whenever they fit.
-   */
-  readonly omittedUnits: number;
   /** Characters left for preview rows once the maps and the scaffold are accounted for. */
   readonly rowBudget: number;
-  /** The maps as they can be carried, in the order they were passed. */
+  /** The maps passed in, always returned whole and untouched, in the order passed. */
   readonly units: T;
 }
 
@@ -137,68 +131,28 @@ const unitsCost = (units: UnitsMap | undefined): number =>
  * Divide {@link INLINE_CHARS} between a response's fixed payload, its unit maps, and its
  * preview rows.
  *
- * Call it once per handler with every unit map the response will carry, and use the
- * maps it hands back rather than the ones passed in — they are the same objects
- * unless the cap fired. Both halves of the split have to happen together: a row
- * budget computed from untrimmed maps would promise room the maps then take, and
- * maps trimmed without recomputing the budget would give rows less than they can
- * have.
- *
- * The maps are kept whole whenever they fit, which is every realistic shape — a
- * trimmed map costs the caller the one cheap thing this server can tell them about a
- * staged column that `openmeteo_dataframe_describe` cannot, since units come from the
- * upstream envelope and are never written into the canvas schema. Only when they
- * would leave rows less than {@link MIN_ROW_CHARS} are entries dropped, and
- * {@link unitsTrimmedNotice} states the count and the levers that recover them.
+ * Unit maps are always returned whole: they come from the upstream envelope and are
+ * never written into the DuckDB canvas schema, so `openmeteo_dataframe_describe` reports
+ * a column's SQL type and not its physical unit. Dropping unit entries would lose
+ * unrecoverable metadata even when the full dataset is staged, while any fan-out wide
+ * enough to crowd the ceiling already spills on row 0 anyway. `rowBudget` floors at
+ * {@link MIN_ROW_CHARS} so normal shapes keep the exact remaining ceiling and extreme
+ * fan-outs still spill reliably.
  *
  * @param fixed - A payload the response carries whole, charged in full before anything
  * is divided: the `current` block on the forecast, marine, and air-quality tools, which is one
  * record wide enough to matter and has neither a preview to bound nor a canvas to spill
- * to. It comes out of the units cap as well as the row budget, so the rows keep their
- * {@link MIN_ROW_CHARS} floor. `undefined` on a response that carries none.
+ * to. `undefined` on a response that carries none.
  */
 export function inlineBudget<T extends readonly (UnitsMap | undefined)[]>(
   fixed: Record<string, unknown> | undefined,
   ...unitMaps: T
 ): InlineBudget<{ [K in keyof T]: UnitsMap | undefined }> {
   const fixedCost = fixed ? JSON.stringify(fixed).length : 0;
-  const unitsCap = UNITS_CHARS - fixedCost;
   const total = unitMaps.reduce<number>((chars, units) => chars + unitsCost(units), 0);
-  if (total <= unitsCap) {
-    return {
-      units: unitMaps as unknown as { [K in keyof T]: UnitsMap | undefined },
-      omittedUnits: 0,
-      rowBudget: INLINE_CHARS - RESPONSE_SCAFFOLD_CHARS - fixedCost - total,
-    };
-  }
-
-  /*
-   * Over the cap: fill up to it in the order upstream listed the columns, so the
-   * entries that survive are the ones whose columns lead the response, and count what
-   * that dropped. Six characters per entry cover the four quotes plus the `:` and `,`
-   * JSON spends on it.
-   */
-  let spent = 2; // the enclosing braces of the first map
-  let omitted = 0;
-  const trimmed = unitMaps.map((units): UnitsMap | undefined => {
-    if (!units) return undefined;
-    const kept: UnitsMap = {};
-    for (const [name, unit] of Object.entries(units)) {
-      const entry = name.length + unit.length + 6;
-      if (spent + entry > unitsCap) {
-        omitted += 1;
-        continue;
-      }
-      kept[name] = unit;
-      spent += entry;
-    }
-    return kept;
-  });
-
   return {
-    units: trimmed as { [K in keyof T]: UnitsMap | undefined },
-    omittedUnits: omitted,
-    rowBudget: MIN_ROW_CHARS,
+    units: unitMaps as unknown as { [K in keyof T]: UnitsMap | undefined },
+    rowBudget: Math.max(MIN_ROW_CHARS, INLINE_CHARS - RESPONSE_SCAFFOLD_CHARS - fixedCost - total),
   };
 }
 
@@ -424,13 +378,133 @@ export function canvasPointerNotice(rowCount: number, tableName: string, canvasI
   );
 }
 
-/** The same pointer for `format()`, so `content[]` names both tools too. */
-export function canvasPointerLine(canvasId: string, tableName: string): string {
+/**
+ * The same pointer for `format()`, so `content[]` names both tools too.
+ *
+ * Omits the `⚠️ Large result —` prefix when `truncated` is `false` (an inline-sized
+ * result staged explicitly via `stage: true` or `canvas_id`).
+ */
+export function canvasPointerLine(canvasId: string, tableName: string, truncated = true): string {
+  const lead = truncated
+    ? `⚠️ Large result — full data staged on canvas \`${canvasId}\`, table \`${tableName}\`.`
+    : `Full data staged on canvas \`${canvasId}\`, table \`${tableName}\`.`;
   return (
-    `⚠️ Large result — full data staged on canvas \`${canvasId}\`, table \`${tableName}\`. ` +
-    'Inspect columns with openmeteo_dataframe_describe, then query with SQL via ' +
+    `${lead} Inspect columns with openmeteo_dataframe_describe, then query with SQL via ` +
     'openmeteo_dataframe_query.'
   );
+}
+
+/**
+ * Per-cadence sentence for a truncated staged preview that skipped one or more leading
+ * all-null rows, or `undefined` when the first row carries data or all rows are null.
+ */
+function cadencePreviewSkipSentence(
+  cadence: 'hourly' | 'daily',
+  records: readonly TimeRecord[] | undefined,
+): string | undefined {
+  if (!records || records.length === 0) return undefined;
+  const skipped = records.findIndex(hasNonNullValue);
+  if (skipped <= 0) return undefined;
+  const firstTime = String(records[skipped]?.time ?? '');
+  const skippedText =
+    skipped === 1 ? '1 row before it is null and is' : `${skipped} rows before it are null and are`;
+  return `The ${cadence} preview starts at ${firstTime}, the first row with data; the ${skippedText} on the canvas.`;
+}
+
+/**
+ * Disclosure for a **truncated** staged preview (`truncated: true`) when
+ * {@link boundedPreview} / {@link boundedPreviewByCadence} skipped one or more leading
+ * all-null rows. Emits one sentence per affected cadence (hourly then daily), or
+ * `undefined` when every requested cadence either opens with data or is all-null.
+ *
+ * Call ONLY on the truncated canvas-staged branch — never on an inline-staged response
+ * (`truncated: false`, where all rows are returned whole) and never on the canvas-less
+ * branch (where {@link noCanvasNotice} already covers preview selection and there is no
+ * canvas).
+ */
+export function stagedPreviewSkipNotice(cadences: {
+  readonly daily?: readonly TimeRecord[] | undefined;
+  readonly hourly?: readonly TimeRecord[] | undefined;
+}): string | undefined {
+  const parts = [
+    cadencePreviewSkipSentence('hourly', cadences.hourly),
+    cadencePreviewSkipSentence('daily', cadences.daily),
+  ].filter((part) => part !== undefined);
+  return parts.length > 0 ? parts.join(' ') : undefined;
+}
+
+/** Handle returned when an inline-sized response is explicitly staged on a DataCanvas. */
+export interface InlineStagedHandle {
+  readonly canvasId: string;
+  readonly rowCount: number;
+  readonly tableName: string;
+}
+
+/**
+ * Stage an inline-sized record set on a DataCanvas when the caller explicitly requested
+ * it (`stage: true` or a supplied `canvas_id`), returning the staged handle and adding
+ * the appropriate notice. Returns `undefined` without touching the canvas when neither
+ * `stage` nor `canvasId` was requested.
+ *
+ * On inline explicit staging, three non-fatal conditions return `undefined` with a
+ * notice so the caller still receives all inline rows (`truncated: false`):
+ *   - `records` is empty (e.g. a `current_variables`-only call — never calls `acquire`
+ *     or `stageSpill`, which would throw on an empty schema);
+ *   - DataCanvas is disabled (`CANVAS_PROVIDER_TYPE=none`, `canvas === undefined`);
+ *   - An explicit `canvasId` is unknown or expired (`McpError` with
+ *     `JsonRpcErrorCode.NotFound`), even when `stage: true` was also set — non-NotFound
+ *     errors (cancellation, capacity, DB failures) propagate untouched.
+ */
+export async function stageInlineIfRequested(options: {
+  readonly cadenceLabel?: string;
+  readonly canvas: DataCanvas | undefined;
+  readonly canvasId: string | undefined;
+  readonly ctx: Context;
+  readonly notice: NoticeComposer;
+  readonly records: readonly TimeRecord[];
+  readonly stage: boolean;
+}): Promise<InlineStagedHandle | undefined> {
+  if (!options.stage && options.canvasId === undefined) return undefined;
+
+  if (options.records.length === 0) {
+    const label = options.cadenceLabel ?? 'hourly or daily';
+    options.notice.add(
+      `Nothing was staged on the canvas because this response has no ${label} rows.`,
+    );
+    return undefined;
+  }
+
+  if (!options.canvas) {
+    options.notice.add(
+      'Nothing was staged because DataCanvas is disabled on this server (CANVAS_PROVIDER_TYPE=none). All rows are returned inline; set CANVAS_PROVIDER_TYPE=duckdb and restart to enable DataCanvas.',
+    );
+    return undefined;
+  }
+
+  let instance: CanvasInstance;
+  try {
+    instance = await options.canvas.acquire(options.canvasId, options.ctx);
+  } catch (err) {
+    if (
+      options.canvasId !== undefined &&
+      err instanceof McpError &&
+      err.code === JsonRpcErrorCode.NotFound
+    ) {
+      options.notice.add(
+        `Canvas "${options.canvasId}" was not found or has expired (24 h sliding TTL), so nothing was staged; all rows are returned inline. Re-run with stage: true and without canvas_id to stage on a fresh canvas.`,
+      );
+      return undefined;
+    }
+    throw err;
+  }
+
+  const handle = await stageSpill(instance, options.records, options.ctx.signal);
+  options.notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+  return {
+    canvasId: instance.canvasId,
+    tableName: handle.tableName,
+    rowCount: handle.rowCount,
+  };
 }
 
 /**
@@ -462,27 +536,6 @@ export function noCanvasLine(narrowing: string): string {
   return (
     '⚠️ Large result — bounded preview only; no canvas_id (DataCanvas disabled). ' +
     `Narrow the request to see the rest: ${narrowing}.`
-  );
-}
-
-/**
- * Notice for the unit entries {@link inlineBudget} had to drop, or `undefined` when it
- * kept them all — which is every response short of an extreme column fan-out.
- *
- * Units are not recoverable from the canvas: they come from the upstream envelope and
- * are never written into the staged schema, so `openmeteo_dataframe_describe` reports a
- * column's DuckDB type and not its physical unit. Narrowing the request is the way
- * back to a complete map, so the message names the levers that do it.
- *
- * @param narrowing - The tool's own inputs that shrink the column set, e.g.
- * `'fewer hourly_variables, or a models value with fewer members'`.
- */
-export function unitsTrimmedNotice(omitted: number, narrowing: string): string | undefined {
-  if (omitted === 0) return undefined;
-  return (
-    `${omitted} unit entries were omitted to keep this response within its inline size ceiling — ` +
-    'the units map is incomplete. Units are not staged on the canvas, so re-run with a ' +
-    `narrower column set to see them all: ${narrowing}.`
   );
 }
 

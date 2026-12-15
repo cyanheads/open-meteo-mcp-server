@@ -34,6 +34,8 @@ export interface StdioServer {
   /** Kills the server by its PID and removes its working directory. */
   close(): Promise<void>;
   request(method: string, params: unknown): Promise<JsonRpcResponse>;
+  /** Everything the child process has written to stderr so far. */
+  stderrText(): string;
 }
 
 /**
@@ -108,5 +110,5 @@ export async function bootStdioServer(
     throw error;
   }
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-  return { close, request };
+  return { close, request, stderrText: () => stderr.join('') };
 }

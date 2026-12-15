@@ -10,7 +10,7 @@
  */
 
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   openmeteoGetAirQualityTool,
   openmeteoGetClimateTool,
@@ -20,8 +20,9 @@ import {
   openmeteoGetHistoricalTool,
   openmeteoGetMarineTool,
 } from '@/mcp-server/tools/definitions/index.js';
+import { firstText } from '../helpers/content.js';
 import { upstream } from '../helpers/upstream-spy.js';
-import { wireError } from '../helpers/wire-error.js';
+import { type WireError, wireError } from '../helpers/wire-error.js';
 
 vi.mock('@/services/canvas-accessor.js', () => ({ getCanvas: () => undefined }));
 vi.mock('@/services/open-meteo/open-meteo-service.js', () => import('../helpers/upstream-spy.js'));
@@ -451,13 +452,175 @@ describe('a comma inside a list element', () => {
     },
   );
 
-  it.each(MODEL_FIELDS)(
-    '$tool.name reads models [" , "] as omitted',
-    async ({ tool, rest, omitted }) => {
-      await callTool(tool, { ...rest, models: [' , '] });
+  const DELIMITER_ONLY_MODELS: unknown[] = [[',,,'], ',,,', [' , '], ' , ', [' ', ',']];
+
+  it.each(
+    MODEL_FIELDS.flatMap(({ tool, rest }) =>
+      DELIMITER_ONLY_MODELS.map((models) => ({ name: tool.name, tool, rest, models })),
+    ),
+  )(
+    '$name rejects delimiter-only models $models as invalid_variable before any request (#119)',
+    async ({ tool, rest, models }) => {
+      const result = await callTool(tool, { ...rest, models });
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as { error: WireError };
+      expect(error.data?.reason).toBe('invalid_variable');
+      expect(error.message).toContain('models');
+      expect(error.message).toContain('omit models');
+      expect(error.data?.recovery?.hint).toContain('models');
+      expect(error.data?.recovery?.hint).toContain('omit models');
+      expect(firstText(result.content)).toContain('models');
+      expect(firstText(result.content)).toContain('omit models');
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(
+    MODEL_FIELDS.flatMap(({ tool, rest, omitted }) =>
+      [[], '', [''], [' '], ' '].map((models) => ({
+        name: tool.name,
+        tool,
+        rest,
+        omitted,
+        models,
+      })),
+    ),
+  )(
+    '$name still reads blank or empty models $models as omitted (#119)',
+    async ({ tool, rest, omitted, models }) => {
+      await callTool(tool, { ...rest, models });
 
       expect(upstream).toHaveBeenCalledTimes(1);
       expect(sentParams().models).toEqual(omitted);
+    },
+  );
+
+  it.each([
+    { label: 'array with trailing comma', models: ['era5', ','] },
+    { label: 'string with trailing comma', models: 'era5,' },
+    { label: 'array with leading comma entry', models: [' , ', 'era5'] },
+  ])(
+    'openmeteo_get_historical still accepts mixed real + comma models ($label) (#119)',
+    async ({ models }) => {
+      await callTool(openmeteoGetHistoricalTool, {
+        ...HISTORICAL,
+        daily_variables: ['temperature_2m_max'],
+        models,
+      });
+
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(sentParams().models).toEqual(['era5']);
+    },
+  );
+
+  const SECONDARY_DELIMITER_ONLY: {
+    tool: AnyTool;
+    rest: Record<string, unknown>;
+    sentKey: string;
+    canonical: string;
+    value: unknown;
+  }[] = [
+    {
+      tool: openmeteoGetForecastTool,
+      rest: { ...SEATTLE, daily_variables: ['temperature_2m_max'] },
+      sentKey: 'hourly_variables',
+      canonical: 'hourly_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetForecastTool,
+      rest: { ...SEATTLE, daily_variables: ['temperature_2m_max'] },
+      sentKey: 'hourly',
+      canonical: 'hourly_variables',
+      value: ',',
+    },
+    {
+      tool: openmeteoGetForecastTool,
+      rest: { ...SEATTLE, hourly_variables: ['temperature_2m'] },
+      sentKey: 'current_variables',
+      canonical: 'current_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetForecastTool,
+      rest: { ...SEATTLE, hourly_variables: ['temperature_2m'] },
+      sentKey: 'daily_variables',
+      canonical: 'daily_variables',
+      value: ' , ',
+    },
+    {
+      tool: openmeteoGetHistoricalTool,
+      rest: { ...HISTORICAL, daily_variables: ['temperature_2m_max'] },
+      sentKey: 'hourly_variables',
+      canonical: 'hourly_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetHistoricalTool,
+      rest: { ...HISTORICAL, hourly_variables: ['temperature_2m'] },
+      sentKey: 'daily',
+      canonical: 'daily_variables',
+      value: ',,,',
+    },
+    {
+      tool: openmeteoGetMarineTool,
+      rest: { ...SEATTLE, daily_variables: ['wave_height_max'] },
+      sentKey: 'hourly_variables',
+      canonical: 'hourly_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetMarineTool,
+      rest: { ...SEATTLE, hourly_variables: ['wave_height'] },
+      sentKey: 'current_variables',
+      canonical: 'current_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetAirQualityTool,
+      rest: { ...SEATTLE, current_variables: ['pm2_5'] },
+      sentKey: 'hourly_variables',
+      canonical: 'hourly_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetAirQualityTool,
+      rest: { ...SEATTLE, hourly_variables: ['pm2_5'] },
+      sentKey: 'current',
+      canonical: 'current_variables',
+      value: ',',
+    },
+    {
+      tool: openmeteoGetEnsembleTool,
+      rest: { ...SEATTLE, daily_variables: ['temperature_2m_max'] },
+      sentKey: 'hourly_variables',
+      canonical: 'hourly_variables',
+      value: [','],
+    },
+    {
+      tool: openmeteoGetEnsembleTool,
+      rest: { ...SEATTLE, hourly_variables: ['temperature_2m'] },
+      sentKey: 'daily_variables',
+      canonical: 'daily_variables',
+      value: [' ', ','],
+    },
+  ];
+
+  it.each(SECONDARY_DELIMITER_ONLY)(
+    '$tool.name rejects delimiter-only $sentKey beside a valid cadence as invalid_variable naming $canonical (#119)',
+    async ({ tool, rest, sentKey, canonical, value }) => {
+      const result = await callTool(tool, { ...rest, [sentKey]: value });
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as { error: WireError };
+      expect(error.data?.reason).toBe('invalid_variable');
+      expect(error.message).toContain(canonical);
+      expect(error.message).toContain(`omit ${canonical}`);
+      expect(error.data?.recovery?.hint).toContain(canonical);
+      expect(error.data?.recovery?.hint).toContain(`omit ${canonical}`);
+      expect(firstText(result.content)).toContain(canonical);
+      expect(upstream).not.toHaveBeenCalled();
     },
   );
 
@@ -613,6 +776,52 @@ describe('a comma inside a list element', () => {
   /** `count` distinct names, `name_0` … `name_{count-1}`. */
   const names = (count: number): string[] => Array.from({ length: count }, (_, i) => `name_${i}`);
 
+  it('returns the same 24 rows for 51 hourly variables as an array, comma string, and single joined element (#127)', async () => {
+    const vars = names(51);
+    const time = Array.from(
+      { length: 24 },
+      (_, h) => `2026-12-14T${String(h).padStart(2, '0')}:00`,
+    );
+    const response = {
+      latitude: 47.621212,
+      longitude: -122.33495,
+      elevation: 72,
+      generationtime_ms: 2.6,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      utc_offset_seconds: -28800,
+      hourly_units: { time: 'iso8601', ...Object.fromEntries(vars.map((v) => [v, '°C'])) },
+      hourly: {
+        time,
+        ...Object.fromEntries(vars.map((v, idx) => [v, time.map((_, h) => idx + h)])),
+      },
+    };
+
+    const viaArray = await answered(
+      openmeteoGetForecastTool,
+      { ...SEATTLE, forecast_days: 1, hourly_variables: vars },
+      response,
+    );
+    const viaString = await answered(
+      openmeteoGetForecastTool,
+      { ...SEATTLE, forecast_days: 1, hourly_variables: vars.join(',') },
+      response,
+    );
+    const viaSingleElement = await answered(
+      openmeteoGetForecastTool,
+      { ...SEATTLE, forecast_days: 1, hourly_variables: [vars.join(',')] },
+      response,
+    );
+
+    expect(viaArray.result.isError).toBeFalsy();
+    expect(viaArray.sent[0]?.[2]).toMatchObject({ hourly: vars });
+    expect((viaArray.result.structuredContent as { record_count: number }).record_count).toBe(24);
+    expect(viaString.sent).toEqual(viaArray.sent);
+    expect(viaString.result).toEqual(viaArray.result);
+    expect(viaSingleElement.sent).toEqual(viaArray.sent);
+    expect(viaSingleElement.result).toEqual(viaArray.result);
+  });
+
   it.each([
     {
       tool: openmeteoGetForecastTool,
@@ -629,58 +838,100 @@ describe('a comma inside a list element', () => {
       count: 7,
     },
   ])(
-    '$tool.name counts elements against the $field cap, so one element joining $count names sends them all',
+    '$tool.name sends all $count names as an array, comma string, and single joined element by default (#127)',
     async ({ tool, args, field, key, count }) => {
-      await callTool(tool, { ...args, [field]: [names(count).join(',')] });
+      for (const value of [names(count), names(count).join(','), [names(count).join(',')]]) {
+        upstream.mockReset();
+        await callTool(tool, { ...args, [field]: value });
 
-      expect(upstream).toHaveBeenCalledTimes(1);
-      expect(sentParams()[key]).toEqual(names(count));
+        expect(upstream).toHaveBeenCalledTimes(1);
+        expect(sentParams()[key]).toEqual(names(count));
+      }
     },
   );
 });
 
-describe('advertised input schemas', () => {
+describe('advertised input schemas (#127)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   /**
-   * Every wrapped list field and its item cap, as each tool advertised it before the split;
-   * no cap on the ensemble's models, whose comma string had none (#110).
+   * Every wrapped list field and its legacy item cap (enforced/advertised only when
+   * OPENMETEO_CLAMP_LIMITS=false); no cap on ensemble models in either mode (#110).
    */
-  const WRAPPED: { tool: AnyTool; field: string; maxItems?: number }[] = [
-    { tool: openmeteoGetForecastTool, field: 'current_variables', maxItems: 50 },
-    { tool: openmeteoGetForecastTool, field: 'hourly_variables', maxItems: 50 },
-    { tool: openmeteoGetForecastTool, field: 'daily_variables', maxItems: 50 },
-    { tool: openmeteoGetForecastTool, field: 'models', maxItems: 57 },
-    { tool: openmeteoGetHistoricalTool, field: 'hourly_variables', maxItems: 50 },
-    { tool: openmeteoGetHistoricalTool, field: 'daily_variables', maxItems: 50 },
-    { tool: openmeteoGetHistoricalTool, field: 'models', maxItems: 8 },
-    { tool: openmeteoGetMarineTool, field: 'current_variables', maxItems: 50 },
-    { tool: openmeteoGetMarineTool, field: 'hourly_variables', maxItems: 50 },
-    { tool: openmeteoGetMarineTool, field: 'daily_variables', maxItems: 50 },
-    { tool: openmeteoGetMarineTool, field: 'models', maxItems: 10 },
-    { tool: openmeteoGetAirQualityTool, field: 'current_variables', maxItems: 50 },
-    { tool: openmeteoGetAirQualityTool, field: 'hourly_variables', maxItems: 50 },
-    { tool: openmeteoGetEnsembleTool, field: 'hourly_variables', maxItems: 50 },
-    { tool: openmeteoGetEnsembleTool, field: 'daily_variables', maxItems: 50 },
-    { tool: openmeteoGetEnsembleTool, field: 'models' },
-    { tool: openmeteoGetFloodTool, field: 'daily_variables', maxItems: 20 },
-    { tool: openmeteoGetFloodTool, field: 'models', maxItems: 6 },
-    { tool: openmeteoGetClimateTool, field: 'daily_variables', maxItems: 50 },
-    { tool: openmeteoGetClimateTool, field: 'models', maxItems: 7 },
+  const WRAPPED: {
+    toolExport:
+      | 'openmeteoGetForecastTool'
+      | 'openmeteoGetHistoricalTool'
+      | 'openmeteoGetMarineTool'
+      | 'openmeteoGetAirQualityTool'
+      | 'openmeteoGetEnsembleTool'
+      | 'openmeteoGetFloodTool'
+      | 'openmeteoGetClimateTool';
+    field: string;
+    legacyMaxItems?: number;
+  }[] = [
+    { toolExport: 'openmeteoGetForecastTool', field: 'current_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetForecastTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetForecastTool', field: 'daily_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetForecastTool', field: 'models', legacyMaxItems: 57 },
+    { toolExport: 'openmeteoGetHistoricalTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetHistoricalTool', field: 'daily_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetHistoricalTool', field: 'models', legacyMaxItems: 8 },
+    { toolExport: 'openmeteoGetMarineTool', field: 'current_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetMarineTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetMarineTool', field: 'daily_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetMarineTool', field: 'models', legacyMaxItems: 10 },
+    { toolExport: 'openmeteoGetAirQualityTool', field: 'current_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetAirQualityTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetEnsembleTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetEnsembleTool', field: 'daily_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetEnsembleTool', field: 'models' },
+    { toolExport: 'openmeteoGetFloodTool', field: 'daily_variables', legacyMaxItems: 20 },
+    { toolExport: 'openmeteoGetFloodTool', field: 'models', legacyMaxItems: 6 },
+    { toolExport: 'openmeteoGetClimateTool', field: 'daily_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetClimateTool', field: 'models', legacyMaxItems: 7 },
   ];
 
-  it.each(WRAPPED)(
-    '$tool.name advertises $field as an optional string array of at most $maxItems',
-    ({ tool, field, maxItems }) => {
+  async function loadTools(clampLimits: string | undefined) {
+    vi.resetModules();
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', clampLimits);
+    return await import('@/mcp-server/tools/definitions/index.js');
+  }
+
+  it('omits maxItems on all 20 wrapped list fields by default', async () => {
+    const tools = await loadTools(undefined);
+    for (const { toolExport, field } of WRAPPED) {
+      const tool = tools[toolExport];
       const advertised = tool.input['~standard'].jsonSchema.input({
         target: 'draft-2020-12',
       }) as { properties: Record<string, unknown>; required?: string[] };
 
-      expect(advertised.properties[field]).toStrictEqual({
+      expect(advertised.properties[field], `${tool.name}.${field}`).toStrictEqual({
         description: expect.any(String),
-        ...(maxItems !== undefined && { maxItems }),
         type: 'array',
         items: { type: 'string' },
       });
       expect(advertised.required ?? []).not.toContain(field);
-    },
-  );
+    }
+  });
+
+  it('emits legacy maxItems on the 19 capped fields (ensemble models still uncapped) when OPENMETEO_CLAMP_LIMITS=false', async () => {
+    const tools = await loadTools('false');
+    for (const { toolExport, field, legacyMaxItems } of WRAPPED) {
+      const tool = tools[toolExport];
+      const advertised = tool.input['~standard'].jsonSchema.input({
+        target: 'draft-2020-12',
+      }) as { properties: Record<string, unknown>; required?: string[] };
+
+      expect(advertised.properties[field], `${tool.name}.${field}`).toStrictEqual({
+        description: expect.any(String),
+        ...(legacyMaxItems !== undefined && { maxItems: legacyMaxItems }),
+        type: 'array',
+        items: { type: 'string' },
+      });
+      expect(advertised.required ?? []).not.toContain(field);
+    }
+  });
 });

@@ -7,8 +7,11 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  dailyDateShiftNotice,
   frameInvalidTimezoneMessage,
   isInvalidTimezoneReason,
+  resolveTimezoneInput,
+  whitespaceTimezoneMessage,
 } from '@/mcp-server/tools/timezone-input.js';
 import { cpuMicrosPerCall } from '../helpers/cpu-time.js';
 
@@ -74,6 +77,70 @@ describe('frameInvalidTimezoneMessage', () => {
       'Open-Meteo rejected the requested timezone. Use "auto" or an exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin").',
     );
   });
+
+  it('names the tool default ("GMT") when passed for daily-only tools (#115)', () => {
+    expect(frameInvalidTimezoneMessage(UNKNOWN_ZONE, 'GMT')).toBe(
+      'Open-Meteo rejected the requested timezone. Use "GMT" or an exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin"). (Upstream: Invalid timezone)',
+    );
+    expect(frameInvalidTimezoneMessage(ZONE_LIST, 'GMT')).toBe(
+      `Open-Meteo rejected the requested timezone: the comma made it a list of zones, one per coordinate, and this call has one coordinate. Use "GMT" or one exact IANA time-zone name (e.g. "America/Los_Angeles", "Europe/Berlin"). (Upstream: ${ZONE_LIST})`,
+    );
+    expect(frameInvalidTimezoneMessage(UNKNOWN_ZONE, 'GMT')).not.toContain('"auto"');
+  });
+});
+
+describe('dailyDateShiftNotice (#115)', () => {
+  it.each([
+    ['whole-hour positive offset', 3600, 'Europe/Paris', 'UTC+01:00'],
+    ['sub-hour positive offset', 20700, 'Asia/Kathmandu', 'UTC+05:45'],
+    ['POSIX-inverted positive offset', 3600, 'Etc/GMT-1', 'UTC+01:00'],
+  ])('warns on %s (%d, %s)', (_label, offsetSeconds, timezone, formattedOffset) => {
+    const notice = dailyDateShiftNotice(offsetSeconds, timezone);
+    expect(notice).toBeDefined();
+    expect(notice).toContain(timezone);
+    expect(notice).toContain(formattedOffset);
+    expect(notice).toContain('one day after its model date');
+    expect(notice).toContain('timezone: "GMT"');
+  });
+
+  it.each([
+    ['GMT (0)', 0, 'GMT'],
+    ['negative whole-hour offset', -28800, 'America/Los_Angeles'],
+    ['POSIX-inverted negative offset', -3600, 'Etc/GMT+1'],
+    ['absent offset', undefined, 'GMT'],
+  ])('returns undefined for %s', (_label, offsetSeconds, timezone) => {
+    expect(dailyDateShiftNotice(offsetSeconds, timezone)).toBeUndefined();
+  });
+});
+
+describe('resolveTimezoneInput (#131)', () => {
+  it('maps an empty string to the tool default timezone', () => {
+    expect(resolveTimezoneInput('', 'auto')).toEqual({ ok: true, timezone: 'auto' });
+    expect(resolveTimezoneInput('', 'GMT')).toEqual({ ok: true, timezone: 'GMT' });
+  });
+
+  it.each([' ', '   ', '\t', '\n'])(
+    'rejects whitespace-only timezone %j and names the tool default',
+    (value) => {
+      expect(resolveTimezoneInput(value, 'auto')).toEqual({
+        ok: false,
+        message: whitespaceTimezoneMessage('auto'),
+      });
+      expect(resolveTimezoneInput(value, 'GMT')).toEqual({
+        ok: false,
+        message: whitespaceTimezoneMessage('GMT'),
+      });
+      expect(whitespaceTimezoneMessage('GMT')).toContain('"GMT"');
+      expect(whitespaceTimezoneMessage('GMT')).not.toContain('"auto"');
+    },
+  );
+
+  it.each(['auto', 'GMT', 'America/Los_Angeles', 'Europe/Berlin', 'Mars/Olympus'])(
+    'passes non-empty non-whitespace timezone %j through unchanged',
+    (value) => {
+      expect(resolveTimezoneInput(value, 'auto')).toEqual({ ok: true, timezone: value });
+    },
+  );
 });
 
 describe('timezone framing running time', () => {

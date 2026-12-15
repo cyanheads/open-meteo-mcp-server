@@ -229,9 +229,8 @@ describe('openmeteoGetEnsembleTool', () => {
     { models: 'ncep_gefs05', echoed: 'ncep_gefs05' },
     { models: ' ', echoed: 'ecmwf_ifs025_ensemble' },
     { models: '', echoed: 'ecmwf_ifs025_ensemble' },
-    // A blank segment drops, a lone comma reads as omitted, and a repeat is one model (#98).
+    // A blank segment drops, and a repeat is one model (#98); delimiter-only models reject (#119).
     { models: 'ecmwf_ifs025_ensemble,', echoed: 'ecmwf_ifs025_ensemble' },
-    { models: ' , ', echoed: 'ecmwf_ifs025_ensemble' },
     { models: 'ncep_gefs025, ncep_gefs025', echoed: 'ncep_gefs025' },
   ])('sends and echoes models "$models" as $echoed (#62, #73)', async ({ models, echoed }) => {
     mockGetEnsemble.mockResolvedValue(MOCK_RESPONSE);
@@ -249,6 +248,24 @@ describe('openmeteoGetEnsembleTool', () => {
     expect(openmeteoGetEnsembleTool.output.parse(result).model).toBe(echoed);
     const text = firstText(openmeteoGetEnsembleTool.format!(result));
     expect(text).toContain(`**Model:** ${echoed}`);
+  });
+
+  it('rejects delimiter-only models " , " as invalid_variable before the network call (#119)', async () => {
+    const input = openmeteoGetEnsembleTool.input.parse({
+      latitude: 47.6,
+      longitude: -122.3,
+      hourly_variables: ['temperature_2m'],
+      models: ' , ',
+    });
+    await expect(wireError(openmeteoGetEnsembleTool, input)).resolves.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: expect.stringContaining('omit models'),
+      data: {
+        reason: 'invalid_variable',
+        recovery: { hint: expect.stringContaining('omit models') },
+      },
+    });
+    expect(mockGetEnsemble).not.toHaveBeenCalled();
   });
 
   it('never calls the Ensemble API without a model, and reports the default on both surfaces (#73)', async () => {
@@ -516,28 +533,55 @@ describe('openmeteoGetEnsembleTool', () => {
     expect(getEnrichment(ctx).notice).toBeUndefined();
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #131) --------------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetEnsembleTool.input.parse({
+  it('treats an empty timezone as the tool default ("auto") (#131)', async () => {
+    mockGetEnsemble.mockResolvedValue(MOCK_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetEnsembleTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetEnsembleTool.errors });
+    const withEmpty = openmeteoGetEnsembleTool.input.parse({
       latitude: 47.6,
       longitude: -122.3,
       hourly_variables: ['temperature_2m'],
       models: 'ecmwf_ifs025',
       timezone: '',
     });
-    await expect(wireError(openmeteoGetEnsembleTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetEnsembleTool.input.parse({
+      latitude: 47.6,
+      longitude: -122.3,
+      hourly_variables: ['temperature_2m'],
+      models: 'ecmwf_ifs025',
     });
-    expect(mockGetEnsemble).not.toHaveBeenCalled();
+    await openmeteoGetEnsembleTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetEnsembleTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetEnsemble).toHaveBeenCalledTimes(2);
+    expect(mockGetEnsemble.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetEnsemble.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetEnsemble.mock.calls[0]?.[2]).toMatchObject({ timezone: 'auto' });
   });
+
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call (#38, #131)',
+    async (timezone) => {
+      const input = openmeteoGetEnsembleTool.input.parse({
+        latitude: 47.6,
+        longitude: -122.3,
+        hourly_variables: ['temperature_2m'],
+        models: 'ecmwf_ifs025',
+        timezone,
+      });
+      await expect(wireError(openmeteoGetEnsembleTool, input)).resolves.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('IANA') },
+        },
+      });
+      expect(mockGetEnsemble).not.toHaveBeenCalled();
+    },
+  );
 
   it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
@@ -987,8 +1031,14 @@ describe('openmeteoGetEnsembleTool', () => {
     const text = firstText(openmeteoGetEnsembleTool.format!(result));
     // #13: heading references the staged total (624), not the preview length.
     expect(text).toContain(`of ${total} total`);
-    // #14: discloses that omitted preview rows may be null past-day rows.
-    expect(text).toContain('past_days');
+    // #132: leading-null skip disclosure lives in the composed notice (both surfaces),
+    // not in a static format()-only past_days disclaimer.
+    const firstShownTime = String(result.hourly![0]?.time);
+    const notice = String(getEnrichment(ctx).notice);
+    expect(notice).toContain(
+      `The hourly preview starts at ${firstShownTime}, the first row with data; the ${nullLead} rows before it are null and are on the canvas.`,
+    );
+    expect(text).not.toContain('Preview favors rows with data');
     // Shown preview rows carry real values, not nulls.
     expect(text).not.toContain('temperature_2m_member01: null');
   });
@@ -1746,8 +1796,9 @@ describe('openmeteoGetEnsembleTool', () => {
     );
   });
 
-  it('names the smaller models in the units-trimmed notice too (#74)', async () => {
-    // 50 variables × 51 members: a unit map big enough to crowd the rows below their floor.
+  it('keeps the full unit map whole on an extreme member fan-out with no omitted-units notice (#121)', async () => {
+    // 50 variables × 51 members: a unit map well past 68,500 chars; physical units are
+    // not stored in DuckDB, so every entry must survive without a trimming notice.
     const variables = Array.from({ length: 50 }, (_, i) => `variable_number_${i}`);
     const columns = variables.flatMap((v) =>
       Array.from({ length: 51 }, (_, m) => `${v}_member${String(m + 1).padStart(2, '0')}`),
@@ -1759,7 +1810,7 @@ describe('openmeteoGetEnsembleTool', () => {
     });
 
     const ctx = createMockContext({ errors: openmeteoGetEnsembleTool.errors });
-    await openmeteoGetEnsembleTool.handler(
+    const result = await openmeteoGetEnsembleTool.handler(
       openmeteoGetEnsembleTool.input.parse({
         latitude: 47.6,
         longitude: -122.3,
@@ -1769,11 +1820,9 @@ describe('openmeteoGetEnsembleTool', () => {
       ctx,
     );
 
-    const notice = String(getEnrichment(ctx).notice);
-    expect(notice).toContain('unit entries were omitted');
-    expect(notice).toContain(
-      'fewer hourly_variables / daily_variables, or a models value with fewer members (icon_seamless_eps has 40, bom_access_global_ensemble 18).',
-    );
+    expect(Object.keys(result.hourly_units ?? {})).toHaveLength(columns.length + 1);
+    expect(result.hourly_units?.[columns[columns.length - 1]!]).toBe('°C');
+    expect(String(getEnrichment(ctx).notice ?? '')).not.toContain('unit entries were omitted');
   });
 
   // --- several models in one models value (#98) --------------------------------
@@ -2360,14 +2409,34 @@ describe('openmeteoGetEnsembleTool models as an array (#110)', () => {
     expect((viaArray.result.structuredContent as { model: string }).model).toBe(row.sent.join(','));
   });
 
-  it.each([[[]], [''], [' , '], [[' ', ',']]])(
-    'reads models %j as omitted and sends the default model',
+  it.each([[[]], [''], [' '], [['']], [[' ']]])(
+    'reads blank or empty models %j as omitted and sends the default model',
     async (models) => {
       const { sent, result } = await call(models);
 
       expect(result.isError).toBeFalsy();
       expect(sent[0]?.[2]).toMatchObject({ models: ['ecmwf_ifs025_ensemble'] });
       expect((result.structuredContent as { model: string }).model).toBe('ecmwf_ifs025_ensemble');
+    },
+  );
+
+  it.each([[' , '], [[' ', ',']]])(
+    'rejects delimiter-only models %j as invalid_variable before any request (#119)',
+    async (models) => {
+      const { sent, result } = await call(models);
+
+      expect(result.isError).toBe(true);
+      expect(sent).toHaveLength(0);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining('omit models'),
+          data: {
+            reason: 'invalid_variable',
+            recovery: { hint: expect.stringContaining('omit models') },
+          },
+        },
+      });
     },
   );
 
@@ -2708,4 +2777,187 @@ describe('openmeteoGetEnsembleTool times and utc_offset_seconds (#109)', () => {
       expect(staged.at(-1)).toBe('2027-01-02T23:00-08:00');
     },
   );
+});
+
+describe('openmeteoGetEnsembleTool precipitation_hours masking (#117)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  it('masks control and member columns per model, strips added precipitation_sum, and keeps member counts and staged rows clean', async () => {
+    // Live capture slice: req15-ensemble-multi-model.json (ncep_gefs025 + ecmwf_ifs025_ensemble).
+    const time = ['2026-12-23', '2026-12-24', '2026-12-25', '2026-12-26', '2026-12-29'];
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 2.1,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72,
+      daily_units: {
+        time: 'iso8601',
+        precipitation_hours_ncep_gefs025: 'h',
+        precipitation_hours_member01_ncep_gefs025: 'h',
+        precipitation_sum_ncep_gefs025: 'mm',
+        precipitation_sum_member01_ncep_gefs025: 'mm',
+        precipitation_hours_ecmwf_ifs025_ensemble: 'h',
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: 'h',
+        precipitation_sum_ecmwf_ifs025_ensemble: 'mm',
+        precipitation_sum_member01_ecmwf_ifs025_ensemble: 'mm',
+      },
+      daily: {
+        time,
+        precipitation_hours_ncep_gefs025: [0, 3, 3, 0, 0],
+        precipitation_hours_member01_ncep_gefs025: [24, 21, 3, 0, 0],
+        precipitation_sum_ncep_gefs025: [0, 0.4, null, null, null],
+        precipitation_sum_member01_ncep_gefs025: [5.0, 21.5, null, null, null],
+        precipitation_hours_ecmwf_ifs025_ensemble: [0, 21, 24, 3, 0],
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: [0, 0, 0, 12, 0],
+        precipitation_sum_ecmwf_ifs025_ensemble: [0, 19.1, 17.4, 1.9, null],
+        precipitation_sum_member01_ecmwf_ifs025_ensemble: [0, 0, 0, 8.0, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      timezone: 'GMT',
+      forecast_days: 16,
+      models: ['ncep_gefs025', 'ecmwf_ifs025_ensemble'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    expect(mockGetEnsemble).toHaveBeenCalledTimes(1);
+    const [, , params] = mockGetEnsemble.mock.calls[0] as [number, number, { daily?: string[] }];
+    expect(params.daily).toEqual(['precipitation_hours', 'precipitation_sum']);
+
+    const structured = result.structuredContent as unknown as {
+      daily: Record<string, unknown>[];
+      daily_units: Record<string, string>;
+      member_count?: number;
+      notice?: string;
+    };
+    expect(structured.member_count).toBe(2);
+    expect(structured.daily_units).toEqual({
+      time: 'iso8601',
+      precipitation_hours_ncep_gefs025: 'h',
+      precipitation_hours_member01_ncep_gefs025: 'h',
+      precipitation_hours_ecmwf_ifs025_ensemble: 'h',
+      precipitation_hours_member01_ecmwf_ifs025_ensemble: 'h',
+    });
+    expect(structured.daily).toEqual([
+      {
+        time: '2026-12-23',
+        precipitation_hours_ncep_gefs025: 0,
+        precipitation_hours_member01_ncep_gefs025: 24,
+        precipitation_hours_ecmwf_ifs025_ensemble: 0,
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: 0,
+      },
+      {
+        time: '2026-12-24',
+        precipitation_hours_ncep_gefs025: 3,
+        precipitation_hours_member01_ncep_gefs025: 21,
+        precipitation_hours_ecmwf_ifs025_ensemble: 21,
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: 0,
+      },
+      {
+        time: '2026-12-25',
+        precipitation_hours_ncep_gefs025: null,
+        precipitation_hours_member01_ncep_gefs025: null,
+        precipitation_hours_ecmwf_ifs025_ensemble: 24,
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: 0,
+      },
+      {
+        time: '2026-12-26',
+        precipitation_hours_ncep_gefs025: null,
+        precipitation_hours_member01_ncep_gefs025: null,
+        precipitation_hours_ecmwf_ifs025_ensemble: 3,
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: 12,
+      },
+      {
+        time: '2026-12-29',
+        precipitation_hours_ncep_gefs025: null,
+        precipitation_hours_member01_ncep_gefs025: null,
+        precipitation_hours_ecmwf_ifs025_ensemble: null,
+        precipitation_hours_member01_ecmwf_ifs025_ensemble: null,
+      },
+    ]);
+    expect(structured.notice).toContain(
+      'Partial daily coverage for precipitation_hours_ncep_gefs025',
+    );
+    expect(structured.notice).toContain(
+      'Partial daily coverage for precipitation_hours_ecmwf_ifs025_ensemble',
+    );
+    expect(structured.notice).not.toContain('precipitation_sum');
+  });
+
+  it('stages masked ensemble precipitation_hours nulls onto the canvas without leaking added precipitation_sum', async () => {
+    const hourlyTime = hourlyTimes(1584, '2026-10-29T00:00');
+    const dailyTime = ['2026-12-23', '2026-12-25', '2026-12-26'];
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 2.1,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72,
+      hourly: memberBlock(hourlyTime, () => 10),
+      daily_units: {
+        time: 'iso8601',
+        precipitation_hours: 'h',
+        precipitation_hours_member01: 'h',
+        precipitation_sum: 'mm',
+        precipitation_sum_member01: 'mm',
+      },
+      daily: {
+        time: dailyTime,
+        precipitation_hours: [0, 3, 0],
+        precipitation_hours_member01: [24, 3, 0],
+        precipitation_sum: [0, null, null],
+        precipitation_sum_member01: [5.0, null, null],
+      },
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: hourlyTime.length + 3, tableName: 'spilled_ens_precip' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-ens-precip' }) };
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      timezone: 'GMT',
+      forecast_days: 16,
+      models: ['ncep_gefs025'],
+      hourly_variables: ['temperature_2m'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    const structured = result.structuredContent as unknown as {
+      daily_units: Record<string, string>;
+      truncated: boolean;
+    };
+    expect(structured.truncated).toBe(true);
+    expect(structured.daily_units).toEqual({
+      time: 'iso8601',
+      precipitation_hours: 'h',
+      precipitation_hours_member01: 'h',
+    });
+    const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+    expect(source.slice(-3)).toEqual([
+      { time: '2026-12-23', precipitation_hours: 0, precipitation_hours_member01: 24 },
+      { time: '2026-12-25', precipitation_hours: null, precipitation_hours_member01: null },
+      { time: '2026-12-26', precipitation_hours: null, precipitation_hours_member01: null },
+    ]);
+    expect(
+      source.every(
+        (row) => !('precipitation_sum' in row) && !('precipitation_sum_member01' in row),
+      ),
+    ).toBe(true);
+  });
 });

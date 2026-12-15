@@ -306,29 +306,57 @@ describe('openmeteoGetFloodTool', () => {
     });
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #115, #131) --------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetFloodTool.input.parse({
+  it('treats an empty timezone as the tool default ("GMT") (#115, #131)', async () => {
+    mockGetFlood.mockResolvedValue(MOCK_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetFloodTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetFloodTool.errors });
+    const withEmpty = openmeteoGetFloodTool.input.parse({
       latitude: 47.6,
       longitude: -122.3,
       daily_variables: ['river_discharge'],
       timezone: '',
     });
-    await expect(wireError(openmeteoGetFloodTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetFloodTool.input.parse({
+      latitude: 47.6,
+      longitude: -122.3,
+      daily_variables: ['river_discharge'],
     });
-    expect(mockGetFlood).not.toHaveBeenCalled();
+    await openmeteoGetFloodTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetFloodTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetFlood).toHaveBeenCalledTimes(2);
+    expect(mockGetFlood.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetFlood.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetFlood.mock.calls[0]?.[2]).toMatchObject({ timezone: 'GMT' });
   });
 
-  it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call and names GMT default (#38, #115, #131)',
+    async (timezone) => {
+      const input = openmeteoGetFloodTool.input.parse({
+        latitude: 47.6,
+        longitude: -122.3,
+        daily_variables: ['river_discharge'],
+        timezone,
+      });
+      const error = await wireError(openmeteoGetFloodTool, input);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('"GMT" default') },
+        },
+      });
+      expect(error.message).toContain('"GMT"');
+      expect(error.message).not.toContain('"auto"');
+      expect(mockGetFlood).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reclassifies the upstream Invalid timezone envelope away from invalid_variable and names GMT default (#38, #115)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
     mockGetFlood.mockResolvedValue({ ...MOCK_RESPONSE, error: true, reason: 'Invalid timezone' });
     const input = openmeteoGetFloodTool.input.parse({
@@ -337,17 +365,20 @@ describe('openmeteoGetFloodTool', () => {
       daily_variables: ['river_discharge'],
       timezone: 'Mars/Olympus',
     });
-    await expect(wireError(openmeteoGetFloodTool, input)).resolves.toMatchObject({
+    const error = await wireError(openmeteoGetFloodTool, input);
+    expect(error).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       message: expect.stringContaining('Open-Meteo rejected the requested timezone'),
       data: {
         reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('auto') },
+        recovery: { hint: expect.stringContaining('"GMT" default') },
       },
     });
+    expect(error.message).toContain('Use "GMT"');
+    expect(error.message).not.toContain('Use "auto"');
   });
 
-  it('still defaults an omitted timezone to auto (#38)', async () => {
+  it('defaults an omitted timezone to GMT (#115)', async () => {
     mockGetFlood.mockResolvedValue(MOCK_RESPONSE);
     const ctx = createMockContext({ errors: openmeteoGetFloodTool.errors });
     const input = openmeteoGetFloodTool.input.parse({
@@ -359,9 +390,132 @@ describe('openmeteoGetFloodTool', () => {
     expect(mockGetFlood).toHaveBeenCalledWith(
       47.6,
       -122.3,
-      expect.objectContaining({ timezone: 'auto' }),
+      expect.objectContaining({ timezone: 'GMT' }),
       ctx,
     );
+  });
+
+  it('emits the positive-offset daily date shift notice on both surfaces when utc_offset_seconds > 0 (#115)', async () => {
+    // Verbatim live captures from /v1/flood at Brussels (50.625, 5.575, 2021-07-12..16).
+    const positiveCases = [
+      {
+        label: 'Europe/Brussels (+01:00 via timezone: "auto")',
+        requestedTimezone: 'auto',
+        response: {
+          latitude: 50.625,
+          longitude: 5.575012,
+          generationtime_ms: 0.155,
+          utc_offset_seconds: 3600,
+          timezone: 'Europe/Brussels',
+          timezone_abbreviation: 'GMT+1',
+          daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+          daily: {
+            time: ['2021-07-12', '2021-07-13', '2021-07-14', '2021-07-15', '2021-07-16'],
+            river_discharge: [37.02, 35.06, 411.1, 1257.93, 692.43],
+          },
+        },
+        expectedOffset: 'UTC+01:00',
+      },
+      {
+        label: 'Asia/Kathmandu (+05:45 sub-hour positive offset)',
+        requestedTimezone: 'Asia/Kathmandu',
+        response: {
+          latitude: 50.625,
+          longitude: 5.575012,
+          generationtime_ms: 0.1,
+          utc_offset_seconds: 20700,
+          timezone: 'Asia/Kathmandu',
+          timezone_abbreviation: 'GMT+5:45',
+          daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+          daily: {
+            time: ['2021-07-12', '2021-07-13', '2021-07-14', '2021-07-15', '2021-07-16'],
+            river_discharge: [37.02, 35.06, 411.1, 1257.93, 692.43],
+          },
+        },
+        expectedOffset: 'UTC+05:45',
+      },
+    ];
+
+    for (const { requestedTimezone, response, expectedOffset } of positiveCases) {
+      mockGetFlood.mockResolvedValue(response);
+      const result = await runToolContract(openmeteoGetFloodTool, {
+        latitude: 50.625,
+        longitude: 5.575,
+        start_date: '2021-07-12',
+        end_date: '2021-07-16',
+        daily_variables: ['river_discharge'],
+        models: ['consolidated_v4'],
+        timezone: requestedTimezone,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { timezone: string; notice?: string };
+      expect(structured.timezone).toBe(response.timezone);
+      expect(structured.notice).toContain(response.timezone);
+      expect(structured.notice).toContain(expectedOffset);
+      expect(structured.notice).toContain('one day after its model date');
+      expect(structured.notice).toContain('timezone: "GMT"');
+      const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(allText).toContain('one day after its model date');
+      expect(allText).toContain('timezone: "GMT"');
+    }
+  });
+
+  it('emits no daily date shift notice when utc_offset_seconds <= 0 (#115)', async () => {
+    const nonPositiveCases = [
+      {
+        requestedTimezone: undefined,
+        response: {
+          latitude: 50.625,
+          longitude: 5.575012,
+          generationtime_ms: 0.059,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          timezone_abbreviation: 'GMT',
+          daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+          daily: {
+            time: ['2021-07-12', '2021-07-13', '2021-07-14', '2021-07-15', '2021-07-16'],
+            river_discharge: [35.06, 411.1, 1257.93, 692.43, 365.44],
+          },
+        },
+      },
+      {
+        requestedTimezone: 'America/Los_Angeles',
+        response: {
+          latitude: 50.625,
+          longitude: 5.575012,
+          generationtime_ms: 0.064,
+          utc_offset_seconds: -28800,
+          timezone: 'America/Los_Angeles',
+          timezone_abbreviation: 'GMT-8',
+          daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+          daily: {
+            time: ['2021-07-12', '2021-07-13', '2021-07-14', '2021-07-15', '2021-07-16'],
+            river_discharge: [35.06, 411.1, 1257.93, 692.43, 365.44],
+          },
+        },
+      },
+    ];
+
+    for (const { requestedTimezone, response } of nonPositiveCases) {
+      mockGetFlood.mockResolvedValue(response);
+      const result = await runToolContract(openmeteoGetFloodTool, {
+        latitude: 50.625,
+        longitude: 5.575,
+        start_date: '2021-07-12',
+        end_date: '2021-07-16',
+        daily_variables: ['river_discharge'],
+        models: ['consolidated_v4'],
+        ...(requestedTimezone !== undefined && { timezone: requestedTimezone }),
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { timezone: string; notice?: string };
+      expect(structured.timezone).toBe(response.timezone);
+      expect(structured.notice).toBeUndefined();
+      const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(allText).not.toContain('one day after its model date');
+    }
   });
 
   it('passes a valid IANA zone through unchanged (#38)', async () => {
@@ -1228,14 +1382,27 @@ describe('openmeteoGetFloodTool GloFAS model selection (#79)', () => {
     expect((result.structuredContent as { models?: string[] }).models).toEqual(['seamless_v3']);
   });
 
-  it('caps models at the six GloFAS selectors', () => {
-    const parse = (count: number) =>
-      openmeteoGetFloodTool.input.safeParse({
+  it('leaves models uncapped by default (#127) and caps at 6 under OPENMETEO_CLAMP_LIMITS=false', async () => {
+    const parse = (tool: typeof openmeteoGetFloodTool, count: number) =>
+      tool.input.safeParse({
         ...REPRO,
         models: Array.from({ length: count }, (_, i) => `m${i}`),
       }).success;
-    expect(parse(6)).toBe(true);
-    expect(parse(7)).toBe(false);
+    expect(parse(openmeteoGetFloodTool, 6)).toBe(true);
+    expect(parse(openmeteoGetFloodTool, 7)).toBe(true);
+
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'false');
+    try {
+      vi.resetModules();
+      const { openmeteoGetFloodTool: strictTool } = await import(
+        '@/mcp-server/tools/definitions/get-flood.tool.js'
+      );
+      expect(parse(strictTool, 6)).toBe(true);
+      expect(parse(strictTool, 7)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 
   it('returns suffixed columns for two models on both surfaces, and names the model with no data', async () => {

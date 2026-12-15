@@ -18,6 +18,7 @@ import {
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { coverageGapRecovery, isModelCapable, type OpenMeteoOperation } from './coverage-gap.js';
+import { hasPreviousRunVariables } from './previous-runs.js';
 import type {
   Answered,
   ElevationResponse,
@@ -531,6 +532,12 @@ export interface ForecastParams {
   current?: string[] | undefined;
   daily?: string[] | undefined;
   /**
+   * Site elevation in meters above sea level for statistical temperature downscaling.
+   * Omitted sends no parameter so upstream uses the terrain DEM elevation; `0` is sent
+   * verbatim as `elevation=0`.
+   */
+  elevation?: number | undefined;
+  /**
    * Last day of a date range, inclusive. A range (`start_date` + `end_date`) replaces
    * `forecast_days` + `past_days`: upstream rejects the two windows together, so the
    * handler sends one set.
@@ -565,6 +572,8 @@ export interface HistoricalParams {
   /** As on {@link ForecastParams}; the archive also defaults to a land cell. */
   cell_selection?: string | undefined;
   daily?: string[] | undefined;
+  /** As on {@link ForecastParams}. */
+  elevation?: number | undefined;
   end_date: string;
   hourly?: string[] | undefined;
   /**
@@ -615,6 +624,11 @@ export interface MarineParams {
 export interface AirQualityParams {
   /** Variables to return at the current instant, forwarded as the upstream `current`. */
   current?: string[] | undefined;
+  /**
+   * Which CAMS domain answers: `auto`, `cams_global`, or `cams_europe`. Omitted sends no
+   * parameter, so upstream's default domain selection (`auto`) answers.
+   */
+  domains?: 'auto' | 'cams_global' | 'cams_europe' | undefined;
   end_date?: string | undefined;
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
@@ -629,6 +643,8 @@ export interface EnsembleParams {
   /** As on {@link ForecastParams}; the ensemble endpoint also defaults to a land cell. */
   cell_selection?: string | undefined;
   daily?: string[] | undefined;
+  /** As on {@link ForecastParams}. */
+  elevation?: number | undefined;
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
   /**
@@ -664,6 +680,8 @@ export interface ClimateParams {
   /** As on {@link ForecastParams}; the climate endpoint also defaults to a land cell. */
   cell_selection?: string | undefined;
   daily: string[];
+  /** As on {@link ForecastParams}. */
+  elevation?: number | undefined;
   end_date: string;
   models?: string[] | undefined;
   precipitation_unit?: string | undefined;
@@ -705,8 +723,10 @@ export class OpenMeteoService {
   /**
    * Forecast endpoint — hourly/daily for up to 16 days forward, 92 days back, as
    * `forecast_days` + `past_days` or a `start_date` + `end_date` range inside that window.
-   * The five time-series methods return {@link Answered} bodies, which carry the instant
-   * their `utc_offset_seconds` was read at.
+   * Routes to `${previousRunsBaseUrl}/v1/forecast` when any `hourly` or `current` variable
+   * ends in `_previous_day0` through `_previous_day7`, returning all requested blocks in
+   * one upstream request. The five time-series methods return {@link Answered} bodies,
+   * which carry the instant their `utc_offset_seconds` was read at.
    */
   async getForecast(
     lat: number,
@@ -714,8 +734,10 @@ export class OpenMeteoService {
     params: ForecastParams,
     ctx: Context,
   ): Promise<Answered<WeatherEnvelope>> {
-    const { apiBaseUrl } = getServerConfig();
-    const url = buildWeatherUrl(`${apiBaseUrl}/v1/forecast`, lat, lon, params);
+    const { apiBaseUrl, previousRunsBaseUrl } = getServerConfig();
+    const previousRuns = hasPreviousRunVariables(params.hourly, params.current);
+    const baseUrl = previousRuns ? previousRunsBaseUrl : apiBaseUrl;
+    const url = buildWeatherUrl(`${baseUrl}/v1/forecast`, lat, lon, params);
     ctx.log.info('Fetching forecast', {
       lat,
       lon,
@@ -723,6 +745,7 @@ export class OpenMeteoService {
       start_date: params.start_date,
       end_date: params.end_date,
       models: params.models,
+      ...(previousRuns && { previous_runs: true }),
     });
     return answered(
       await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
@@ -798,6 +821,7 @@ export class OpenMeteoService {
     ctx.log.info('Fetching air quality', {
       lat,
       lon,
+      domains: params.domains,
       forecast_days: params.forecast_days,
       past_days: params.past_days,
       start_date: params.start_date,
@@ -822,6 +846,7 @@ export class OpenMeteoService {
     const url = openMeteoUrl(`${ensembleBaseUrl}/v1/ensemble`, {
       latitude: lat,
       longitude: lon,
+      elevation: params.elevation,
       hourly: params.hourly,
       daily: params.daily,
       models: params.models,
@@ -870,7 +895,7 @@ export class OpenMeteoService {
       forecast_days: params.forecast_days,
       start_date: params.start_date,
       end_date: params.end_date,
-      timezone: params.timezone ?? 'auto',
+      timezone: params.timezone ?? 'GMT',
     });
 
     ctx.log.info('Fetching flood forecast', {
@@ -906,6 +931,7 @@ export class OpenMeteoService {
     const url = openMeteoUrl(`${climateBaseUrl}/v1/climate`, {
       latitude: lat,
       longitude: lon,
+      elevation: params.elevation,
       start_date: params.start_date,
       end_date: params.end_date,
       daily: params.daily,
@@ -914,7 +940,7 @@ export class OpenMeteoService {
       wind_speed_unit: params.wind_speed_unit,
       precipitation_unit: params.precipitation_unit,
       cell_selection: params.cell_selection,
-      timezone: params.timezone ?? 'auto',
+      timezone: params.timezone ?? 'GMT',
     });
 
     ctx.log.info('Fetching climate projections', {
@@ -1051,6 +1077,8 @@ interface WeatherQueryParams {
   cell_selection?: string | undefined;
   current?: string[] | undefined;
   daily?: string[] | undefined;
+  domains?: string | undefined;
+  elevation?: number | undefined;
   end_date?: string | undefined;
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
@@ -1074,10 +1102,12 @@ function buildWeatherUrl(
   return openMeteoUrl(base, {
     latitude: lat,
     longitude: lon,
+    elevation: params.elevation,
     current: params.current,
     hourly: params.hourly,
     daily: params.daily,
     models: params.models,
+    domains: params.domains,
     start_date: params.start_date,
     end_date: params.end_date,
     forecast_days: params.forecast_days,

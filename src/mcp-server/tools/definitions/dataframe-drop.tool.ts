@@ -60,7 +60,7 @@ const openmeteoDataframeDropDefinition = tool('openmeteo_dataframe_drop', {
 
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
-      'Canvas ID returned by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate when truncated: true.',
+      'Canvas ID returned by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate when a result spills (truncated: true) or is staged explicitly (stage: true or canvas_id).',
     ),
     table_name: z
       .string()

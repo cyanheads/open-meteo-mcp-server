@@ -245,12 +245,13 @@ describe('openmeteoGetHistoricalTool', () => {
     });
   });
 
-  // --- timezone (#38) --------------------------------------------------------
+  // --- timezone (#38, #131) --------------------------------------------------
 
-  it('rejects a blank timezone before the network call (#38)', async () => {
-    // openMeteoUrl omits an empty value, so a blank timezone used to fall through to
-    // upstream's GMT default rather than the documented "auto".
-    const input = openmeteoGetHistoricalTool.input.parse({
+  it('treats an empty timezone as the tool default ("auto") (#131)', async () => {
+    mockGetHistorical.mockResolvedValue(MOCK_RESPONSE);
+    const ctxEmpty = createMockContext({ errors: openmeteoGetHistoricalTool.errors });
+    const ctxOmitted = createMockContext({ errors: openmeteoGetHistoricalTool.errors });
+    const withEmpty = openmeteoGetHistoricalTool.input.parse({
       latitude: 47.6062,
       longitude: -122.3321,
       start_date: '2024-07-01',
@@ -258,16 +259,44 @@ describe('openmeteoGetHistoricalTool', () => {
       daily_variables: ['temperature_2m_max'],
       timezone: '',
     });
-    await expect(wireError(openmeteoGetHistoricalTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      message: expect.stringContaining('timezone was blank'),
-      data: {
-        reason: 'invalid_timezone',
-        recovery: { hint: expect.stringContaining('IANA') },
-      },
+    const withOmitted = openmeteoGetHistoricalTool.input.parse({
+      latitude: 47.6062,
+      longitude: -122.3321,
+      start_date: '2024-07-01',
+      end_date: '2024-07-02',
+      daily_variables: ['temperature_2m_max'],
     });
-    expect(mockGetHistorical).not.toHaveBeenCalled();
+    await openmeteoGetHistoricalTool.handler(withEmpty, ctxEmpty);
+    await openmeteoGetHistoricalTool.handler(withOmitted, ctxOmitted);
+    expect(mockGetHistorical).toHaveBeenCalledTimes(2);
+    expect(mockGetHistorical.mock.calls[0]?.slice(0, 3)).toEqual(
+      mockGetHistorical.mock.calls[1]?.slice(0, 3),
+    );
+    expect(mockGetHistorical.mock.calls[0]?.[2]).toMatchObject({ timezone: 'auto' });
   });
+
+  it.each([' ', '   ', '\t'])(
+    'rejects a whitespace-only timezone %j before the network call (#38, #131)',
+    async (timezone) => {
+      const input = openmeteoGetHistoricalTool.input.parse({
+        latitude: 47.6062,
+        longitude: -122.3321,
+        start_date: '2024-07-01',
+        end_date: '2024-07-02',
+        daily_variables: ['temperature_2m_max'],
+        timezone,
+      });
+      await expect(wireError(openmeteoGetHistoricalTool, input)).resolves.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('timezone contained only whitespace'),
+        data: {
+          reason: 'invalid_timezone',
+          recovery: { hint: expect.stringContaining('IANA') },
+        },
+      });
+      expect(mockGetHistorical).not.toHaveBeenCalled();
+    },
+  );
 
   it('reclassifies the upstream Invalid timezone envelope away from invalid_variable (#38)', async () => {
     // Live upstream shape for an unknown zone: HTTP 400, {"reason":"Invalid timezone","error":true}.
@@ -1296,17 +1325,28 @@ describe('openmeteoGetHistoricalTool archive model selection (#37)', () => {
     expect(params.models).toEqual(['a_model_open_meteo_added_later']);
   });
 
-  it('caps the models array at the eight documented archive models', () => {
-    expect(() =>
-      openmeteoGetHistoricalTool.input.parse({
-        latitude: 47.6,
-        longitude: -122.3,
-        start_date: '2024-07-01',
-        end_date: '2024-07-02',
-        daily_variables: ['temperature_2m_max'],
-        models: Array.from({ length: 9 }, (_, i) => `m${i}`),
-      }),
-    ).toThrow();
+  it('leaves the models array uncapped by default (#127) and caps at 8 under OPENMETEO_CLAMP_LIMITS=false', async () => {
+    const nineModels = {
+      latitude: 47.6,
+      longitude: -122.3,
+      start_date: '2024-07-01',
+      end_date: '2024-07-02',
+      daily_variables: ['temperature_2m_max'],
+      models: Array.from({ length: 9 }, (_, i) => `m${i}`),
+    };
+    expect(openmeteoGetHistoricalTool.input.safeParse(nineModels).success).toBe(true);
+
+    vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'false');
+    try {
+      vi.resetModules();
+      const { openmeteoGetHistoricalTool: strictTool } = await import(
+        '@/mcp-server/tools/definitions/get-historical.tool.js'
+      );
+      expect(() => strictTool.input.parse(nineModels)).toThrow();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 
   it('frames an upstream model rejection as a variable-or-model error', async () => {
@@ -1970,5 +2010,357 @@ describe('openmeteoGetHistoricalTool offset-suffixed instants (#109)', () => {
     expect(openmeteoGetHistoricalTool.output.shape.utc_offset_seconds.description).toMatch(
       /daily/i,
     );
+  });
+});
+
+describe('openmeteoGetHistoricalTool precipitation_hours masking (#117)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const PARIS = { latitude: 48.86, longitude: 2.35, timezone: 'GMT' };
+
+  it('adds precipitation_sum to the single upstream request, nulls era5_land precipitation_hours, and strips the added column and unit', async () => {
+    mockGetHistorical.mockResolvedValue({
+      latitude: 48.9,
+      longitude: 2.4,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 50,
+      daily_units: { time: 'iso8601', precipitation_hours: 'h', precipitation_sum: 'mm' },
+      daily: {
+        time: ['2024-10-06', '2024-10-07'],
+        precipitation_hours: [0, 0],
+        precipitation_sum: [null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...PARIS,
+      start_date: '2024-10-06',
+      end_date: '2024-10-07',
+      models: ['era5_land'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    const [, , params] = mockGetHistorical.mock.calls[0] as [number, number, { daily?: string[] }];
+    expect(params.daily).toEqual(['precipitation_hours', 'precipitation_sum']);
+
+    const structured = result.structuredContent as unknown as {
+      daily: Record<string, unknown>[];
+      daily_units: Record<string, string>;
+      notice?: string;
+    };
+    expect(structured.daily).toEqual([
+      { time: '2024-10-06', precipitation_hours: null },
+      { time: '2024-10-07', precipitation_hours: null },
+    ]);
+    expect(structured.daily_units).toEqual({ time: 'iso8601', precipitation_hours: 'h' });
+    expect(structured.notice).toContain('No daily data for precipitation_hours');
+    expect(structured.notice).toContain('era5_land');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    expect(firstText(result.content)).not.toContain('precipitation_sum');
+  });
+
+  it('masks era5_land beside era5 and tells the caller to read precipitation_hours from era5', async () => {
+    // Live capture: req13-archive-era5land-era5.json (Paris, 2024-10-06..07).
+    mockGetHistorical.mockResolvedValue({
+      latitude: 48.90001,
+      longitude: 2.4000092,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 50,
+      daily_units: {
+        time: 'iso8601',
+        precipitation_hours_era5_land: 'h',
+        precipitation_sum_era5_land: 'mm',
+        precipitation_hours_era5: 'h',
+        precipitation_sum_era5: 'mm',
+      },
+      daily: {
+        time: ['2024-10-06', '2024-10-07'],
+        precipitation_hours_era5_land: [0, 0],
+        precipitation_sum_era5_land: [null, null],
+        precipitation_hours_era5: [9, 10],
+        precipitation_sum_era5: [5.1, 9.2],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...PARIS,
+      start_date: '2024-10-06',
+      end_date: '2024-10-07',
+      models: ['era5_land', 'era5'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    const structured = result.structuredContent as unknown as {
+      daily: Record<string, unknown>[];
+      daily_units: Record<string, string>;
+      notice?: string;
+    };
+    expect(structured.daily).toEqual([
+      { time: '2024-10-06', precipitation_hours_era5_land: null, precipitation_hours_era5: 9 },
+      { time: '2024-10-07', precipitation_hours_era5_land: null, precipitation_hours_era5: 10 },
+    ]);
+    expect(structured.daily_units).toEqual({
+      time: 'iso8601',
+      precipitation_hours_era5_land: 'h',
+      precipitation_hours_era5: 'h',
+    });
+    expect(structured.notice).toContain(
+      'era5_land returned no daily data for precipitation_hours_era5_land',
+    );
+    expect(structured.notice).toContain('Read it from era5.');
+  });
+
+  it('keeps caller-requested precipitation_sum and stages masked nulls onto the canvas without added columns', async () => {
+    const time = dailyDates(2500, '2018-01-01');
+    mockGetHistorical.mockResolvedValue({
+      latitude: 48.9,
+      longitude: 2.4,
+      generationtime_ms: 0.2,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 50,
+      daily_units: { time: 'iso8601', precipitation_hours: 'h', precipitation_sum: 'mm' },
+      daily: {
+        time,
+        precipitation_hours: time.map((_, i) => (i < 2495 ? 2 : 0)),
+        precipitation_sum: time.map((_, i) => (i < 2495 ? 1.5 : null)),
+      },
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_precip' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-precip' }) };
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...PARIS,
+      start_date: time[0] as string,
+      end_date: time[time.length - 1] as string,
+      models: ['era5'],
+      daily_variables: ['precipitation_hours'],
+    });
+
+    const structured = result.structuredContent as unknown as {
+      daily_units: Record<string, string>;
+      truncated: boolean;
+    };
+    expect(structured.truncated).toBe(true);
+    expect(structured.daily_units).toEqual({ time: 'iso8601', precipitation_hours: 'h' });
+    const [{ source }] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+    expect(source[0]).toEqual({ time: time[0], precipitation_hours: 2 });
+    expect(source.at(-1)).toEqual({ time: time.at(-1), precipitation_hours: null });
+    expect(source.every((row) => !('precipitation_sum' in row))).toBe(true);
+  });
+});
+
+describe('openmeteoGetHistoricalTool forecast-rows notice (#113)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.6, longitude: -122.3, timezone: 'auto' };
+  const ANSWERED_AT = new Date('2026-12-15T05:41:00Z');
+
+  it('announces hourly forecast rows and in-progress / future local daily rows for Best Match on both surfaces', async () => {
+    // Live capture: req01-seattle-best-match.json (Seattle UTC-8 at 2026-12-15T05:41Z = Dec 14 21:41 PST).
+    const hourlyTime = fixedOffsetHours(72, '2026-12-13T00:00');
+    mockGetHistorical.mockResolvedValue({
+      latitude: 47.627415,
+      longitude: -122.32291,
+      generationtime_ms: 3.05,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      elevation: 93,
+      answeredAt: ANSWERED_AT,
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time: hourlyTime, temperature_2m: hourlyTime.map(() => 7.5) },
+      daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max: [9.1, 12.0, 9.4],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2026-12-13',
+      end_date: '2026-12-15',
+      hourly_variables: ['temperature_2m'],
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    const structured = result.structuredContent as unknown as { notice?: string };
+    expect(structured.notice).toContain('2026-12-15T05:41:00Z');
+    expect(structured.notice).toContain(
+      '26 hourly rows (2026-12-14T22:00-08:00 to 2026-12-15T23:00-08:00',
+    );
+    expect(structured.notice).toContain('daily row 2026-12-14');
+    expect(structured.notice).toContain('daily row 2026-12-15');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('stays quiet about forecast rows for a lagging model whose weather columns are null even alongside astronomical columns and zero-filled precipitation_hours (#113, #117)', async () => {
+    // Live capture: req20-era5-astronomical-today.json plus zero-filled precipitation_hours on lag days.
+    mockGetHistorical.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 0.1,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      elevation: 93,
+      answeredAt: ANSWERED_AT,
+      daily_units: {
+        time: 'iso8601',
+        temperature_2m_max: '°C',
+        precipitation_hours: 'h',
+        precipitation_sum: 'mm',
+        sunrise: 'iso8601',
+        sunset: 'iso8601',
+        daylight_duration: 's',
+      },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max: [null, null, null],
+        precipitation_hours: [0, 0, 0],
+        precipitation_sum: [null, null, null],
+        sunrise: ['2026-12-13T07:48', '2026-12-14T07:49', '2026-12-15T07:50'],
+        sunset: ['2026-12-13T16:17', '2026-12-14T16:18', '2026-12-15T16:18'],
+        daylight_duration: [30557.33, 30517.56, 30482.75],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2026-12-13',
+      end_date: '2026-12-15',
+      models: ['era5'],
+      daily_variables: [
+        'temperature_2m_max',
+        'precipitation_hours',
+        'sunrise',
+        'sunset',
+        'daylight_duration',
+      ],
+    });
+
+    const structured = result.structuredContent as unknown as { notice?: string };
+    // Coverage notice fires for the null weather columns, but NO forecast-rows notice fires.
+    expect(structured.notice).toContain(
+      'No daily data for temperature_2m_max, precipitation_hours',
+    );
+    expect(structured.notice).not.toMatch(/forecast data/i);
+  });
+
+  it('emits both coverage notice and forecast-rows notice for a multi-model mix of era5 and ecmwf_ifs', async () => {
+    mockGetHistorical.mockResolvedValue({
+      latitude: 48.86,
+      longitude: 2.35,
+      generationtime_ms: 0.2,
+      utc_offset_seconds: 3600,
+      timezone: 'Europe/Paris',
+      timezone_abbreviation: 'GMT+1',
+      elevation: 50,
+      answeredAt: ANSWERED_AT,
+      daily_units: {
+        time: 'iso8601',
+        temperature_2m_max_era5: '°C',
+        temperature_2m_max_ecmwf_ifs: '°C',
+      },
+      daily: {
+        time: ['2026-12-13', '2026-12-14', '2026-12-15'],
+        temperature_2m_max_era5: [null, null, null],
+        temperature_2m_max_ecmwf_ifs: [8.1, 7.5, 9.2],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 48.86,
+      longitude: 2.35,
+      timezone: 'Europe/Paris',
+      start_date: '2026-12-13',
+      end_date: '2026-12-15',
+      models: ['era5', 'ecmwf_ifs'],
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    const structured = result.structuredContent as unknown as { notice?: string };
+    expect(structured.notice).toContain('era5 returned no daily data for temperature_2m_max_era5');
+    expect(structured.notice).toContain('daily row 2026-12-15');
+    expect(structured.notice).toMatch(/forecast data/i);
+  });
+
+  it('adds no forecast-rows notice when answeredAt is absent', async () => {
+    mockGetHistorical.mockResolvedValue({
+      latitude: 47.62,
+      longitude: -122.32,
+      generationtime_ms: 0.2,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      elevation: 93,
+      daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+      daily: { time: ['2026-12-14', '2026-12-15'], temperature_2m_max: [12.0, 9.4] },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2026-12-14',
+      end_date: '2026-12-15',
+      daily_variables: ['temperature_2m_max'],
+    });
+
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('surfaces the compact Isolated nulls sentence on both surfaces for the 121-day 1940 ERA5 window (#118)', async () => {
+    const time = dailyDates(121, '1940-01-01');
+    mockGetHistorical.mockResolvedValue({
+      latitude: 39.5,
+      longitude: -0.75,
+      generationtime_ms: 0.19,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 408,
+      daily_units: { time: 'iso8601', precipitation_sum: 'mm' },
+      daily: {
+        time,
+        precipitation_sum: time.map((_, i) => (i === 0 ? null : 1.1)),
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.47,
+      longitude: -0.75,
+      start_date: '1940-01-01',
+      end_date: '1940-04-30',
+      models: ['era5'],
+      timezone: 'GMT',
+      daily_variables: ['precipitation_sum'],
+    });
+
+    const structured = result.structuredContent as unknown as { notice?: string };
+    expect(structured.notice).toBe(
+      'Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
   });
 });

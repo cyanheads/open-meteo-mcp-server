@@ -43,6 +43,7 @@
  */
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { hasPreviousDaySuffix } from '@/services/open-meteo/previous-runs.js';
 import type { ColumnarBlock, UnitsMap } from '@/services/open-meteo/types.js';
 import { formatUtcOffset, type InstantOffsets } from './instant-offsets.js';
 
@@ -150,6 +151,8 @@ export interface CoverageGap {
   /** Null rows before `first`. Absent when the whole window is null. */
   readonly leadingNullRows?: number;
   readonly nullRows: number;
+  /** True for an `all-null` Previous Runs lead-suffixed column (`_previous_dayN`) that no model served. */
+  readonly previousRunLead?: true;
   readonly totalRows: number;
   /** Null rows after `last`. Absent when the whole window is null. */
   readonly trailingNullRows?: number;
@@ -232,9 +235,16 @@ export function findCoverageGaps(
   for (const { carried, name, nullRows } of spans) {
     if (nullRows === 0) continue;
     const owner = carried ? undefined : attribute?.(name);
+    const source = selection ? columnSource(name, selection) : undefined;
+    const previousRunLead =
+      !carried && owner?.kind !== 'model' && hasPreviousDaySuffix(source ? source.variable : name);
     const shape = `${carried?.first ?? ''}|${carried?.last ?? ''}|${nullRows}`;
     const key =
-      owner?.kind === 'model' ? `${shape}|${owner.model}|${owner.servedBy.join(',')}` : shape;
+      owner?.kind === 'model'
+        ? `${shape}|${owner.model}|${owner.servedBy.join(',')}`
+        : previousRunLead
+          ? `${shape}|lead`
+          : shape;
 
     const wording = carried ? undefined : selection?.allNullWording;
     const entry: MergedGap = merged.get(key) ?? {
@@ -244,6 +254,7 @@ export function findCoverageGaps(
         ...carried,
         nullRows,
         totalRows: times.length,
+        ...(previousRunLead && { previousRunLead: true as const }),
         ...(wording && { wording }),
       },
       models: new Set(),
@@ -335,8 +346,8 @@ function coverageSpan(
  * least one model. A model counts as serving a variable only through its own column for
  * it with a value in this cadence: a sibling variable with values from the same model
  * says nothing about this one — `daylight_duration` is astronomical and present for
- * every window, and `precipitation_hours` reads 0 where a model carries no
- * precipitation — and a column under the unit `"undefined"` never reached the groups.
+ * every window (and `sunrise`/`sunset` carry instants for every date) — and a column
+ * under the unit `"undefined"` never reached the groups.
  * A column that cannot be put on one requested model — a single model's plain names, or
  * the plain names the one survivor of a multi-model request keeps — names every
  * requested model.
@@ -394,10 +405,12 @@ const MIN_REPORTED_NULL_ROWS = 6;
 const MIN_EDGE_PERCENT = 1;
 
 /**
- * True when a gap is too small to be worth a sentence. `all-null` never qualifies,
- * whatever its row count: absent data is the answer to the request, not a gap in it.
+ * True when a partial gap sits below the full-sentence floor: it gets an entry in the
+ * compact `Isolated nulls:` sentence rather than a full `Partial … coverage` sentence.
+ * `all-null` never qualifies, whatever its row count: absent data is the answer to the
+ * request, not a gap in it.
  *
- * Applied to the message only — {@link findCoverageGaps} still detects, merges, and
+ * Applied to message prominence only — {@link findCoverageGaps} still detects, merges, and
  * returns the gap, so the analysis stays complete for any other reader.
  */
 function isNegligible(gap: CoverageGap): boolean {
@@ -413,11 +426,38 @@ function nameList(variables: readonly string[]): string {
 }
 
 /**
- * The surfaced message: one sentence per gap worth reporting, naming the affected
- * variables and either that the whole window is empty or where the data actually starts
- * and stops. A partial gap is left out under {@link MIN_REPORTED_NULL_ROWS} unless its
- * edge rows reach {@link MIN_EDGE_PERCENT} of the window, so a stray null does not read
- * like a coverage boundary.
+ * One entry in the compact `Isolated nulls:` sentence: variable name(s), null count, and
+ * the first/last non-null timestamp only where the corresponding window edge is null.
+ * An interior-only null gives only the count and no date.
+ */
+function isolatedEntry(gap: CoverageGap): string {
+  const hasLeading = (gap.leadingNullRows ?? 0) > 0;
+  const hasTrailing = (gap.trailingNullRows ?? 0) > 0;
+  const edge =
+    hasLeading && hasTrailing
+      ? ` (data ${gap.first} to ${gap.last})`
+      : hasLeading
+        ? ` (data starts ${gap.first})`
+        : hasTrailing
+          ? ` (data ends ${gap.last})`
+          : '';
+  return `${nameList(gap.variables)} ${gap.nullRows} of ${gap.totalRows} rows${edge}`;
+}
+
+/** One compact sentence covering every under-floor partial gap across the response. */
+function isolatedSentence(gaps: readonly CoverageGap[]): string {
+  const shown = gaps.slice(0, MAX_NAMED).map(isolatedEntry);
+  const rest = gaps.length - MAX_NAMED;
+  const body = rest > 0 ? `${shown.join('; ')}; and ${rest} more` : shown.join('; ');
+  return `Isolated nulls: ${body}.`;
+}
+
+/**
+ * The surfaced message: one full sentence per all-null gap or partial gap meeting the
+ * floor ({@link MIN_REPORTED_NULL_ROWS} rows, or edge rows reaching {@link MIN_EDGE_PERCENT}
+ * of the window), followed by one compact `Isolated nulls:` sentence covering any partial
+ * gaps below the floor so missing dates stay visible without reading like a coverage
+ * boundary.
  *
  * An all-null gap's cause follows its {@link GapAttribution}: the model it belongs to
  * when another selected model served the same variables, the location, the window, or
@@ -432,22 +472,29 @@ function nameList(variables: readonly string[]): string {
  * {@link NoticeComposer.add}.
  */
 export function describeCoverageGaps(...gaps: readonly CoverageGap[][]): string | undefined {
-  const sentences = gaps
-    .flat()
-    .filter((gap) => !isNegligible(gap))
-    .map((gap) =>
-      gap.kind === 'all-null'
-        ? allNullSentence(gap)
-        : `Partial ${gap.cadence} coverage for ${nameList(gap.variables)}: data runs ${gap.first} to ${gap.last}, and ${gap.nullRows} of ${gap.totalRows} rows ${gap.nullRows === 1 ? 'is' : 'are'} null.`,
-    );
+  const major: CoverageGap[] = [];
+  const isolated: CoverageGap[] = [];
+  for (const gap of gaps.flat()) {
+    if (isNegligible(gap)) isolated.push(gap);
+    else major.push(gap);
+  }
+  const sentences = major.map((gap) =>
+    gap.kind === 'all-null'
+      ? allNullSentence(gap)
+      : `Partial ${gap.cadence} coverage for ${nameList(gap.variables)}: data runs ${gap.first} to ${gap.last}, and ${gap.nullRows} of ${gap.totalRows} rows ${gap.nullRows === 1 ? 'is' : 'are'} null.`,
+  );
+  if (isolated.length > 0) sentences.push(isolatedSentence(isolated));
   return sentences.length > 0 ? sentences.join(' ') : undefined;
 }
 
 /** The sentence for an `all-null` gap, its cause chosen by {@link CoverageGap.attribution}. */
 function allNullSentence(gap: CoverageGap): string {
   const columns = nameList(gap.variables);
-  const { attribution, cadence, totalRows, wording } = gap;
+  const { attribution, cadence, previousRunLead, totalRows, wording } = gap;
   if (!attribution) {
+    if (previousRunLead) {
+      return `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the model’s forecast horizon, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7) rather than the names being unserved.`;
+    }
     return wording
       ? `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so ${wording.unselected}`
       : `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage rather than the names being unserved.`;
@@ -461,7 +508,9 @@ function allNullSentence(gap: CoverageGap): string {
     }
     case 'undetermined': {
       const { defaultRequested, everyModelRequested, models } = attribution;
-      const cause = `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`;
+      const cause = previousRunLead
+        ? `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the forecast horizon of ${nameList(models)}, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7), or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`
+        : `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`;
       const noSource = wording ? ` ${wording.noSource}` : '';
       if (everyModelRequested) return `${cause}${noSource}`;
       const remedy = defaultRequested
@@ -503,14 +552,27 @@ export function findCurrentGaps(
  */
 export function describeCurrentGaps(variables: readonly string[]): string | undefined {
   if (variables.length === 0) return;
-  const [value, unit, it, name] =
-    variables.length === 1
-      ? ['value is', 'unit is', 'it has', 'name']
-      : ['values are', 'units are', 'they have', 'names'];
-  return (
-    `No current value for ${nameList(variables)} — the ${value} null even though the ${unit} ` +
-    `real, so ${it} no coverage at this location and time rather than the ${name} being unserved.`
-  );
+  const regular = variables.filter((name) => !hasPreviousDaySuffix(name));
+  const lead = variables.filter((name) => hasPreviousDaySuffix(name));
+  const sentences: string[] = [];
+
+  if (regular.length > 0) {
+    const [value, unit, it, name] =
+      regular.length === 1
+        ? ['value is', 'unit is', 'it has', 'name']
+        : ['values are', 'units are', 'they have', 'names'];
+    sentences.push(
+      `No current value for ${nameList(regular)} — the ${value} null even though the ${unit} real, so ${it} no coverage at this location and time rather than the ${name} being unserved.`,
+    );
+  }
+  if (lead.length > 0) {
+    const [value, unit, name] =
+      lead.length === 1 ? ['value is', 'unit is', 'name'] : ['values are', 'units are', 'names'];
+    sentences.push(
+      `No current value for ${nameList(lead)} — the ${value} null even though the ${unit} real, so this lead time falls outside the model’s forecast horizon, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7) rather than the ${name} being unserved.`,
+    );
+  }
+  return sentences.join(' ');
 }
 
 /**
@@ -742,4 +804,116 @@ export function describeUnservedColumns(
     [describeModelUnserved(columns, selection), unservedSentence].filter(Boolean).join(' ') ||
     undefined
   );
+}
+
+/** Purely astronomical archive variables: always populated regardless of model lag. */
+const ASTRONOMICAL_COLUMNS = ['sunrise', 'sunset', 'daylight_duration', 'is_day'] as const;
+
+/** True for an astronomical variable in plain or model-suffixed form (e.g. `sunrise_era5`). */
+function isAstronomicalColumn(column: string): boolean {
+  return ASTRONOMICAL_COLUMNS.some((name) => column === name || column.startsWith(`${name}_`));
+}
+
+/** Non-astronomical columns with real units whose non-null values represent weather data. */
+function weatherColumns(
+  block: ColumnarBlock | undefined,
+  units: UnitsMap | undefined,
+): readonly (readonly (number | string | null)[])[] {
+  if (!block) return [];
+  const columns: (number | string | null)[][] = [];
+  for (const [column, values] of Object.entries(block)) {
+    if (column === 'time' || units?.[column] === 'undefined' || isAstronomicalColumn(column)) {
+      continue;
+    }
+    columns.push(values);
+  }
+  return columns;
+}
+
+/** Inputs for {@link describeHistoricalForecastRows}. */
+export interface HistoricalForecastInput {
+  /** HTTP `Date` header instant attached by `OpenMeteoService.getHistorical()`. */
+  readonly answeredAt?: Date | undefined;
+  readonly daily?: ColumnarBlock | undefined;
+  readonly dailyUnits?: UnitsMap | undefined;
+  /** Hourly block with offset-suffixed timestamps produced by `applyInstantOffsets`. */
+  readonly hourly?: ColumnarBlock | undefined;
+  readonly hourlyUnits?: UnitsMap | undefined;
+  readonly utcOffsetSeconds: number;
+}
+
+/**
+ * Notice when an `openmeteo_get_historical` response includes non-null weather values from
+ * forecast runs rather than historical observations (Best Match and `ecmwf_ifs` answer
+ * through the end of the current UTC day from the latest IFS forecast run).
+ *
+ * Uses `answeredAt` from Open-Meteo's HTTP `Date` header — never local wall-clock time;
+ * returns `undefined` when `answeredAt` is absent. Ignores purely astronomical columns
+ * (`sunrise`, `sunset`, `daylight_duration`, hourly `is_day`, including model-suffixed
+ * forms) and `"undefined"`-unit columns so lagging models stay quiet on their trailing
+ * null days. Must run after `applyInstantOffsets` (for offset-suffixed hourly instants)
+ * and after `maskPrecipitationHours` (so zero-filled `precipitation_hours` on lag days
+ * are already null).
+ */
+export function describeHistoricalForecastRows(input: HistoricalForecastInput): string | undefined {
+  const { answeredAt, daily, dailyUnits, hourly, hourlyUnits, utcOffsetSeconds } = input;
+  if (!answeredAt || Number.isNaN(answeredAt.getTime()) || !Number.isFinite(utcOffsetSeconds)) {
+    return;
+  }
+
+  const answeredMs = answeredAt.getTime();
+  const answeredIso = answeredAt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const clauses: string[] = [];
+
+  const hourlyCols = weatherColumns(hourly, hourlyUnits);
+  if (hourly && hourlyCols.length > 0) {
+    let count = 0;
+    let first: string | undefined;
+    let last: string | undefined;
+    for (const [row, time] of hourly.time.entries()) {
+      const instantMs = Date.parse(time);
+      if (Number.isNaN(instantMs) || instantMs <= answeredMs) continue;
+      if (hourlyCols.some((values) => values[row] != null)) {
+        count += 1;
+        first ??= time;
+        last = time;
+      }
+    }
+    if (count > 0 && first !== undefined && last !== undefined) {
+      clauses.push(
+        count === 1
+          ? `hourly row ${first} (after response time)`
+          : `${count} hourly rows (${first} to ${last}, after response time)`,
+      );
+    }
+  }
+
+  const dailyCols = weatherColumns(daily, dailyUnits);
+  if (daily && dailyCols.length > 0) {
+    // Open-Meteo bounds daily rows at utc_offset_seconds (the zone's offset at answeredAt).
+    const localToday = new Date(answeredMs + utcOffsetSeconds * 1000).toISOString().slice(0, 10);
+    let inProgressDate: string | undefined;
+    const futureDates: string[] = [];
+    for (const [row, date] of daily.time.entries()) {
+      if (date < localToday) continue;
+      if (!dailyCols.some((values) => values[row] != null)) continue;
+      if (date === localToday) inProgressDate = date;
+      else futureDates.push(date);
+    }
+    if (inProgressDate !== undefined) {
+      clauses.push(
+        `daily row ${inProgressDate} (local day still in progress — incomplete, mixes forecast hours)`,
+      );
+    }
+    if (futureDates.length > 0) {
+      clauses.push(
+        futureDates.length === 1
+          ? `daily row ${futureDates[0]} (local day not yet started — entirely forecast)`
+          : `daily rows ${futureDates[0]} to ${futureDates.at(-1)} (local days not yet started — entirely forecast)`,
+      );
+    }
+  }
+
+  if (clauses.length === 0) return;
+  return `This archive response includes forecast data (Open-Meteo answered at ${answeredIso}): ${clauses.join('; ')}.`;
 }

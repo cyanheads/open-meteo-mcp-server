@@ -55,6 +55,8 @@ const NO_DATA_ENVELOPE = '{"error":true,"reason":"No data is available for this 
 
 const SWITCH_MODELS =
   "Switch to a model whose domain includes this coordinate (any global model does), or omit models to use the tool's global default. Retrying returns the same response.";
+const AIR_QUALITY_DOMAIN =
+  'The requested CAMS domain does not cover this coordinate — cams_europe covers Europe only. Set domains to "cams_global" for global coverage, or omit domains to let Open-Meteo choose automatically. Retrying returns the same response.';
 const gridRecovery = (dataset: string) =>
   `The ${dataset} dataset's grid does not cover this coordinate — request a point inside its coverage. Retrying returns the same response.`;
 /** Marine's per-call coverage-gap remedies, each closed by where no wave model has data. */
@@ -75,10 +77,24 @@ const NAN_GRID =
   ' — the response carried nan coordinates and no data blocks, which is how the endpoint reports a coordinate outside the grid it covers';
 
 /**
- * The five tools that reach a coverage gap, each in the shape and at a coordinate the
+ * The six tools that reach a coverage gap, each in the shape and at a coordinate the
  * live API answers that way, with the message the service already writes for it.
  */
 const COVERAGE_GAP_CASES = [
+  {
+    tool: definitions.openmeteoGetAirQualityTool,
+    input: {
+      latitude: 28.61,
+      longitude: 77.21,
+      start_date: '2024-11-16',
+      end_date: '2024-11-16',
+      hourly_variables: ['pm2_5'],
+      domains: 'cams_europe',
+    },
+    response: () => new Response(NO_DATA_ENVELOPE, { status: 400 }),
+    message: `Open-Meteo returned no data for this location (28.61, 77.21). ${AIR_QUALITY_DOMAIN}`,
+    recovery: AIR_QUALITY_DOMAIN,
+  },
   {
     tool: definitions.openmeteoGetForecastTool,
     input: {
@@ -199,7 +215,7 @@ describe('upstream failure contracts (#77)', () => {
   });
 
   describe('coverage_gap', () => {
-    it('is declared on exactly the five tools that reach it', () => {
+    it('is declared on exactly the six tools that reach it', () => {
       const declaring = Object.values(definitions)
         .filter((definition) => entryFor(definition as AnyDefinition, 'coverage_gap'))
         .map((definition) => definition.name)
@@ -208,7 +224,6 @@ describe('upstream failure contracts (#77)', () => {
     });
 
     it.each([
-      definitions.openmeteoGetAirQualityTool,
       definitions.openmeteoGetClimateTool,
       definitions.openmeteoGetElevationTool,
       definitions.openmeteoSearchLocationsTool,

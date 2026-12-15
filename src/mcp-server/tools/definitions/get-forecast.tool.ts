@@ -21,12 +21,15 @@ import {
   type ForecastParams,
   getOpenMeteoService,
 } from '@/services/open-meteo/open-meteo-service.js';
+import { hasPreviousRunVariables } from '@/services/open-meteo/previous-runs.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { currentMultiModelMessage } from '../current-input.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { elevationInput, elevationOutput } from '../elevation-input.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
 import { FORECAST_MODEL_NAMES, FORECAST_MODELS } from '../model-catalog.js';
-import { cleanNames, nameList } from '../name-input.js';
+import { cleanNames, findDelimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
+import { maskPrecipitationHours, withPrecipitationSumForHours } from '../precip-hours.js';
 import { formatCurrent, formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
   composeNotice,
@@ -49,14 +52,15 @@ import {
   narrowingWithModels,
   noCanvasLine,
   noCanvasNotice,
+  stagedPreviewSkipNotice,
+  stageInlineIfRequested,
   stageSpill,
-  unitsTrimmedNotice,
 } from '../spill-utils.js';
 import { azimuthInput, tiltInput, tiltNotice } from '../tilt-input.js';
 import {
-  BLANK_TIMEZONE_MESSAGE,
   frameInvalidTimezoneMessage,
   isInvalidTimezoneReason,
+  resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
   coverageGapContract,
@@ -104,9 +108,17 @@ const tooLargeRecovery = (narrowing: string): string =>
 const VARIABLE_RECOVERY =
   'Check the variable name against Open-Meteo docs. Common hourly: temperature_2m, precipitation, wind_speed_10m, relative_humidity_2m, cloud_cover, uv_index. Common daily: temperature_2m_max, temperature_2m_min, precipitation_sum.';
 
+const DEFAULT_TIMEZONE = 'auto';
+const FORMER_VARIABLE_CAP = 50;
+const FORMER_MODEL_CAP = FORECAST_MODELS.length;
+
+/** Notice emitted whenever `openmeteo_get_forecast` routes to Open-Meteo's Previous Runs API. */
+const PREVIOUS_RUNS_NOTICE =
+  'Routed to the Open-Meteo Previous Runs API because the request includes _previous_day0–_previous_day7 variables: each row’s timestamp is the valid time, and _previous_dayN is the value predicted N days earlier for that valid time.';
+
 export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
   description:
-    'Weather forecast for coordinates: hourly and/or daily variables for up to 16 days ahead, with optional past_days (up to 92) for recent history — or start_date and end_date together for specific dates inside that window, about 92 days back to 16 days ahead (a date outside it is rejected naming the window Open-Meteo serves today; older dates belong to openmeteo_get_historical). One window per call: a date range is mutually exclusive with forecast_days and a non-zero past_days, and needs both ends — a lone start_date or end_date is rejected. Use past_days or a date range instead of openmeteo_get_historical for dates within the last week, since the archive’s ERA5 components lag by about a week. Returns per-timestamp records — each hourly entry contains a "time" field (ISO 8601 with the UTC offset that instant observes, e.g. "2026-11-01T01:00-08:00") plus one key per requested variable; each daily entry contains a "time" field (YYYY-MM-DD) plus requested variables, with sunrise and sunset carrying an offset like hourly time. Common hourly variables: temperature_2m, precipitation, wind_speed_10m, relative_humidity_2m, cloud_cover, uv_index, apparent_temperature, precipitation_probability, weather_code, surface_pressure, visibility, wind_direction_10m, wind_gusts_10m, dew_point_2m. Common daily variables: temperature_2m_max, temperature_2m_min, precipitation_sum, wind_speed_10m_max, sunrise, sunset, uv_index_max, precipitation_hours, weather_code. Set current_variables for conditions at this instant — Open-Meteo serves those from 15-minute model data, which is more precise than picking the nearest hourly row, and the response carries a current object plus a current_units map, alongside either window. Set models to compare deterministic models side by side (e.g., ["ncep_gfs_seamless", "ecmwf_ifs025", "dwd_icon_seamless"]) — where they disagree, the forecast is uncertain. With 2+ models every hourly and daily key carries the model name as a suffix (temperature_2m_ecmwf_ifs025); with models omitted the data is Open-Meteo’s best_match blend. A wide window — a large past_days or date range plus many hourly variables — produces thousands of records; these spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. With canvas disabled they return a bounded preview instead. At least one of current_variables, hourly_variables, or daily_variables is required.',
+    'Weather forecast for coordinates: hourly and/or daily variables for up to 16 days ahead, with optional past_days (up to 92) for recent history — or start_date and end_date together for specific dates inside that window, about 92 days back to 16 days ahead (a date outside it is rejected naming the window Open-Meteo serves today; older observed weather belongs to openmeteo_get_historical). One window per call: a date range is mutually exclusive with forecast_days and a non-zero past_days, and needs both ends — a lone start_date or end_date is rejected. Use past_days or a date range instead of openmeteo_get_historical for dates within the last week, since the archive’s ERA5 components lag by about a week. For forecast verification against archived runs, append _previous_day0 through _previous_day7 to any hourly_variables or current_variables entry (e.g., "temperature_2m_previous_day1", "temperature_2m_previous_day3"): the call routes automatically to Open-Meteo’s Previous Runs API (most models archived from January 2024) in one request alongside any daily_variables, current_variables, models, and elevation, where each row’s timestamp is the valid time and _previous_dayN is the value predicted N days earlier (daily_variables does not support _previous_dayN). Returns per-timestamp records — each hourly entry contains a "time" field (ISO 8601 with the UTC offset that instant observes, e.g. "2026-11-01T01:00-08:00") plus one key per requested variable; each daily entry contains a "time" field (YYYY-MM-DD) plus requested variables, with sunrise and sunset carrying an offset like hourly time. Common hourly variables: temperature_2m, precipitation, wind_speed_10m, relative_humidity_2m, cloud_cover, uv_index, apparent_temperature, precipitation_probability, weather_code, surface_pressure, visibility, wind_direction_10m, wind_gusts_10m, dew_point_2m. Common daily variables: temperature_2m_max, temperature_2m_min, precipitation_sum, wind_speed_10m_max, sunrise, sunset, uv_index_max, precipitation_hours, weather_code. Set current_variables for conditions at this instant — Open-Meteo serves those from 15-minute model data, which is more precise than picking the nearest hourly row, and the response carries a current object plus a current_units map, alongside either window. Set models to compare deterministic models side by side (e.g., ["ncep_gfs_seamless", "ecmwf_ifs025", "dwd_icon_seamless"]) — where they disagree, the forecast is uncertain. With 2+ models every hourly and daily key carries the model name as a suffix (temperature_2m_ecmwf_ifs025); with models omitted the data is Open-Meteo’s best_match blend. A wide window — a large past_days or date range plus many hourly variables — produces thousands of records; these spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. At least one of current_variables, hourly_variables, or daily_variables is required.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -144,7 +156,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     {
       reason: 'invalid_timezone',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'timezone was blank, or upstream did not recognize the requested time zone.',
+      when: 'timezone contained only whitespace, or upstream did not recognize the requested time zone.',
       recovery:
         'Set timezone to "auto" or an exact IANA time-zone name such as "America/Los_Angeles", or omit it entirely to use the "auto" default.',
       retryable: false,
@@ -182,9 +194,9 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     {
       reason: 'date_out_of_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: "Upstream rejected start_date or end_date as outside the window the forecast endpoint serves — about 92 days back to 16 days ahead, counted on Open-Meteo's clock; its message names that window.",
+      when: 'Upstream rejected start_date or end_date as outside the window the endpoint serves — about 92 days back to 16 days ahead on the forecast endpoint, or from around January 2024 on the Previous Runs API when requesting lead-suffixed variables (e.g. temperature_2m_previous_day0 through temperature_2m_previous_day7); its message names that window.',
       recovery:
-        'Move start_date and end_date inside the window the message names and retry. For dates before it, use openmeteo_get_historical, whose archive reaches back to 1940.',
+        'Move start_date and end_date inside the window the message names and retry. For observed history before the forecast window, use openmeteo_get_historical (archive from 1940); for archived forecast runs past 92 days back, request lead-suffixed variables (e.g. temperature_2m_previous_day0 through temperature_2m_previous_day7) on hourly_variables or current_variables (Previous Runs archive starts around January 2024 for most models).',
       retryable: false,
     },
     coverageGapContract('forecast'),
@@ -216,16 +228,17 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       .min(-180)
       .max(180)
       .describe('Longitude in decimal degrees (e.g., -122.3321 for Seattle).'),
-    current_variables: nameList(50).describe(
-      'Variables to return for the current instant (e.g., ["temperature_2m", "precipitation", "wind_speed_10m", "weather_code"]). Uses Open-Meteo\'s 15-minute current-conditions data, so it answers "what is it doing right now?" without requesting an hourly series and picking a row. Takes the hourly variable names; a daily-only name such as precipitation_sum belongs in daily_variables and is rejected here. Satisfies the variable requirement on its own.',
+    elevation: elevationInput,
+    current_variables: nameList(FORMER_VARIABLE_CAP).describe(
+      'Variables to return for the current instant (e.g., ["temperature_2m", "precipitation", "wind_speed_10m", "weather_code"]). Uses Open-Meteo\'s 15-minute current-conditions data, so it answers "what is it doing right now?" without requesting an hourly series and picking a row. Takes the hourly variable names; a daily-only name such as precipitation_sum belongs in daily_variables and is rejected here. Append _previous_day0 through _previous_day7 (e.g., "temperature_2m_previous_day1") to route the call to Open-Meteo\'s Previous Runs API and fetch what was predicted N days earlier. Satisfies the variable requirement on its own.',
     ),
-    hourly_variables: nameList(50).describe(
-      'Hourly variables to fetch (e.g., ["temperature_2m", "precipitation", "wind_speed_10m", "relative_humidity_2m", "cloud_cover", "uv_index", "apparent_temperature"]). Hourly names only — a daily aggregate such as precipitation_sum or wind_speed_10m_max belongs in daily_variables and is rejected here. At least one of current_variables, hourly_variables, or daily_variables is required.',
+    hourly_variables: nameList(FORMER_VARIABLE_CAP).describe(
+      'Hourly variables to fetch (e.g., ["temperature_2m", "precipitation", "wind_speed_10m", "relative_humidity_2m", "cloud_cover", "uv_index", "apparent_temperature"]). Hourly names only — a daily aggregate such as precipitation_sum or wind_speed_10m_max belongs in daily_variables and is rejected here. Append _previous_day0 through _previous_day7 (e.g., "temperature_2m_previous_day1", "temperature_2m_previous_day3") to route the call to Open-Meteo\'s Previous Runs API and compare archived forecast runs at the same valid time (most models archived from January 2024). At least one of current_variables, hourly_variables, or daily_variables is required.',
     ),
-    daily_variables: nameList(50).describe(
-      'Daily summary variables (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum", "wind_speed_10m_max", "sunrise", "sunset", "uv_index_max"]). Daily names only — an hourly name such as cloud_cover or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary of an hourly variable use its published aggregate (cloud_cover_max, cloud_cover_mean, cloud_cover_min). At least one of current_variables, hourly_variables, or daily_variables is required.',
+    daily_variables: nameList(FORMER_VARIABLE_CAP).describe(
+      'Daily summary variables (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum", "wind_speed_10m_max", "sunrise", "sunset", "uv_index_max"]). Daily names only — an hourly name such as cloud_cover or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary of an hourly variable use its published aggregate (cloud_cover_max, cloud_cover_mean, cloud_cover_min). Does not support _previous_dayN lead-time suffixes (rejected upstream with HTTP 400), though daily_variables can accompany _previous_day0–_previous_day7 hourly_variables or current_variables in the same Previous Runs request. At least one of current_variables, hourly_variables, or daily_variables is required.',
     ),
-    models: nameList(FORECAST_MODELS.length).describe(
+    models: nameList(FORMER_MODEL_CAP).describe(
       `Deterministic forecast models to read from, to compare modeling centers side by side. Documented: ${FORECAST_MODEL_NAMES}. Older spellings such as gfs_seamless, icon_seamless, icon_d2, and gfs_hrrr still resolve. Omit to use Open-Meteo's best_match blend. With 2+ models every hourly and daily column and unit key is suffixed with the model name (temperature_2m_max_ecmwf_ifs025); one model keeps plain names. Regional models serve only their own domain: when every requested model misses the coordinate the call fails as coverage_gap, and when only some do, Open-Meteo drops those and the notice names them, or, when one model is left with unsuffixed columns, says the values cannot be attributed to a model. current_variables takes at most one model. A name outside this list is sent upstream rather than rejected here.`,
     ),
     forecast_days: z
@@ -247,7 +260,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
         'Include this many days of past data before today (0–92). Use for recent history — the archive’s ERA5 components lag by about a week. Default 0. Must stay 0 when start_date/end_date are used.',
       ),
     start_date: CalendarDateSchema.optional().describe(
-      'First day of a date range (YYYY-MM-DD, e.g., "2026-12-04"), for specific dates in place of forecast_days / past_days. Must fall inside the window the forecast endpoint serves — about 92 days back to 16 days ahead; older dates belong to openmeteo_get_historical. Requires end_date — the pair must be sent together, and neither combines with forecast_days or a non-zero past_days.',
+      'First day of a date range (YYYY-MM-DD, e.g., "2026-12-04"), for specific dates in place of forecast_days / past_days. Must fall inside the window the endpoint serves — about 92 days back to 16 days ahead on standard forecast calls (older observed weather belongs to openmeteo_get_historical), or back to around January 2024 when hourly_variables or current_variables includes _previous_day0–_previous_day7 (Previous Runs API). Requires end_date — the pair must be sent together, and neither combines with forecast_days or a non-zero past_days.',
     ),
     end_date: CalendarDateSchema.optional().describe(
       'Last day of the date range (YYYY-MM-DD, inclusive). Must be on or after start_date, inside the same window. Requires start_date — the pair must be sent together, and neither combines with forecast_days or a non-zero past_days.',
@@ -276,13 +289,19 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     azimuth: azimuthInput,
     timezone: z
       .string()
-      .default('auto')
+      .default(DEFAULT_TIMEZONE)
       .describe(
         'IANA timezone (e.g., "America/Los_Angeles") or "auto" to use the location\'s local timezone. Default "auto". The timezone from openmeteo_search_locations is ideal to pass here.',
       ),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token for wide past_days, date-range, or multi-variable queries. When a result is too large to return inline — driven by total payload size, so a wide multi-variable pull can spill at any row count — it spills to this canvas: pass the returned token to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it. Omit to create a fresh canvas.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full hourly/daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
     ),
+    stage: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Stage the full hourly/daily rows on a DataCanvas even when the response fits inline (truncated: false), so you can query them with openmeteo_dataframe_query. Pass canvas_id alongside it to add a table to an existing canvas, or omit canvas_id to create a fresh one. Ignored when there are no hourly or daily rows (a current_variables-only call) or when DataCanvas is disabled — the notice says so. Default false.',
+      ),
   }),
 
   output: z.object({
@@ -296,9 +315,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       .describe(
         'Longitude of the grid cell that answered (with models set, on the grid of the first listed model that covers the coordinate)',
       ),
-    elevation: z
-      .number()
-      .describe('Terrain elevation of the requested coordinate (meters), whichever cell answered'),
+    elevation: elevationOutput,
     timezone: z.string().describe('Resolved IANA timezone'),
     utc_offset_seconds: z
       .number()
@@ -380,7 +397,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present only when truncated is true AND DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) — absent otherwise, in which case the preview is all this response carries. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with hourly/daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -400,7 +417,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location and time); recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when the result spilled, either the canvas and table holding the full row set plus the two dataframe tools that read it, or — with DataCanvas disabled — why there is no canvas_id and how to reach the rows the preview omits.',
+        'Everything this response needs to say beyond the data, composed into one advisory: when _previous_day0–_previous_day7 variables routed the call to Open-Meteo’s Previous Runs API, that each row’s timestamp is the valid time and _previous_dayN is the value predicted N days earlier; columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location and time, or lead-time limits on _previous_dayN columns); recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, to forecast horizon / Previous Runs archive start (most models January 2024) / 0–7 day lead limits for unserved _previous_dayN columns, and otherwise to the location, the window, or the selected models; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown timestamp and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -422,6 +439,18 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
         'no_variables_requested',
         'Provide at least one of current_variables, hourly_variables, or daily_variables — blank or whitespace-only entries do not count.',
       );
+    }
+
+    const delimiterErr = findDelimiterOnlyError([
+      { field: 'current_variables', raw: args.current_variables, cleaned: input.current_variables },
+      { field: 'hourly_variables', raw: args.hourly_variables, cleaned: input.hourly_variables },
+      { field: 'daily_variables', raw: args.daily_variables, cleaned: input.daily_variables },
+      { field: 'models', raw: args.models, cleaned: input.models },
+    ]);
+    if (delimiterErr) {
+      throw ctx.fail('invalid_variable', delimiterErr.message, {
+        recovery: { hint: delimiterErr.hint },
+      });
     }
 
     // A current block comes from one model however many are sent, so it cannot sit beside a comparison.
@@ -494,23 +523,43 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       : { forecast_days: input.forecast_days ?? 7, past_days: input.past_days };
     const narrowing = narrowingWithModels(payloadNarrowing(input.start_date), input.models);
 
-    /*
-     * A blank timezone is omitted by the URL builder, so it reaches upstream as an
-     * absent parameter and resolves to GMT rather than the documented "auto". Reject it
-     * before the call — no documented workflow asks a caller to send one.
-     */
-    if (input.timezone.trim() === '') {
-      throw ctx.fail('invalid_timezone', BLANK_TIMEZONE_MESSAGE);
-    }
+    const tz = resolveTimezoneInput(input.timezone, DEFAULT_TIMEZONE);
+    if (!tz.ok) throw ctx.fail('invalid_timezone', tz.message);
+
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_forecast',
+      'current_variables',
+      input.current_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_forecast',
+      'hourly_variables',
+      input.hourly_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(
+      ctx,
+      'openmeteo_get_forecast',
+      'daily_variables',
+      input.daily_variables,
+      FORMER_VARIABLE_CAP,
+    );
+    noteOverFormerCap(ctx, 'openmeteo_get_forecast', 'models', input.models, FORMER_MODEL_CAP);
+
+    const { daily: upstreamDaily, addedSum } = withPrecipitationSumForHours(input.daily_variables);
 
     const service = getOpenMeteoService();
     const response = await service.getForecast(
       input.latitude,
       input.longitude,
       {
+        elevation: input.elevation,
         current: input.current_variables,
         hourly: input.hourly_variables,
-        daily: input.daily_variables,
+        daily: upstreamDaily,
         models: input.models,
         ...window,
         temperature_unit: input.temperature_unit,
@@ -519,7 +568,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
         cell_selection: input.cell_selection,
         tilt: input.tilt,
         azimuth: input.azimuth,
-        timezone: input.timezone,
+        timezone: tz.timezone,
       },
       ctx,
     );
@@ -564,28 +613,25 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     /*
      * Upstream renders every timestamp at the request-time offset; give each instant its
      * own before anything reads the blocks, so the notices, the inline budget, the
-     * records, and the staged rows all carry the same strings.
+     * records, and the staged rows all carry the same strings. Mask precipitation_hours
+     * against precipitation_sum right after, before inlineBudget, notices, reshaping, or
+     * staging read the daily block or its units.
      */
-    const { data, offsets } = applyInstantOffsets(response);
+    const { data: offsetData, offsets } = applyInstantOffsets(response);
+    const data = maskPrecipitationHours(offsetData, addedSum);
 
-    const rawHourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
-    const rawDailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
-    const rawCurrentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
+    const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
+    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
+    const currentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
 
-    /*
-     * Split the inline ceiling between the unit maps and the preview rows before
-     * anything is measured against it — the maps are part of the response, not free.
-     * The raw maps stay in scope: they drive the analysis below, so an entry the
-     * payload had to drop is still reported on.
-     */
-    const {
-      units: [hourlyUnits, dailyUnits, currentUnits],
-      omittedUnits,
-      rowBudget,
-    } = inlineBudget(data.current, rawHourlyUnits, rawDailyUnits, rawCurrentUnits);
+    // Charge the current block and full unit maps against the inline ceiling before measuring rows.
+    const { rowBudget } = inlineBudget(data.current, hourlyUnits, dailyUnits, currentUnits);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
+    if (hasPreviousRunVariables(input.hourly_variables, input.current_variables)) {
+      notice.add(PREVIOUS_RUNS_NOTICE);
+    }
 
     /*
      * Backstop for a name the catalog does not carry: the forecast endpoint parses some
@@ -603,7 +649,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     };
     notice.add(
       describeUnservedColumns(
-        undefinedUnitColumns(rawHourlyUnits, rawDailyUnits, rawCurrentUnits),
+        undefinedUnitColumns(hourlyUnits, dailyUnits, currentUnits),
         selection,
         {
           server: 'the endpoint',
@@ -624,26 +670,17 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
      * selection decides whom an all-null column is put on: dwd_icon_seamless returns
      * visibility empty under a real unit beside a ncep_hrrr_conus column with values.
      */
-    notice.add(describeCurrentGaps(findCurrentGaps(data.current, rawCurrentUnits)));
+    notice.add(describeCurrentGaps(findCurrentGaps(data.current, currentUnits)));
     notice.add(
       describeCoverageGaps(
-        findCoverageGaps('hourly', data.hourly, rawHourlyUnits, undefined, selection),
-        findCoverageGaps('daily', data.daily, rawDailyUnits, undefined, selection),
+        findCoverageGaps('hourly', data.hourly, hourlyUnits, undefined, selection),
+        findCoverageGaps('daily', data.daily, dailyUnits, undefined, selection),
       ),
     );
     // A tilted variable computed on a plane upstream filled in, under a name that says otherwise.
     notice.add(tiltNotice(input, input.hourly_variables, input.current_variables));
     // Daily aggregates upstream bounded at the request-time offset, not local midnight.
     notice.add(describeInstantOffsets(offsets));
-    notice.add(
-      unitsTrimmedNotice(
-        omittedUnits,
-        narrowingWithModels(
-          'fewer current_variables / hourly_variables / daily_variables',
-          input.models,
-        ),
-      ),
-    );
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : undefined;
@@ -667,6 +704,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
          * canvas, so the preview only has to show the columns and the leading rows.
          */
         const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, CANVAS_PREVIEW_CHARS);
+        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords, daily: dailyRecords }));
 
         return {
           latitude: data.latitude,
@@ -725,6 +763,15 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       };
     }
 
+    const staged = await stageInlineIfRequested({
+      canvas: getCanvas(),
+      canvasId: input.canvas_id,
+      ctx,
+      notice,
+      records: allRecords,
+      stage: input.stage,
+    });
+
     return {
       latitude: data.latitude,
       longitude: data.longitude,
@@ -734,15 +781,15 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       models: input.models,
       start_date: input.start_date,
       end_date: input.end_date,
-      record_count: allRecords.length,
+      record_count: staged?.rowCount ?? allRecords.length,
       current: data.current,
       hourly: hourlyRecords,
       daily: dailyRecords,
       current_units: currentUnits,
       hourly_units: hourlyUnits,
       daily_units: dailyUnits,
-      canvas_id: undefined,
-      table_name: undefined,
+      canvas_id: staged?.canvasId,
+      table_name: staged?.tableName,
       truncated: false,
     };
   },
@@ -761,8 +808,11 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     }
     lines.push(`**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`, '');
 
-    if (result.truncated && result.canvas_id) {
-      lines.push(canvasPointerLine(result.canvas_id, result.table_name ?? ''), '');
+    if (result.canvas_id) {
+      lines.push(
+        canvasPointerLine(result.canvas_id, result.table_name ?? '', result.truncated),
+        '',
+      );
     } else if (result.truncated) {
       lines.push(
         noCanvasLine(narrowingWithModels(payloadNarrowing(result.start_date), result.models)),
