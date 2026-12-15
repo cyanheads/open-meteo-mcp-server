@@ -150,16 +150,41 @@ describe('openmeteoSearchLocationsTool', () => {
     });
   });
 
-  it('no_results recovery covers both dropping an admin qualifier and querying the nearest town for a physical feature', async () => {
+  it('no_results recovery covers dropping a space-separated or partial qualifier and varying landmark coverage (#124)', async () => {
     mockGetGeocode.mockResolvedValue({ generationtime_ms: 0.1 });
     const input = openmeteoSearchLocationsTool.input.parse({ name: 'Baoding Hebei' });
     const hint = (await wireError(openmeteoSearchLocationsTool, input)).data?.recovery?.hint;
-    // Administrative-qualifier strand: drop the qualifier, search the bare name.
+    // Administrative-qualifier strand: drop a space-separated/partial qualifier, or use one exact comma qualifier.
     expect(hint).toMatch(/Baoding/);
+    expect(hint).toMatch(/Baoding Hebei/);
     expect(hint).toMatch(/drop|bare place name|qualifier/i);
-    // Gazetteer-feature strand: populated-places-only, query the nearest town instead.
-    expect(hint).toMatch(/populated places/i);
+    // Gazetteer-feature strand: landmark coverage varies (never claims populated places only), fall back to nearest town.
+    expect(hint).not.toMatch(/populated places only/i);
+    expect(hint).toMatch(/landmark/i);
     expect(hint).toMatch(/nearest town/i);
+  });
+
+  it('tool, name, and feature_code descriptions reflect comma qualifiers, IL precedence, landmark coverage, and PPLA vs PPLA2 (#124)', () => {
+    const desc = openmeteoSearchLocationsTool.description;
+    const nameDesc = openmeteoSearchLocationsTool.input.shape.name.description ?? '';
+    const featureDesc =
+      openmeteoSearchLocationsTool.output.shape.results.element.shape.feature_code.description ??
+      '';
+
+    for (const text of [desc, nameDesc]) {
+      expect(text).not.toMatch(/not "Paris, France"/i);
+      expect(text).not.toMatch(/populated places only/i);
+      expect(text).toMatch(/Paris, France/);
+      expect(text).toMatch(/Springfield, IL/);
+      expect(text).toMatch(/Baoding Hebei/);
+      expect(text).toMatch(/Illinois/);
+      expect(text).toMatch(/Israel/);
+      expect(text).toMatch(/landmark/i);
+    }
+
+    expect(featureDesc).toMatch(/"PPLA"\s*=\s*[^)]*state capital/i);
+    expect(featureDesc).toMatch(/"PPLA2"\s*=\s*[^)]*second-level|county seat/i);
+    expect(featureDesc).not.toMatch(/"PPLA2"\s*=\s*state capital/i);
   });
 
   it('no_results recovery names the full-administrative-name and romanized fallback for a short native-script query (#46)', async () => {
@@ -1075,6 +1100,348 @@ describe('openmeteoSearchLocationsTool count (#102)', () => {
     expect(tool.description).not.toMatch(/up to 10 |1–10/);
     expect(tool.enrichment?.notice?.description ?? '').toContain(
       'when count was above the geocoder’s maximum of 100',
+    );
+  });
+});
+
+describe('openmeteoSearchLocationsTool language normalization and extra qualifiers (#125)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Live upstream capture for Munich under language="de". */
+  const MUNICH_DE = {
+    id: 2867714,
+    name: 'München',
+    latitude: 48.13743,
+    longitude: 11.57549,
+    elevation: 524.0,
+    feature_code: 'PPLA',
+    country_code: 'DE',
+    timezone: 'Europe/Berlin',
+    population: 1505005,
+    country: 'Deutschland',
+    admin1: 'Bayern',
+    admin2: 'Regierungsbezirk Oberbayern',
+  };
+
+  /** Live upstream capture for Munich under language="pt". */
+  const MUNICH_PT = {
+    id: 2867714,
+    name: 'Munique',
+    latitude: 48.13743,
+    longitude: 11.57549,
+    elevation: 524.0,
+    feature_code: 'PPLA',
+    country_code: 'DE',
+    timezone: 'Europe/Berlin',
+    population: 1505005,
+    country: 'Alemanha',
+    admin1: 'Baviera',
+    admin2: 'Upper Bavaria',
+  };
+
+  /** Live upstream capture for Munich under English fallback. */
+  const MUNICH_EN = {
+    id: 2867714,
+    name: 'Munich',
+    latitude: 48.13743,
+    longitude: 11.57549,
+    elevation: 524.0,
+    feature_code: 'PPLA',
+    country_code: 'DE',
+    timezone: 'Europe/Berlin',
+    population: 1505005,
+    country: 'Germany',
+    admin1: 'Bavaria',
+    admin2: 'Upper Bavaria',
+  };
+
+  /** Live upstream capture for "Berlin, Germany, France" (France dropped upstream). */
+  const BERLIN_DE = {
+    id: 2950159,
+    name: 'Berlin',
+    latitude: 52.52437,
+    longitude: 13.41053,
+    elevation: 74.0,
+    feature_code: 'PPLC',
+    country_code: 'DE',
+    timezone: 'Europe/Berlin',
+    population: 3426354,
+    country: 'Germany',
+    admin1: 'State of Berlin',
+  };
+
+  /** Live upstream capture for "Paris, Texas, United States" (United States dropped upstream). */
+  const PARIS_TX = {
+    id: 4717560,
+    name: 'Paris',
+    latitude: 33.66094,
+    longitude: -95.55551,
+    elevation: 183.0,
+    feature_code: 'PPLA2',
+    country_code: 'US',
+    timezone: 'America/Chicago',
+    population: 24782,
+    country: 'United States',
+    admin1: 'Texas',
+    admin2: 'Lamar',
+  };
+
+  type SearchResult = Awaited<ReturnType<typeof runToolContract>>;
+
+  const noticeOf = (result: SearchResult) =>
+    (result.structuredContent as { notice?: string }).notice;
+
+  const trailerOf = (result: SearchResult) => {
+    const trailer = result.content.at(-1);
+    return renderedText(trailer?.type === 'text' ? trailer.text : '');
+  };
+
+  it.each([
+    ['DE', 'de', MUNICH_DE],
+    ['de-DE', 'de', MUNICH_DE],
+    ['  de-DE  ', 'de', MUNICH_DE],
+    ['pt_BR', 'pt', MUNICH_PT],
+    ['zh-Hans-CN', 'zh', SHANGHAI_ZH_RESULT],
+    ['ast', 'ast', MUNICH_EN],
+    ['YUE_HK', 'yue', SHANGHAI_ZH_RESULT],
+    ['', 'en', MUNICH_EN],
+    ['   ', 'en', MUNICH_EN],
+    ['EN', 'en', MUNICH_EN],
+    ['en-US', 'en', MUNICH_EN],
+  ])('normalizes language %j to %j with no notice', async (rawLanguage, expectedSent, fixture) => {
+    mockGetGeocode.mockResolvedValue({ results: [fixture] });
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, {
+      name: 'Munich',
+      language: rawLanguage,
+      count: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetGeocode).toHaveBeenCalledTimes(1);
+    expect(mockGetGeocode.mock.calls[0]?.[2]).toBe(expectedSent);
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it.each(['!!!', 'a', 'english', '12', '-de', '_en', 'dë'])(
+    'falls back invalid language %j to "en" with a notice quoting it on both surfaces',
+    async (badLanguage) => {
+      mockGetGeocode.mockResolvedValue({ results: [MUNICH_EN] });
+
+      const result = await runToolContract(openmeteoSearchLocationsTool, {
+        name: 'Munich',
+        language: badLanguage,
+        count: 1,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetGeocode).toHaveBeenCalledTimes(1);
+      expect(mockGetGeocode.mock.calls[0]?.[2]).toBe('en');
+      const notice = noticeOf(result);
+      expect(notice).toBeDefined();
+      expect(notice).toContain(`"${badLanguage}"`);
+      expect(notice).toMatch(/English/);
+      expect(trailerOf(result)).toBe(notice);
+    },
+  );
+
+  it.each(['EN', 'en-US', '', '   '])(
+    'runs the script-inferred retry when language %j resolves cleanly to "en"',
+    async (rawLanguage) => {
+      mockGetGeocode
+        .mockResolvedValueOnce({ generationtime_ms: 0.1 })
+        .mockResolvedValueOnce({ results: [SHANGHAI_ZH_RESULT] });
+
+      const result = await runToolContract(openmeteoSearchLocationsTool, {
+        name: '上海',
+        language: rawLanguage,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetGeocode).toHaveBeenCalledTimes(2);
+      expect(mockGetGeocode.mock.calls.map((c) => c[2])).toEqual(['en', 'zh']);
+      expect(result.structuredContent).toMatchObject({ effective_language: 'zh' });
+      expect(noticeOf(result)).toBeUndefined();
+    },
+  );
+
+  it('skips the script-inferred retry when language fell back to "en" from an invalid value', async () => {
+    mockGetGeocode.mockResolvedValue({ generationtime_ms: 0.1 });
+
+    const err = await wireError(openmeteoSearchLocationsTool, {
+      name: '上海',
+      language: '!!!',
+    });
+
+    expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(err.data?.reason).toBe('no_results');
+    expect(mockGetGeocode).toHaveBeenCalledTimes(1);
+    expect(mockGetGeocode.mock.calls[0]?.[2]).toBe('en');
+  });
+
+  it.each(['temperature_2m\ud800', 'en-\ud800', '\udc00'])(
+    'rejects a lone UTF-16 surrogate in language %j before any request, naming language',
+    async (badLanguage) => {
+      const err = await wireError(openmeteoSearchLocationsTool, {
+        name: 'Seattle',
+        language: badLanguage,
+      });
+
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.message).toBe(
+        'language contains a lone UTF-16 surrogate (half of a surrogate pair), which cannot be sent in a request URL. Remove it, or send the whole character.',
+      );
+      expect(mockGetGeocode).not.toHaveBeenCalled();
+    },
+  );
+
+  it('emits a notice quoting dropped text after a second comma in name', async () => {
+    mockGetGeocode.mockResolvedValue({ results: [BERLIN_DE] });
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, {
+      name: 'Berlin, Germany, France',
+      count: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetGeocode).toHaveBeenCalledTimes(1);
+    expect(mockGetGeocode.mock.calls[0]?.[0]).toBe('Berlin, Germany, France');
+    const notice = noticeOf(result);
+    expect(notice).toBeDefined();
+    expect(notice).toContain('"France"');
+    expect(trailerOf(result)).toBe(notice);
+  });
+
+  it('composes the dropped-qualifier notice with the low-confidence advisory on "Paris, Texas, United States"', async () => {
+    mockGetGeocode.mockResolvedValue({ results: [PARIS_TX] });
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, {
+      name: 'Paris, Texas, United States',
+      count: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const notice = noticeOf(result) ?? '';
+    expect(notice).toContain('"United States"');
+    expect(notice).toContain('Low-confidence match:');
+    expect(trailerOf(result)).toBe(notice);
+  });
+
+  it.each(['Paris, France', 'Berlin, Germany, ', 'Berlin, Germany,   '])(
+    'adds no dropped-qualifier notice for %j',
+    async (name) => {
+      mockGetGeocode.mockResolvedValue({ results: [BERLIN_DE] });
+
+      const result = await runToolContract(openmeteoSearchLocationsTool, {
+        name,
+        count: 1,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(noticeOf(result)).toBeUndefined();
+    },
+  );
+
+  it('keeps Markdown-active text in language and dropped qualifier raw in structuredContent.notice and escaped in content[]', async () => {
+    mockGetGeocode.mockResolvedValue({ results: [BERLIN_DE] });
+    const badLang = '*not_a_lang* [click](https://example.com)';
+    const dropped = '**France** _extra_ `code`';
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, {
+      name: `Berlin, Germany, ${dropped}`,
+      language: badLang,
+      count: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const notice = noticeOf(result);
+    expect(notice).toBeDefined();
+    expect(notice).toContain(`"${badLang}"`);
+    expect(notice).toContain(`"${dropped}"`);
+
+    const trailer = result.content.at(-1);
+    const rawTrailer = trailer?.type === 'text' ? trailer.text : '';
+    expect(rawTrailer).not.toContain(`"${badLang}"`);
+    expect(rawTrailer).not.toContain(`"${dropped}"`);
+    expect(renderedText(rawTrailer)).toBe(notice);
+  });
+
+  it('updates language and notice descriptions while keeping existing string schemas unchanged', () => {
+    const langDesc = openmeteoSearchLocationsTool.input.shape.language.description ?? '';
+    const noticeDesc = openmeteoSearchLocationsTool.enrichment?.notice?.description ?? '';
+    expect(langDesc).toMatch(/falls back to English or the native name/i);
+    expect(langDesc).toMatch(/primary subtag/i);
+    expect(noticeDesc).toMatch(/language/i);
+    expect(noticeDesc).toMatch(/second comma/i);
+
+    const schema = openmeteoSearchLocationsTool.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: Record<string, Record<string, unknown>> };
+    expect(schema.properties.language).toMatchObject({ type: 'string', default: 'en' });
+    expect(schema.properties.name).toMatchObject({ type: 'string', minLength: 1, maxLength: 100 });
+  });
+
+  describe('running time over caller-sized language values (#125)', () => {
+    const BASE = 5_000;
+    const LARGEST = 320_000;
+    const CPU_MICROS_PER_CHAR = 4;
+
+    async function asyncCpuMicrosPerCall(fn: () => Promise<void>, calls: number): Promise<number> {
+      const measure = async (n: number) => {
+        const before = process.threadCpuUsage();
+        for (let i = 0; i < n; i++) await fn();
+        const after = process.threadCpuUsage();
+        return after.user - before.user + (after.system - before.system);
+      };
+      const estimate = Math.max(await measure(1), 1);
+      const perBatch = Math.max(1, Math.min(calls, Math.floor(1_000_000 / (5 * estimate))));
+      let least = Number.POSITIVE_INFINITY;
+      for (let batch = 0; batch < 5; batch++) {
+        least = Math.min(least, Math.max(await measure(perBatch), 1) / perBatch);
+      }
+      return least;
+    }
+
+    const SHAPES: [string, (size: number) => string][] = [
+      [
+        'a single long line ending in a break',
+        (size) => `!${'§1*x'.repeat(Math.floor(size / 4))}\n!`,
+      ],
+      ['breaks throughout', (size) => `!${' *\r\n'.repeat(Math.floor(size / 4))}!`],
+    ];
+
+    it.each(SHAPES)(
+      'stays linear across normalization and notice rendering on %s',
+      async (_shape, build) => {
+        mockGetGeocode.mockResolvedValue({ results: [MUNICH_EN] });
+        const timeAt = (size: number) => {
+          const language = build(size);
+          return asyncCpuMicrosPerCall(
+            async () => {
+              await runToolContract(openmeteoSearchLocationsTool, {
+                name: 'Munich',
+                language,
+                count: 1,
+              });
+            },
+            Math.max(4, Math.ceil(200_000 / size)),
+          );
+        };
+
+        const base = await timeAt(BASE);
+        expect(base).toBeLessThan(BASE * CPU_MICROS_PER_CHAR);
+        let atLargest = base;
+        for (let size = BASE * 2; size <= LARGEST; size *= 2) {
+          atLargest = await timeAt(size);
+          expect(atLargest, `${size} characters`).toBeLessThan(size * CPU_MICROS_PER_CHAR);
+        }
+
+        const span = LARGEST / BASE;
+        expect(atLargest / base).toBeLessThan(4 * span);
+      },
+      0,
     );
   });
 });

@@ -5,7 +5,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
@@ -40,6 +40,71 @@ const SCRIPT_LANGUAGES: [RegExp, string][] = [
 
 function inferLanguageFromScript(name: string): string | undefined {
   return SCRIPT_LANGUAGES.find(([pattern]) => pattern.test(name))?.[1];
+}
+
+/** Primary language subtag accepted by Open-Meteo's geocoding index: 2 or 3 ASCII letters. */
+const PRIMARY_LANGUAGE_SUBTAG = /^[a-z]{2,3}$/;
+
+interface NormalizedLanguage {
+  /** True when `raw` resolved cleanly to `"en"` (omitted, blank, `"EN"`, `"en-US"`), enabling script retry. */
+  readonly allowScriptRetry: boolean;
+  /** Normalized language code sent to Open-Meteo (`"en"` on fallback). */
+  readonly language: string;
+  /** Notice when `raw` could not be normalized to a 2–3 letter primary subtag. */
+  readonly notice?: string;
+}
+
+/**
+ * Normalize caller-supplied `language` to a lowercase two- or three-letter primary
+ * subtag. Rejects lone UTF-16 surrogates before normalization so invalid surrogate
+ * sequences still fail validation naming `language` before any upstream request.
+ * Blank values resolve cleanly to `"en"` with no notice; any other value whose primary
+ * subtag (before `-` or `_`) is not 2–3 ASCII letters falls back to `"en"` with a notice
+ * quoting the raw value and disables the script-inferred retry.
+ */
+function normalizeLanguage(raw: string): NormalizedLanguage {
+  if (!raw.isWellFormed()) {
+    throw validationError(
+      'language contains a lone UTF-16 surrogate (half of a surrogate pair), which cannot be sent in a request URL. Remove it, or send the whole character.',
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return { language: 'en', allowScriptRetry: true };
+
+  // Inspect only up to index 4: a primary subtag longer than 3 chars cannot match 2–3 letters.
+  let sep = -1;
+  const bound = Math.min(trimmed.length, 4);
+  for (let i = 0; i < bound; i++) {
+    const ch = trimmed.charCodeAt(i);
+    if (ch === 45 /* - */ || ch === 95 /* _ */) {
+      sep = i;
+      break;
+    }
+  }
+  const primary = (sep === -1 ? trimmed.slice(0, 4) : trimmed.slice(0, sep)).toLowerCase();
+  if (PRIMARY_LANGUAGE_SUBTAG.test(primary)) {
+    return { language: primary, allowScriptRetry: primary === 'en' };
+  }
+  return {
+    language: 'en',
+    allowScriptRetry: false,
+    notice: `Unrecognized language "${raw}" — expected a two- or three-letter ISO 639 code (e.g. "en", "de", "zh"), so results are in English ("en").`,
+  };
+}
+
+/**
+ * Non-blank text after a second comma in `name`, trimmed, or `undefined` when absent.
+ *
+ * Open-Meteo's geocoder reads only the place name before the first comma and one
+ * qualifier between the first and second comma, discarding everything after the second.
+ */
+function extraQualifier(name: string): string | undefined {
+  const first = name.indexOf(',');
+  if (first === -1) return;
+  const second = name.indexOf(',', first + 1);
+  if (second === -1) return;
+  const dropped = name.slice(second + 1).trim();
+  return dropped === '' ? undefined : dropped;
 }
 
 /**
@@ -106,7 +171,7 @@ function normalizeResults(results: GeocodingResult[] | undefined) {
 
 export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
   description:
-    'Resolve a place name to ranked coordinate matches with country, region, elevation, timezone, and population. Required prerequisite for name-based queries — all weather tools take latitude/longitude, not place names. Search by a bare place name (city, region, or landmark); never fold a qualifier into it — pass "Baoding", not "Baoding Hebei", and "Paris", not "Paris, France". To disambiguate places that share a name, set the country input (ISO 3166-1 alpha-2, e.g. "US") and/or read the admin1 and country fields on each ranked result — admin1 is a result field for choosing among matches, not a search input. Returns up to count matches (default 5, at most 100), ranked by population and relevance.',
+    'Resolve a place name to ranked coordinate matches with country, region, elevation, timezone, and population. Required prerequisite for name-based queries — all weather tools take latitude/longitude, not place names. Search by a bare place name ("Paris", "Mount Rainier") or with one exact qualifier after a comma: a country name, a two-letter country code, a first-level administrative area, or that area’s abbreviation ("Paris, France", "Springfield, IL"). Only the text between the first and second comma is used; a space-separated suffix ("Baoding Hebei") or partial qualifier ("Springfield, Illin") can miss. An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel), so use the country input (ISO 3166-1 alpha-2, e.g. "US", "IL") for unambiguous country filtering and read admin1 and country on each ranked result. Populated places, countries, and some landmarks are indexed, though landmark coverage varies. Returns up to count matches (default 5, at most 100), ranked by population and relevance.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -115,7 +180,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The search returned no matching places.',
       recovery:
-        'If a region or country qualifier was folded into name, drop it and search the bare place name ("Baoding", not "Baoding Hebei") — use the country input or read admin1 on the results to disambiguate. A one- or two-character native-script name ("서울", "大阪", "東京") is matched only against an index entry of exactly that length, so retry with the full administrative name ("서울특별시", "大阪市", "東京都") or the romanized name ("Seoul", "Osaka", "Tokyo") — setting language alone will not resolve it. The index covers populated places only: a physical feature or landmark ("Sahara Desert") often will not resolve, so search the nearest town or city instead. Otherwise check the spelling.',
+        'If a space-separated or partial qualifier was folded into name ("Baoding Hebei", "Springfield, Illin"), drop it to search the bare place name ("Baoding") or use one exact comma qualifier ("Springfield, IL", "Paris, France") — or use the country input and read admin1 on the results to disambiguate. A one- or two-character native-script name ("서울", "大阪", "東京") is matched only against an index entry of exactly that length, so retry with the full administrative name ("서울특별시", "大阪市", "東京都") or the romanized name ("Seoul", "Osaka", "Tokyo") — setting language alone will not resolve it. Landmark and physical-feature coverage varies (e.g. "Mount Rainier" resolves, while "Sahara Desert" and "Banzai Pipeline" do not), so if a landmark misses, search the nearest town or city instead. Otherwise check the spelling.',
       retryable: false,
     },
     {
@@ -145,7 +210,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       .min(1)
       .max(100)
       .describe(
-        'Place name to search — a bare city, region, or landmark ("Seattle", "Mount Rainier"). Do not fold in a region or country qualifier ("Baoding", not "Baoding Hebei"); use the country input to disambiguate. A one- or two-character native-script name ("서울", "大阪") needs the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka") — see the language field. Weather tools require coordinates — use the lat/lon from this result.',
+        'Place name to search — a bare city, region, or landmark ("Seattle", "Mount Rainier"), or a name followed by one exact comma qualifier: a country name, two-letter country code, first-level administrative area, or its abbreviation ("Paris, France", "Springfield, IL"). Only text between the first and second comma is used; text after a second comma is ignored and reported in notice. Avoid space-separated suffixes ("Baoding", not "Baoding Hebei") or partial qualifiers ("Springfield, Illin"). An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel); use the country input for unambiguous country filtering. Landmark coverage varies. A one- or two-character native-script name ("서울", "大阪") needs the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka") — see the language field. Weather tools require coordinates — use the lat/lon from this result.',
       ),
     country: z
       .string()
@@ -193,7 +258,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       .string()
       .default('en')
       .describe(
-        'Language for matching and returning place names (ISO 639-1, e.g., "en", "de", "zh"). The API matches name against the localized index for this language, so set it to match the script of name — e.g. language "zh" for "上海", "ru" for "Москва". This resolves a native-script name of three or more characters, which is matched by normalized prefix; a one- or two-character name must equal an index entry exactly, so setting language alone will not find "서울" or "大阪" — retry those with the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka"). Default "en"; a query in a recognized non-Latin script (CJK, Hangul, Cyrillic, Arabic, Greek, Hebrew, Thai, Devanagari) that misses under "en" is retried once with the language inferred from its script, and effective_language on the response names that language when the retry supplied the results.',
+        'Language for matching and returning place names (two- or three-letter ISO 639 code, e.g., "en", "de", "zh"; trimmed, lowercased, and cut on "-" or "_" to the primary subtag, so "DE", "de-DE", "pt_BR", and "zh-Hans-CN" resolve to "de", "pt", and "zh"). A code without translations falls back to English or the native name. Blank values use "en"; a value whose primary subtag is not two or three ASCII letters falls back to "en" and is reported in notice. The API matches name against the localized index for this language, so set it to match the script of name — e.g. language "zh" for "上海", "ru" for "Москва". This resolves a native-script name of three or more characters, which is matched by normalized prefix; a one- or two-character name must equal an index entry exactly, so setting language alone will not find "서울" or "大阪" — retry those with the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka"). Default "en"; a query in a recognized non-Latin script (CJK, Hangul, Cyrillic, Arabic, Greek, Hebrew, Thai, Devanagari) that misses under a clean "en" selection (omitted, blank, "EN", "en-US") is retried once with the language inferred from its script, and effective_language on the response names that language when the retry supplied the results.',
       ),
   }),
 
@@ -234,7 +299,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
             feature_code: z
               .string()
               .describe(
-                'GeoNames feature code describing the place type (e.g., "PPLA2" = state capital city, "PPL" = populated place)',
+                'GeoNames feature code describing the place type (e.g., "PPLA" = first-order administrative seat / state capital, "PPLA2" = second-order administrative seat / county seat, "PPL" = populated place, "MT" = mountain)',
               ),
           })
           .describe('A single geocoding result with coordinates and administrative context'),
@@ -250,7 +315,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: when count was above the geocoder’s maximum of 100, the requested and the applied count; and when the top match’s population is null or under 100,000 — the shape a historic or colonial exonym returns, where the upstream index answers with an unrelated small feature and never surfaces the modern city — the returned place, country, and feature_code, with a request to verify the coordinates or retry with the place’s current official name. Never changes results.',
+        'Everything this response needs to say beyond the data, composed into one advisory: when count was above the geocoder’s maximum of 100, the requested and the applied count; when language could not be normalized to a two- or three-letter primary subtag, the raw value and that results are in English; when non-blank text followed a second comma in name, the ignored text; and when the top match’s population is null or under 100,000 — the shape a historic or colonial exonym returns, where the upstream index answers with an unrelated small feature and never surfaces the modern city — the returned place, country, and feature_code, with a request to verify the coordinates or retry with the place’s current official name. Never changes results.',
       ),
     effective_language: z
       .string()
@@ -261,7 +326,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
   },
 
   enrichmentTrailer: {
-    // The notice quotes the upstream place name, so it is escaped on the rendered line only.
+    // The notice quotes caller inputs and the upstream place name, so it is escaped on the rendered line only.
     notice: { render: renderNotice },
     effective_language: { label: 'Effective language' },
   },
@@ -269,6 +334,12 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
   async handler(input, ctx) {
     const service = getOpenMeteoService();
     const country = input.country?.toUpperCase();
+    const {
+      language,
+      allowScriptRetry,
+      notice: languageNotice,
+    } = normalizeLanguage(input.language);
+    const droppedQualifier = extraQualifier(input.name);
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
 
@@ -289,13 +360,13 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       );
     }
 
-    const response = await service.getGeocode(input.name, count, input.language, country, ctx);
+    const response = await service.getGeocode(input.name, count, language, country, ctx);
     let results = normalizeResults(response.results);
 
     // Native-script fallback: the "en" index has no entry for e.g. "上海", so an
-    // empty first pass under the default language retries once with a language
+    // empty first pass under a clean "en" selection retries once with a language
     // inferred from the query's script.
-    if (results.length === 0 && input.language === 'en') {
+    if (results.length === 0 && allowScriptRetry) {
       const inferred = inferLanguageFromScript(input.name);
       if (inferred) {
         ctx.log.info('Retrying geocode with script-inferred language', {
@@ -311,6 +382,13 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
 
     if (results.length === 0) {
       throw ctx.fail('no_results', `No places found matching "${input.name}".`);
+    }
+
+    notice.add(languageNotice);
+    if (droppedQualifier !== undefined) {
+      notice.add(
+        `The geocoder uses only one qualifier after a comma, so "${droppedQualifier}" after the second comma was ignored; use the country input to filter by country alongside an administrative qualifier.`,
+      );
     }
 
     /*
