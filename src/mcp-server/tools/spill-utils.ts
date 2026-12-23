@@ -548,7 +548,7 @@ export async function stageOnCanvas(
  *     or `stageSpill`, which would throw on an empty schema);
  *   - DataCanvas is disabled (`CANVAS_PROVIDER_TYPE=none`, `canvas === undefined`);
  *   - the named canvas is unknown or expired and the canvas cap leaves no room for a
- *     fresh one. The cap still fails a call that named no canvas, or a live one.
+ *     fresh one. The cap still fails a call that named no canvas; a live one never meets it.
  */
 export async function stageInlineIfRequested(
   options: StagingRequest & {
