@@ -15,27 +15,30 @@ import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { elevationInput, elevationOutput } from '../elevation-input.js';
+import { applyInstantOffsets } from '../instant-offsets.js';
 import { CLIMATE_MODEL_LIST, CLIMATE_MODELS, DEFAULT_CLIMATE_MODEL } from '../model-catalog.js';
+import { describeMoonlessRows } from '../moon-events.js';
 import { cleanNames, delimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
+import { readPolarDays, withBothSunEvents } from '../polar-days.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
   composeNotice,
-  describeCoverageGaps,
-  findCoverageGaps,
+  describeInstantOffsets,
+  describeNullValues,
+  describePolarDays,
   renderNotice,
 } from '../response-notice.js';
 import {
   boundedPreview,
   CANVAS_PREVIEW_CHARS,
   canvasPointerLine,
-  canvasPointerNotice,
   exceedsInlineBudget,
   inlineBudget,
   noCanvasLine,
   noCanvasNotice,
   stagedPreviewSkipNotice,
   stageInlineIfRequested,
-  stageSpill,
+  stageOnCanvas,
 } from '../spill-utils.js';
 import {
   dailyDateShiftNotice,
@@ -193,10 +196,10 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       .string()
       .default(DEFAULT_TIMEZONE)
       .describe(
-        'IANA timezone, "GMT", or "auto". Default "GMT" (preserves original daily model dates; a positive UTC offset labels each daily value one day after its model date).',
+        'IANA timezone, "GMT", or "auto". Default "GMT" (preserves original daily model dates; a positive UTC offset labels each daily model value one day after its model date).',
       ),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token to stage this response onto. When supplied, stages the full daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set. An unknown or expired canvas_id gets a fresh canvas too, and the notice says so.',
     ),
     stage: z
       .boolean()
@@ -238,7 +241,7 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
     daily: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable — per-model suffixed keys when 2+ models were requested (e.g. temperature_2m_max_CMCC_CM2_VHR4). Null values mean the model does not carry that variable. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable — per-model suffixed keys when 2+ models were requested (e.g. temperature_2m_max_CMCC_CM2_VHR4). sunrise, sunset, moonrise, and moonset carry the UTC offset their instant observes in timezone, e.g. "2026-07-08T05:20-07:00". Null values mean the model does not carry that variable, except that a null moonrise or moonset means that event did not happen in the 24 hours that row covers. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     daily_units: z
       .record(z.string(), z.string())
@@ -250,7 +253,7 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its per-model columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or canvas_id) with daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its per-model columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -270,7 +273,7 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: when the response uses a positive UTC offset (utc_offset_seconds > 0), that each daily value is labelled one day after its model date and that timezone: "GMT" keeps the original model dates; columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); recognized variables that came back null under a real unit, with the dates that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown date and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: when the response uses a positive UTC offset (utc_offset_seconds > 0), that each daily model value is labelled one day after its model date and that timezone: "GMT" keeps the original model dates; columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); recognized variables that came back null under a real unit, with the dates that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; the dates the sun stays up or stays down, on which sunrise and sunset are both 00:00 at the UTC offset Open-Meteo applied, not events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at the UTC offset Open-Meteo applied, per model where models differ; that every sun and moon event is given at that one offset when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown date and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -338,15 +341,17 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
     );
     noteOverFormerCap(ctx, 'openmeteo_get_climate', 'models', input.models, FORMER_MODEL_CAP);
 
+    const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(dailyVariables);
+
     const service = getOpenMeteoService();
-    const data = await service.getClimate(
+    const response = await service.getClimate(
       input.latitude,
       input.longitude,
       {
         elevation: input.elevation,
         start_date: input.start_date,
         end_date: input.end_date,
-        daily: dailyVariables,
+        daily: upstreamDaily,
         models,
         temperature_unit: input.temperature_unit,
         wind_speed_unit: input.wind_speed_unit,
@@ -357,12 +362,12 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       ctx,
     );
 
-    if (data.error) {
-      const reason = data.reason ?? '';
-      if (isInvalidTimezoneReason(data.reason)) {
+    if (response.error) {
+      const reason = response.reason ?? '';
+      if (isInvalidTimezoneReason(response.reason)) {
         throw ctx.fail(
           'invalid_timezone',
-          frameInvalidTimezoneMessage(data.reason, DEFAULT_TIMEZONE),
+          frameInvalidTimezoneMessage(response.reason, DEFAULT_TIMEZONE),
         );
       }
       /*
@@ -389,19 +394,27 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
        */
       throw ctx.fail(
         'invalid_variable',
-        frameInvalidVariableMessage(data.reason, 'variable or model'),
+        frameInvalidVariableMessage(response.reason, 'variable or model'),
         input.models ? undefined : { recovery: { hint: VARIABLE_RECOVERY } },
       );
     }
 
-    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
+    /*
+     * Upstream renders sunrise, sunset, moonrise, and moonset at the request-time offset;
+     * give each its own before anything reads the block. The rows themselves are the
+     * model's fixed days, which no local midnight bounds. Polar dates are read off
+     * upstream's own strings first, where the sun event added for that is dropped.
+     */
+    const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
+    const { data, offsets } = applyInstantOffsets(requestedData, 'model-day');
 
-    // Charge full unit map against the inline ceiling before measuring rows.
-    const { rowBudget } = inlineBudget(undefined, dailyUnits);
+    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
-    notice.add(dailyDateShiftNotice(data.utc_offset_seconds, data.timezone));
+    notice.add(
+      dailyDateShiftNotice(data.utc_offset_seconds, data.timezone, Object.keys(data.daily ?? {})),
+    );
 
     /*
      * Backstop for a name the CMIP6 endpoint parses but does not serve: it shares the
@@ -433,8 +446,17 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       variables: dailyVariables,
     };
     notice.add(
-      describeCoverageGaps(findCoverageGaps('daily', data.daily, dailyUnits, undefined, selection)),
+      describeNullValues(
+        { daily: data.daily, dailyUnits, utcOffsetSeconds: data.utc_offset_seconds },
+        selection,
+      ),
     );
+    // Dates whose sunrise and sunset are day boundaries: the sun crosses no horizon on them.
+    notice.add(describePolarDays(polarDays, input.models));
+    // Rows with no moonrise or moonset, whose null is the answer rather than missing data.
+    notice.add(describeMoonlessRows(data, input.models));
+    // Sun and moon events left at the request-time offset, when this server cannot place them.
+    notice.add(describeInstantOffsets(offsets));
 
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : [];
     const dateRange = {
@@ -442,13 +464,20 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
       end: (dailyRecords[dailyRecords.length - 1]?.time as string) ?? input.end_date,
     };
 
+    // What the rows can take once the unit map and the notice are charged, so after the notice is composed.
+    const { rowBudget } = inlineBudget({ noticeChars: notice.chars }, dailyUnits);
+
     // DataCanvas spillover for payloads too large to return inline
     if (exceedsInlineBudget(dailyRecords, rowBudget)) {
       const canvas = getCanvas();
       if (canvas) {
-        const instance = await canvas.acquire(input.canvas_id, ctx);
-        const handle = await stageSpill(instance, dailyRecords, ctx.signal);
-        notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+        const staged = await stageOnCanvas({
+          canvas,
+          canvasId: input.canvas_id,
+          ctx,
+          notice,
+          records: dailyRecords,
+        });
         notice.add(stagedPreviewSkipNotice({ daily: dailyRecords }));
 
         return {
@@ -458,12 +487,12 @@ export const openmeteoGetClimateTool = tool('openmeteo_get_climate', {
           timezone: data.timezone,
           models,
           date_range: dateRange,
-          record_count: handle.rowCount,
+          record_count: staged.rowCount,
           // The canvas preview budget, since every row is staged: the leading rows only.
           daily: boundedPreview(dailyRecords, CANVAS_PREVIEW_CHARS),
           daily_units: dailyUnits,
-          canvas_id: instance.canvasId,
-          table_name: handle.tableName,
+          canvas_id: staged.canvasId,
+          table_name: staged.tableName,
           truncated: true,
         };
       }

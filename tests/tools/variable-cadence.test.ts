@@ -9,12 +9,79 @@ import {
   ENSEMBLE_CADENCE,
   FORECAST_CADENCE,
   findCadenceMismatches,
+  findSeasonalMismatches,
   HISTORICAL_CADENCE,
   MARINE_CADENCE,
   undefinedUnitColumns,
 } from '@/mcp-server/tools/variable-cadence.js';
+import { BOTH_LISTS, MONTHLY_ONLY, WEEKLY_ONLY } from '../helpers/seasonal-names.js';
+
+describe('findSeasonalMismatches', () => {
+  it('reports each of the 67 single-list names in the other list and none in its own', () => {
+    const wrong = findSeasonalMismatches(WEEKLY_ONLY, MONTHLY_ONLY);
+    expect(wrong.map(({ variable, belongsIn }) => [variable, belongsIn])).toEqual([
+      ...WEEKLY_ONLY.map((name) => [name, 'weekly_variables']),
+      ...MONTHLY_ONLY.map((name) => [name, 'monthly_variables']),
+    ]);
+    expect(wrong).toHaveLength(67);
+    expect(findSeasonalMismatches(MONTHLY_ONLY, WEEKLY_ONLY)).toEqual([]);
+  });
+
+  it('passes the 35 names in both lists and an unknown name either way', () => {
+    const names = [...BOTH_LISTS, 'a_variable_open_meteo_added_later'];
+    expect(BOTH_LISTS).toHaveLength(35);
+    expect(findSeasonalMismatches(names, names)).toEqual([]);
+  });
+
+  it('offers no alternative the tool would refuse as mislabeled', () => {
+    const offered = findSeasonalMismatches(WEEKLY_ONLY, MONTHLY_ONLY).flatMap(
+      ({ alternatives }) => alternatives,
+    );
+    expect(new Set(offered)).toEqual(
+      new Set(['temperature_2m_anomaly', 'precipitation_anomaly', 'pressure_msl_anomaly']),
+    );
+  });
+});
 
 describe('findCadenceMismatches', () => {
+  it.each([
+    ['forecast', FORECAST_CADENCE],
+    ['historical', HISTORICAL_CADENCE],
+    ['marine', MARINE_CADENCE],
+    ['ensemble', ENSEMBLE_CADENCE],
+  ])('knows the three moon variables as daily on the %s endpoint (#141)', (_endpoint, catalog) => {
+    const moon = ['moonrise', 'moonset', 'moon_phase'];
+
+    expect(findCadenceMismatches(catalog, undefined, moon)).toEqual([]);
+    expect(findCadenceMismatches(catalog, moon, undefined)).toEqual(
+      moon.map((variable) => ({
+        variable,
+        passedIn: 'hourly_variables',
+        belongsIn: 'daily_variables',
+        alternatives: [],
+      })),
+    );
+  });
+
+  it('knows the six archive soil names served hourly only (#141)', () => {
+    const soil = [
+      'soil_temperature_0_to_100cm',
+      'soil_moisture_0_to_100cm',
+      'soil_moisture_index_0_to_7cm',
+      'soil_moisture_index_7_to_28cm',
+      'soil_moisture_index_28_to_100cm',
+      'soil_moisture_index_0_to_100cm',
+    ];
+
+    expect(findCadenceMismatches(HISTORICAL_CADENCE, soil, undefined)).toEqual([]);
+    expect(
+      findCadenceMismatches(HISTORICAL_CADENCE, undefined, soil).map(({ variable, belongsIn }) => [
+        variable,
+        belongsIn,
+      ]),
+    ).toEqual(soil.map((name) => [name, 'hourly_variables']));
+  });
+
   it('isolates the single offender out of a list of valid daily siblings (#26)', () => {
     const mismatches = findCadenceMismatches(FORECAST_CADENCE, undefined, [
       'sunrise',
@@ -201,6 +268,16 @@ describe('describeCadenceMismatches', () => {
     expect(text).toContain('precipitation_sum is not valid in hourly_variables');
     expect(text).toContain('Move it to daily_variables');
     expect(text).toContain('stay in hourly_variables with precipitation.');
+  });
+
+  it('words an hourly variable in daily_variables, and one with no counterpart after it, exactly', () => {
+    expect(
+      describeCadenceMismatches(
+        findCadenceMismatches(FORECAST_CADENCE, ['sunset'], ['cloud_cover', 'is_day']),
+      ),
+    ).toBe(
+      'sunset is not valid in hourly_variables — Open-Meteo publishes it as a daily variable. Move it to daily_variables or remove it. cloud_cover is not valid in daily_variables — Open-Meteo publishes it as an hourly variable. Move it to hourly_variables, or stay in daily_variables with cloud_cover_max, cloud_cover_mean, cloud_cover_min. is_day is not valid in daily_variables — Open-Meteo publishes it as an hourly variable. Move it to hourly_variables or remove it.',
+    );
   });
 
   it('falls back to "or remove it" when the endpoint publishes no counterpart', () => {

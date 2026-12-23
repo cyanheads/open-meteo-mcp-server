@@ -19,6 +19,7 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
+import { applyInstantOffsets } from '../instant-offsets.js';
 import { countMembers, describeModelColumns, membersByModel } from '../member-columns.js';
 import {
   DEFAULT_FLOOD_MODEL,
@@ -28,20 +29,22 @@ import {
   FLOOD_MODEL_NAMES,
   FLOOD_SEAMLESS_SWITCH_DATE,
 } from '../model-catalog.js';
+import { describeMoonlessRows } from '../moon-events.js';
 import { cleanNames, delimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
+import { readPolarDays, withBothSunEvents } from '../polar-days.js';
 import { formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
   byEnsembleVariable,
   composeNotice,
-  describeCoverageGaps,
-  findCoverageGaps,
+  describeInstantOffsets,
+  describeNullValues,
+  describePolarDays,
   renderNotice,
 } from '../response-notice.js';
 import {
   boundedPreview,
   CANVAS_PREVIEW_CHARS,
   canvasPointerLine,
-  canvasPointerNotice,
   exceedsInlineBudget,
   inlineBudget,
   narrowingWithModels,
@@ -49,7 +52,7 @@ import {
   noCanvasNotice,
   stagedPreviewSkipNotice,
   stageInlineIfRequested,
-  stageSpill,
+  stageOnCanvas,
 } from '../spill-utils.js';
 import {
   dailyDateShiftNotice,
@@ -240,10 +243,10 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .string()
       .default(DEFAULT_TIMEZONE)
       .describe(
-        'IANA timezone, "GMT", or "auto". Default "GMT" (preserves original daily model dates; a positive UTC offset labels each daily value one day after its model date).',
+        'IANA timezone, "GMT", or "auto". Default "GMT" (preserves original daily model dates; a positive UTC offset labels each daily model value one day after its model date).',
       ),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token to stage this response onto. When supplied, stages the full daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set. An unknown or expired canvas_id gets a fresh canvas too, and the notice says so.',
     ),
     stage: z
       .boolean()
@@ -281,7 +284,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     daily: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable containing discharge in m³/s — per model, suffixed with the model name (river_discharge_consolidated_v4), when 2+ models were requested — or null for coordinates outside GloFAS coverage and days the selected model does not serve. With ensemble: true, also river_discharge_member01 … river_discharge_member50 per model. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-day records with "time" (YYYY-MM-DD) + one key per requested variable containing discharge in m³/s — per model, suffixed with the model name (river_discharge_consolidated_v4), when 2+ models were requested — or null for coordinates outside GloFAS coverage and days the selected model does not serve. With ensemble: true, also river_discharge_member01 … river_discharge_member50 per model. sunrise, sunset, moonrise, and moonset, when requested, carry the UTC offset their instant observes in timezone, e.g. "2026-07-08T05:20-07:00"; a null moonrise or moonset means that event did not happen in the 24 hours that row covers. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     daily_units: z
       .record(z.string(), z.string())
@@ -293,7 +296,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or canvas_id) with daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -313,7 +316,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .string()
       .optional()
       .describe(
-        `Everything this response needs to say beyond the data, composed into one advisory: when the response uses a positive UTC offset (utc_offset_seconds > 0), that each daily value is labelled one day after its model date and that timezone: "GMT" keeps the original model dates; with ensemble: true, how the member columns of several models are named and how many members each returned, ${MEMBER_VARIABLE} when it was added to daily_variables for its members, and, on a date range, that the members carry no outlook spread before the current GloFAS run; columns GloFAS returned with the unit "undefined" (a name it parsed but does not serve); recognized columns that come back null for requested days — days before GloFAS discharge begins on ${FLOOD_DISCHARGE_START_DATE}, days outside the selected model's span, or a cell GloFAS carries no discharge for — with the dates that do carry values; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown date and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.`,
+        `Everything this response needs to say beyond the data, composed into one advisory: when the response uses a positive UTC offset (utc_offset_seconds > 0), that each daily model value is labelled one day after its model date and that timezone: "GMT" keeps the original model dates; with ensemble: true, how the member columns of several models are named and how many members each returned, ${MEMBER_VARIABLE} when it was added to daily_variables for its members, and, on a date range, that the members carry no outlook spread before the current GloFAS run; columns GloFAS returned with the unit "undefined" (a name it parsed but does not serve); recognized columns that come back null for requested days — days before GloFAS discharge begins on ${FLOOD_DISCHARGE_START_DATE}, days outside the selected model's span, or a cell GloFAS carries no discharge for — with the dates that do carry values; the dates the sun stays up or stays down, on which sunrise and sunset are both 00:00 at the UTC offset Open-Meteo applied, not events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at the UTC offset Open-Meteo applied, per model where models differ; that every sun and moon event is given at that one offset when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown date and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.`,
       ),
   },
 
@@ -397,12 +400,14 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     );
     noteOverFormerCap(ctx, 'openmeteo_get_flood', 'models', models, FORMER_MODEL_CAP);
 
+    const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(dailyVariables);
+
     const service = getOpenMeteoService();
-    const data = await service.getFlood(
+    const response = await service.getFlood(
       input.latitude,
       input.longitude,
       {
-        daily: dailyVariables,
+        daily: upstreamDaily,
         models,
         ensemble: input.ensemble,
         forecast_days: input.forecast_days,
@@ -413,12 +418,12 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       ctx,
     );
 
-    if (data.error) {
-      const reason = data.reason ?? '';
-      if (isInvalidTimezoneReason(data.reason)) {
+    if (response.error) {
+      const reason = response.reason ?? '';
+      if (isInvalidTimezoneReason(response.reason)) {
         throw ctx.fail(
           'invalid_timezone',
-          frameInvalidTimezoneMessage(data.reason, DEFAULT_TIMEZONE),
+          frameInvalidTimezoneMessage(response.reason, DEFAULT_TIMEZONE),
         );
       }
       /*
@@ -447,21 +452,29 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       throw ctx.fail(
         'invalid_variable',
         frameInvalidVariableMessage(
-          data.reason,
+          response.reason,
           models ? 'discharge variable or model' : 'discharge variable',
         ),
         models ? undefined : { recovery: { hint: VARIABLE_RECOVERY } },
       );
     }
 
-    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
+    /*
+     * Upstream renders sunrise, sunset, moonrise, and moonset at the request-time offset;
+     * give each its own before anything reads the block. The rows themselves are the
+     * model's fixed days, which no local midnight bounds. Polar dates are read off
+     * upstream's own strings first, where the sun event added for that is dropped.
+     */
+    const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
+    const { data, offsets } = applyInstantOffsets(requestedData, 'model-day');
 
-    // Charge full unit map against the inline ceiling before measuring rows.
-    const { rowBudget } = inlineBudget(undefined, dailyUnits);
+    const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
-    notice.add(dailyDateShiftNotice(data.utc_offset_seconds, data.timezone));
+    notice.add(
+      dailyDateShiftNotice(data.utc_offset_seconds, data.timezone, Object.keys(data.daily ?? {})),
+    );
 
     /*
      * Members, counted from the column names as openmeteo_get_ensemble counts them: the
@@ -472,7 +485,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
      */
     const members = input.ensemble ? membersByModel(models ?? [], data.daily) : undefined;
     const memberCount = members && countMembers(members);
-    if (members) notice.add(describeModelColumns(members, [MEMBER_VARIABLE]));
+    if (members) notice.add(describeModelColumns(members, models ?? [], data.daily));
     if (addsMemberVariable) notice.add(MEMBER_VARIABLE_ADDED);
     if (input.ensemble && input.start_date) notice.add(RANGE_MEMBERS_NOTICE);
 
@@ -507,18 +520,40 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
      * analysed exactly as before.
      */
     notice.add(
-      describeCoverageGaps(findCoverageGaps('daily', data.daily, dailyUnits, byEnsembleVariable)),
+      describeNullValues(
+        { daily: data.daily, dailyUnits, utcOffsetSeconds: data.utc_offset_seconds },
+        {
+          defaultModel: DEFAULT_FLOOD_MODEL.name,
+          models,
+          unattributed: true,
+          variables: dailyVariables,
+        },
+        byEnsembleVariable,
+      ),
     );
+    // Dates whose sunrise and sunset are day boundaries: the sun crosses no horizon on them.
+    notice.add(describePolarDays(polarDays, models));
+    // Rows with no moonrise or moonset, whose null is the answer rather than missing data.
+    notice.add(describeMoonlessRows(data, models));
+    // Sun and moon events left at the request-time offset, when this server cannot place them.
+    notice.add(describeInstantOffsets(offsets));
 
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : [];
+
+    // What the rows can take once the unit map and the notice are charged, so after the notice is composed.
+    const { rowBudget } = inlineBudget({ noticeChars: notice.chars }, dailyUnits);
 
     // DataCanvas spillover for payloads too large to return inline
     if (exceedsInlineBudget(dailyRecords, rowBudget)) {
       const canvas = getCanvas();
       if (canvas) {
-        const instance = await canvas.acquire(input.canvas_id, ctx);
-        const handle = await stageSpill(instance, dailyRecords, ctx.signal);
-        notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+        const staged = await stageOnCanvas({
+          canvas,
+          canvasId: input.canvas_id,
+          ctx,
+          notice,
+          records: dailyRecords,
+        });
         notice.add(stagedPreviewSkipNotice({ daily: dailyRecords }));
 
         return {
@@ -527,7 +562,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
           timezone: data.timezone,
           models,
           member_count: memberCount,
-          record_count: handle.rowCount,
+          record_count: staged.rowCount,
           /*
            * The canvas preview budget, since every row is staged: the leading rows, starting
            * at the first one carrying data, which a range opening before GloFAS discharge
@@ -535,8 +570,8 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
            */
           daily: boundedPreview(dailyRecords, CANVAS_PREVIEW_CHARS),
           daily_units: dailyUnits,
-          canvas_id: instance.canvasId,
-          table_name: handle.tableName,
+          canvas_id: staged.canvasId,
+          table_name: staged.tableName,
           truncated: true,
         };
       }

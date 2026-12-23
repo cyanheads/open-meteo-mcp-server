@@ -22,6 +22,7 @@ export const getServerConfig = () => ({
   floodBaseUrl: MARKER_BASE,
   climateBaseUrl: MARKER_BASE,
   previousRunsBaseUrl: MARKER_BASE,
+  seasonalBaseUrl: MARKER_BASE,
   dataframeDropEnabled: false,
 });
 

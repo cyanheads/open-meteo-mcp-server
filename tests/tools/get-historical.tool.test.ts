@@ -2269,6 +2269,39 @@ describe('openmeteoGetHistoricalTool forecast-rows notice (#113)', () => {
     expect(structured.notice).not.toMatch(/forecast data/i);
   });
 
+  it('stays quiet about forecast rows when only terrestrial radiation has values past the response time (#138)', async () => {
+    // Shape read from the archive on 2026-12-22: era5 past its lag fills terrestrial_radiation only.
+    mockGetHistorical.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 0.1,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      elevation: 93,
+      answeredAt: ANSWERED_AT,
+      hourly_units: { time: 'iso8601', terrestrial_radiation: 'W/m²', temperature_2m: '°C' },
+      hourly: {
+        time: ['2026-12-14T21:00', '2026-12-14T22:00', '2026-12-15T12:00'],
+        terrestrial_radiation: [0, 0, 402.1],
+        temperature_2m: [null, null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...SEATTLE,
+      start_date: '2026-12-14',
+      end_date: '2026-12-15',
+      models: ['era5'],
+      hourly_variables: ['terrestrial_radiation', 'temperature_2m'],
+    });
+
+    const structured = result.structuredContent as unknown as { notice?: string };
+    expect(structured.notice).toContain('No hourly data for temperature_2m');
+    expect(structured.notice).not.toMatch(/forecast data/i);
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
   it('emits both coverage notice and forecast-rows notice for a multi-model mix of era5 and ecmwf_ifs', async () => {
     mockGetHistorical.mockResolvedValue({
       latitude: 48.86,

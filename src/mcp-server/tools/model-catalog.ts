@@ -9,8 +9,10 @@
  * in the terms upstream used. Open-Meteo stays the authority on which models exist. The catalog's main
  * job is keeping the advertised lists honest — the tool description, the `models` field
  * description, and the `invalid_variable` recovery hint all render from here, so they
- * cannot drift apart. The ensemble member counts also rank the lighter models the
- * ensemble tool's narrowing hint offers, `DEFAULT_ENSEMBLE_MODEL` and
+ * cannot drift apart. {@link DISCONTINUED_MODELS} holds the documented models those lists
+ * leave out because Open-Meteo stopped updating them, for the notices that explain their
+ * nulls. The ensemble member counts also rank the lighter models the ensemble tool's
+ * narrowing hint offers, `DEFAULT_ENSEMBLE_MODEL` and
  * `DEFAULT_CLIMATE_MODEL` are the models an omitted ensemble or climate `models` sends,
  * and the climate set, the one closed catalog, tells the coverage analysis when a call
  * has named every model there is.
@@ -22,19 +24,17 @@
  *
  * Provenance: each set is the model list published on the matching Open-Meteo
  * documentation page:
- *   forecast — https://open-meteo.com/en/docs (read 2026-10-24)
- *   ensemble — https://open-meteo.com/en/docs/ensemble-api (read 2026-07-30)
+ *   forecast — https://open-meteo.com/en/docs (read 2026-12-22)
+ *   ensemble — https://open-meteo.com/en/docs/ensemble-api (read 2026-12-22)
  *   climate  — https://open-meteo.com/en/docs/climate-api (read 2026-07-30)
  *   archive  — https://open-meteo.com/en/docs/historical-weather-api (read 2026-09-09)
  *   flood    — https://open-meteo.com/en/docs/flood-api (read 2026-10-24; spans measured live)
  *   marine   — https://open-meteo.com/en/docs/marine-weather-api (read 2026-11-18; horizons
  *              measured live)
- * The ensemble names are the values that page emits in its own `models=` URL, plus
- * `bom_access_global_ensemble`, which the page lists in its model table (as ACCESS-GE)
- * without offering a selector for it — the value is served all the same. Older
- * unsuffixed spellings (`ecmwf_ifs025`, `gfs025`, `icon_seamless`, `gem_global`) still
- * resolve upstream, so a caller carrying one is not broken by advertising the published
- * names. Member counts include the control run, matching the documentation table; the
+ * The ensemble names are the values that page emits in its own `models=` URL. Older
+ * spellings (`ecmwf_ifs025`, `gfs025`, `icon_seamless`, `icon_seamless_eps`, `gem_global`)
+ * still resolve upstream, so a caller carrying one is not broken by advertising the
+ * published names. Member counts include the control run, matching the documentation table; the
  * `member_count` a response reports is one lower, since it counts only the perturbed
  * `_memberNN` columns.
  *
@@ -51,22 +51,53 @@ export interface CatalogModel {
 
 /** One ensemble model, with the member count and coverage the narrowing hint ranks by. */
 export interface EnsembleModel extends CatalogModel {
-  /**
-   * Members including the control run, as the note states it. A blend whose count varies
-   * by region (`icon_seamless_eps`, 20–40) carries its upper bound — the most it can return.
-   */
+  /** Members including the control run, as the note states it. */
   readonly members: number;
   /** Covers a region only, so it is never offered as a lighter alternative. */
   readonly regional?: true;
 }
 
+/** When Open-Meteo stopped updating a model, both dates as `YYYY-MM-DD`. */
+export interface DiscontinuedModel {
+  /** The date Open-Meteo's documentation gives. The only one a caller is shown. */
+  readonly endedOn: string;
+  /**
+   * The last day in GMT that held a value, up to 12 days past `endedOn` because the last
+   * runs forecast beyond it. Absent when no day was found to hold one.
+   */
+  readonly lastDataOn?: string;
+}
+
 /**
- * Documented ensemble models (19). A regional model queried outside its domain never
+ * Models Open-Meteo has discontinued. Their names still resolve and are sent as asked: the
+ * six forecast ones answer dates up to `lastDataOn`, and every later one is null, with
+ * nothing in the response to say why. Documented dates read from the forecast and ensemble
+ * pages, last data measured live, both 2026-12-22. The KMA page says its updates are
+ * suspended until a move to a new source, so those names can come back.
+ */
+export const DISCONTINUED_MODELS: ReadonlyMap<string, DiscontinuedModel> = new Map([
+  ['bom_access_global', { endedOn: '2025-06-26', lastDataOn: '2025-07-06' }],
+  ['bom_access_global_ensemble', { endedOn: '2025-06-26' }],
+  ['geosphere_arome_austria', { endedOn: '2026-11-04', lastDataOn: '2026-11-06' }],
+  ['kma_gdps', { endedOn: '2026-03-31', lastDataOn: '2026-04-12' }],
+  ['kma_ldps', { endedOn: '2026-03-31', lastDataOn: '2026-04-02' }],
+  ['kma_seamless', { endedOn: '2026-03-31', lastDataOn: '2026-04-12' }],
+  ['ncep_nam_conus', { endedOn: '2026-11-01', lastDataOn: '2026-11-05' }],
+]);
+
+/**
+ * Documented ensemble models (18). A regional model queried outside its domain never
  * fails as a name error, and upstream does not report it uniformly either: the
  * `meteoswiss_*` pair returns `No data is available for this location`, while the rest
  * answer HTTP 200 with a body carrying `nan` coordinates and no data blocks. The service
  * matches both shapes and throws the same non-retryable coverage-gap rejection for each —
  * see its `NO_DATA_REASON` and `NAN_COORDINATE_BODY`.
+ *
+ * Four published names are left out on purpose. `dwd_icon_global_eps_native`,
+ * `dwd_icon_eu_eps_native`, and `dwd_icon_d2_eps_native` return the same members as the
+ * names without `_native`, value for value over 500 columns compared on 2026-12-22, so a
+ * caller naming both would count every member twice. `ncep_rrfs_conus_ensemble` was null
+ * throughout on the same day.
  */
 export const ENSEMBLE_MODELS: readonly EnsembleModel[] = [
   { name: 'ecmwf_ifs025_ensemble', members: 51, note: '51 members, global 0.25°' },
@@ -78,12 +109,11 @@ export const ENSEMBLE_MODELS: readonly EnsembleModel[] = [
   { name: 'ncep_gefs025', members: 31, note: '31, global 0.25°' },
   { name: 'ncep_gefs05', members: 31, note: '31, global 50 km, 35 days' },
   { name: 'ncep_aigefs025', members: 31, note: '31, global 0.25°' },
-  { name: 'icon_seamless_eps', members: 40, note: '20–40, global/Europe blend' },
-  { name: 'icon_global_eps', members: 40, note: '40, global 26 km' },
-  { name: 'icon_eu_eps', members: 40, regional: true, note: '40, Europe 13 km' },
-  { name: 'icon_d2_eps', members: 20, regional: true, note: '20, Central Europe 2 km' },
+  { name: 'dwd_icon_seamless_eps', members: 40, note: '40, global/Europe blend' },
+  { name: 'dwd_icon_global_eps', members: 40, note: '40, global 13 km' },
+  { name: 'dwd_icon_eu_eps', members: 40, regional: true, note: '40, Europe 6.5 km' },
+  { name: 'dwd_icon_d2_eps', members: 20, regional: true, note: '20, Central Europe 2 km' },
   { name: 'gem_global_ensemble', members: 21, note: '21, global 0.25°' },
-  { name: 'bom_access_global_ensemble', members: 18, note: '18, global 40 km' },
   { name: 'ukmo_global_ensemble_20km', members: 18, note: '18, global 20 km' },
   { name: 'ukmo_uk_ensemble_2km', members: 3, regional: true, note: '3, UK 2 km' },
   {
@@ -99,6 +129,23 @@ export const ENSEMBLE_MODELS: readonly EnsembleModel[] = [
     note: '21, Central Europe 2 km',
   },
 ];
+
+/** Members, control run included, of names that resolve upstream and are not advertised. */
+const UNADVERTISED_MEMBERS: ReadonlyMap<string, number> = new Map([
+  ['bom_access_global_ensemble', 18],
+  ['dwd_icon_d2_eps_native', 20],
+  ['dwd_icon_eu_eps_native', 40],
+  ['dwd_icon_global_eps_native', 40],
+  ['icon_d2_eps', 20],
+  ['icon_eu_eps', 40],
+  ['icon_global_eps', 40],
+  ['icon_seamless_eps', 40],
+]);
+
+/** Members `name` runs, control run included, or `undefined` for a name the catalog lacks. */
+export function ensembleMembers(name: string): number | undefined {
+  return ENSEMBLE_MODELS.find((m) => m.name === name)?.members ?? UNADVERTISED_MEMBERS.get(name);
+}
 
 /**
  * Documented historical-archive models (8), each with the coverage and update cadence its
@@ -127,8 +174,9 @@ export const ARCHIVE_MODEL_LIST = ARCHIVE_MODELS.map((m) => `${m.name} (${m.note
 export const ARCHIVE_MODEL_NAMES = ARCHIVE_MODELS.map((m) => m.name).join(', ');
 
 /**
- * Documented deterministic forecast models (57), in the order the forecast documentation
- * page groups them by provider. `best_match` is the value an omitted `models` selects.
+ * Documented deterministic forecast models that are still updated (54), in the order the
+ * forecast documentation page groups them by provider. `best_match` is the value an omitted
+ * `models` selects.
  *
  * These are the provider-prefixed spellings the page now publishes (`ncep_gfs_seamless`,
  * `dwd_icon_seamless`, `cmc_gem_seamless`). The older short spellings (`gfs_seamless`,
@@ -145,20 +193,17 @@ export const FORECAST_MODELS: readonly string[] = [
   'ecmwf_ifs025',
   'ecmwf_aifs025_single',
   'cma_grapes_global',
-  'bom_access_global',
   'ncep_gfs_seamless',
   'ncep_gfs_global',
   'ncep_hrrr_conus',
   'ncep_nbm_conus',
-  'ncep_nam_conus',
+  'ncep_rrfs_conus',
+  'ncep_rrfs_north_america',
   'ncep_aigfs025',
   'ncep_hgefs025_ensemble_mean',
   'jma_seamless',
   'jma_msm',
   'jma_gsm',
-  'kma_seamless',
-  'kma_ldps',
-  'kma_gdps',
   'dwd_icon_seamless',
   'dwd_icon_global',
   'dwd_icon_global_native',
@@ -193,7 +238,7 @@ export const FORECAST_MODELS: readonly string[] = [
   'meteoswiss_icon_ch1',
   'meteoswiss_icon_ch2',
   'geosphere_seamless',
-  'geosphere_arome_austria',
+  'geosphere_claef_austria',
   'chmi_aladin_seamless',
   'chmi_aladin_central_europe_2km',
   'chmi_aladin_cz_1km',

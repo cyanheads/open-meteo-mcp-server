@@ -9,10 +9,11 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import { columnModel } from '@/mcp-server/tools/model-columns.js';
+import { describeMoonlessRows } from '@/mcp-server/tools/moon-events.js';
 import {
   byEnsembleVariable,
   type CoverageGap,
-  columnModel,
   composeNotice,
   describeCoverageGaps,
   describeCurrentGaps,
@@ -20,9 +21,13 @@ import {
   describeHistoricalForecastRows,
   describeInstantOffsets,
   describeModelUnserved,
+  describeNullValues,
+  describePolarDays,
   describeUnservedColumns,
   findCoverageGaps,
   findCurrentGaps,
+  type ModelSelection,
+  type NullValueBlocks,
   renderNotice,
 } from '@/mcp-server/tools/response-notice.js';
 import type { ColumnarBlock } from '@/services/open-meteo/types.js';
@@ -76,6 +81,23 @@ describe('composeNotice', () => {
     const notice = vi.fn();
     composeNotice({ enrich: { notice } }).add(undefined);
     expect(notice).not.toHaveBeenCalled();
+  });
+
+  it('counts the characters of the surface that spends more on the notice', () => {
+    const notice = composeNotice(recordingSink().ctx);
+    expect(notice.chars).toBe(2); // An empty JSON string, or the "> " of an empty quote.
+
+    notice.add(undefined);
+    expect(notice.chars).toBe(2);
+    // Plain text: 11 characters, and two more on either surface.
+    notice.add('Twelve rows');
+    expect(notice.chars).toBe(13);
+    // Two escaped asterisks in content[] against none in JSON: 11 + 1 + 3 + 2 + 2.
+    notice.add('*x*');
+    expect(notice.chars).toBe(19);
+    // Six escaped quotes in JSON against the two asterisks: 15 + 1 + 8 + 6 + 2.
+    notice.add('"a""b""c"');
+    expect(notice.chars).toBe(33);
   });
 
   it('composes to one line, so the notice reads as one paragraph', () => {
@@ -273,6 +295,18 @@ describe('findCoverageGaps', () => {
   it('reports nothing for an absent or empty block', () => {
     expect(findCoverageGaps('daily', undefined, undefined)).toEqual([]);
     expect(findCoverageGaps('daily', { time: [] }, undefined)).toEqual([]);
+  });
+
+  it('leaves moonrise and moonset out, plain and per model, and keeps moon_phase in (#141)', () => {
+    const time = ['2026-12-01', '2026-12-02'];
+    const none = [null, null];
+    expect(
+      findCoverageGaps(
+        'daily',
+        { time, moonrise: none, moonset_era5: none, moon_phase: none },
+        { moonrise: 'iso8601', moonset_era5: 'iso8601', moon_phase: 'fraction' },
+      ).map((gap) => gap.variables),
+    ).toEqual([['moon_phase']]);
   });
 
   it('ignores the time column itself', () => {
@@ -1448,6 +1482,457 @@ describe('describeCurrentGaps (#63)', () => {
   });
 });
 
+/*
+ * The nulls of a model Open-Meteo has discontinued, one case per side of each branch. The
+ * models: kma_gdps, documented end 2026-03-31, last value 2026-04-12 GMT; ncep_nam_conus,
+ * 2026-11-01 and 2026-11-05. Shapes are live captures of 2026-12-22.
+ */
+describe('describeNullValues with a discontinued model (#135)', () => {
+  const KMA =
+    'Open-Meteo lists kma_gdps as discontinued on 2026-03-31, so it has no current or forecast data.';
+  const NAM =
+    'Open-Meteo lists ncep_nam_conus as discontinued on 2026-11-01, so it has no current or forecast data.';
+  const REMEDY = 'Try another model, or omit models to use the default.';
+
+  /** `count` consecutive dates from `from`. */
+  const days = (count: number, from: string) =>
+    hourlyTimes(count * 24, `${from}T00:00`).flatMap((t, i) => (i % 24 ? [] : [t.slice(0, 10)]));
+  /** `filled` values, then nulls to the end of `time`. */
+  const filled = (time: string[], count: number) => time.map((_, i) => (i < count ? 10 : null));
+  /** A daily block with no unit map, which reads as real units throughout. */
+  const daily = (
+    time: string[],
+    columns: ColumnarBlock | Record<string, (number | string | null)[]>,
+  ) => ({ daily: { time, ...columns }, utcOffsetSeconds: 0 }) satisfies NullValueBlocks;
+
+  const forecast = (models: string[], variables = ['temperature_2m_max']): ModelSelection => ({
+    defaultModel: 'best_match',
+    models,
+    variables,
+  });
+
+  const allNull = (columns: string, rows: number, models: string) =>
+    `No daily data for ${columns} anywhere in the requested window — all ${rows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${models} not carry ${columns.includes(',') ? 'them' : 'it'}.`;
+
+  it('is the only cause of a column null throughout a window after the last data', () => {
+    const time = days(2, '2026-12-23');
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: filled(time, 0) }),
+        forecast(['kma_gdps']),
+      ),
+    ).toBe(`No daily data for temperature_2m_max: ${KMA} ${REMEDY}`);
+  });
+
+  it('stands beside the other causes when the window reaches back to the last data', () => {
+    const time = days(8, '2026-04-10');
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: filled(time, 0) }),
+        forecast(['kma_gdps']),
+      ),
+    ).toBe(`${allNull('temperature_2m_max', 8, 'kma_gdps does')} ${REMEDY} ${KMA}`);
+  });
+
+  it('is left out when the window ends by the last data', () => {
+    const time = days(6, '2026-04-05');
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: filled(time, 0) }),
+        forecast(['kma_gdps']),
+      ),
+    ).toBe(`${allNull('temperature_2m_max', 6, 'kma_gdps does')} ${REMEDY}`);
+  });
+
+  it('follows the end the data shows, once for several columns', () => {
+    const time = days(16, '2026-10-28');
+    expect(
+      describeNullValues(
+        daily(time, {
+          temperature_2m_max: filled(time, 8),
+          temperature_2m_min: filled(time, 8),
+          uv_index_max: filled(time, 0),
+        }),
+        forecast(['ncep_nam_conus'], ['temperature_2m_max', 'temperature_2m_min', 'uv_index_max']),
+      ),
+    ).toBe(
+      `Partial daily coverage for temperature_2m_max, temperature_2m_min: data runs 2026-10-28 to 2026-11-04, and 8 of 16 rows are null. ${allNull('uv_index_max', 16, 'ncep_nam_conus does')} ${REMEDY} ${NAM}`,
+    );
+  });
+
+  it('follows an isolated run of trailing nulls', () => {
+    // 5 of 1008 hours: under the floor of a full sentence.
+    const time = hourlyTimes(1008, '2026-09-25T00:00').map((t) => `${t}+00:00`);
+    expect(
+      describeNullValues(
+        { hourly: { time, temperature_2m: filled(time, 1003) }, utcOffsetSeconds: 0 },
+        forecast(['ncep_nam_conus'], ['temperature_2m']),
+      ),
+    ).toBe(
+      `Isolated nulls: temperature_2m 5 of 1008 rows (data ends 2026-11-05T18:00+00:00). ${NAM}`,
+    );
+  });
+
+  it.each([
+    ['a window that ends on the documented date', days(12, '2026-10-21'), 11],
+    ['a window the model covered to its end', days(12, '2026-10-20'), 12],
+  ])('says nothing of it for %s', (_window, time, count) => {
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: filled(time, count) }),
+        forecast(['ncep_nam_conus']),
+      ) ?? '',
+    ).not.toContain('discontinued');
+  });
+
+  it('says nothing of it for nulls before the first value', () => {
+    const time = days(12, '2026-10-24');
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: time.map((_, i) => (i < 6 ? null : 10)) }),
+        forecast(['ncep_nam_conus']),
+      ),
+    ).toBe(
+      'Partial daily coverage for temperature_2m_max: data runs 2026-10-30 to 2026-11-04, and 6 of 12 rows are null.',
+    );
+  });
+
+  it('puts null current values on it alone, lead-suffixed or not', () => {
+    expect(
+      describeNullValues(
+        {
+          current: {
+            time: '2026-12-23T14:00+09:00',
+            interval: 900,
+            temperature_2m: null,
+            temperature_2m_previous_day1: null,
+            pm2_5: null,
+          },
+          currentUnits: {
+            temperature_2m: '°C',
+            temperature_2m_previous_day1: '°C',
+            pm2_5: 'undefined',
+          },
+          utcOffsetSeconds: 32400,
+        },
+        forecast(['kma_gdps'], []),
+      ),
+    ).toBe(`No current value for temperature_2m, temperature_2m_previous_day1: ${KMA} ${REMEDY}`);
+  });
+
+  it('keeps the current sentences for a live model', () => {
+    expect(
+      describeNullValues(
+        {
+          current: { time: '2026-12-23T14:00+09:00', interval: 900, lightning_potential: null },
+          currentUnits: { lightning_potential: 'J/kg' },
+          utcOffsetSeconds: 32400,
+        },
+        forecast(['ecmwf_ifs025'], []),
+      ),
+    ).toBe(
+      'No current value for lightning_potential — the value is null even though the unit is real, so it has no coverage at this location and time rather than the name being unserved.',
+    );
+  });
+
+  it('names current, hourly, and daily columns in one sentence', () => {
+    const date = days(1, '2026-12-23');
+    const time = hourlyTimes(24, '2026-12-23T00:00').map((t) => `${t}+00:00`);
+    expect(
+      describeNullValues(
+        {
+          current: { time: '2026-12-23T05:00+00:00', interval: 900, temperature_2m: null },
+          daily: { time: date, temperature_2m_max: [null] },
+          hourly: {
+            time,
+            temperature_2m: filled(time, 0),
+            temperature_2m_previous_day3: filled(time, 0),
+          },
+          utcOffsetSeconds: 0,
+        },
+        forecast(
+          ['kma_gdps'],
+          ['temperature_2m', 'temperature_2m_previous_day3', 'temperature_2m_max'],
+        ),
+      ),
+    ).toBe(
+      `No current value for temperature_2m and no hourly data for temperature_2m, temperature_2m_previous_day3 and no daily data for temperature_2m_max: ${KMA} ${REMEDY}`,
+    );
+  });
+
+  describe('beside another model', () => {
+    const time = days(2, '2026-12-23');
+
+    it('keeps “Read it from” and adds the fact', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            temperature_2m_max_kma_gdps: filled(time, 0),
+            temperature_2m_max_ecmwf_ifs025: filled(time, 2),
+          }),
+          forecast(['kma_gdps', 'ecmwf_ifs025']),
+        ),
+      ).toBe(
+        `kma_gdps returned no daily data for temperature_2m_max_kma_gdps — all 2 values are null, while ecmwf_ifs025 returned values for the same variable. Read it from ecmwf_ifs025. ${KMA}`,
+      );
+    });
+
+    it('is not offered as the source of another model’s variable when its own data stops in the window', () => {
+      const window = days(16, '2026-10-28');
+      const text = describeNullValues(
+        daily(window, {
+          temperature_2m_max_kma_gdps: filled(window, 0),
+          temperature_2m_max_ncep_nam_conus: filled(window, 8),
+          temperature_2m_max_ecmwf_ifs025: filled(window, 16),
+        }),
+        forecast(['kma_gdps', 'ncep_nam_conus', 'ecmwf_ifs025']),
+      );
+      expect(text).toContain(
+        'kma_gdps returned no daily data for temperature_2m_max_kma_gdps — all 16 values are null, while ecmwf_ifs025 returned values for the same variable. Read it from ecmwf_ifs025.',
+      );
+    });
+
+    it('is still offered as the source for a window its data covers', () => {
+      const window = days(3, '2026-01-10');
+      expect(
+        describeNullValues(
+          daily(window, {
+            temperature_2m_max_cerra: filled(window, 0),
+            temperature_2m_max_kma_gdps: filled(window, 3),
+            temperature_2m_max_era5: filled(window, 3),
+          }),
+          forecast(['cerra', 'kma_gdps', 'era5']),
+        ),
+      ).toBe(
+        'cerra returned no daily data for temperature_2m_max_cerra — all 3 values are null, while kma_gdps, era5 returned values for the same variable. Read it from one of kma_gdps, era5.',
+      );
+    });
+
+    it('is not merged into the live model’s sentence for a variable neither has', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            rain_sum_kma_gdps: filled(time, 0),
+            rain_sum_ecmwf_ifs025: filled(time, 0),
+          }),
+          forecast(['kma_gdps', 'ecmwf_ifs025'], ['rain_sum']),
+        ),
+      ).toBe(
+        `${allNull('rain_sum_ecmwf_ifs025', 2, 'ecmwf_ifs025 does')} ${REMEDY} No daily data for rain_sum_kma_gdps: ${KMA} ${REMEDY}`,
+      );
+    });
+
+    it('is not merged into it in a window that reaches back to the last data either', () => {
+      const april = days(8, '2026-04-10');
+      const text = describeNullValues(
+        daily(april, {
+          rain_sum_kma_gdps: filled(april, 0),
+          rain_sum_ecmwf_ifs025: filled(april, 0),
+        }),
+        forecast(['kma_gdps', 'ecmwf_ifs025'], ['rain_sum']),
+      );
+      expect(text).toBe(
+        `${allNull('rain_sum_kma_gdps', 8, 'kma_gdps does')} ${REMEDY} ${allNull('rain_sum_ecmwf_ifs025', 8, 'ecmwf_ifs025 does')} ${REMEDY} ${KMA}`,
+      );
+    });
+
+    it('offers no omitted models when the default was asked for too', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            rain_sum_kma_gdps: filled(time, 0),
+            rain_sum_best_match: filled(time, 0),
+          }),
+          forecast(['kma_gdps', 'best_match'], ['rain_sum']),
+        ),
+      ).toContain(`No daily data for rain_sum_kma_gdps: ${KMA} Try another model.`);
+    });
+
+    it('offers no other model when the request named every one a closed set has', () => {
+      const text = describeNullValues(
+        daily(time, { rain_sum_kma_gdps: filled(time, 0), rain_sum_A: filled(time, 0) }),
+        {
+          acceptedModels: ['A'],
+          defaultModel: 'A',
+          models: ['A', 'kma_gdps'],
+          variables: ['rain_sum'],
+        },
+      );
+      expect(text?.endsWith(`No daily data for rain_sum_kma_gdps: ${KMA}`)).toBe(true);
+    });
+
+    it('names two discontinued ones together, each with its date', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            temperature_2m_max_kma_gdps: filled(time, 0),
+            temperature_2m_max_ncep_nam_conus: filled(time, 0),
+          }),
+          forecast(['kma_gdps', 'ncep_nam_conus']),
+        ),
+      ).toBe(
+        `No daily data for temperature_2m_max_kma_gdps, temperature_2m_max_ncep_nam_conus: Open-Meteo lists kma_gdps as discontinued on 2026-03-31 and ncep_nam_conus on 2026-11-01, so they have no current or forecast data. ${REMEDY}`,
+      );
+    });
+
+    it('takes two through different cases of one window', () => {
+      // One ended long before the window, the other inside it.
+      const autumn = days(16, '2026-10-28');
+      expect(
+        describeNullValues(
+          daily(autumn, {
+            temperature_2m_max_kma_gdps: filled(autumn, 0),
+            temperature_2m_max_ncep_nam_conus: filled(autumn, 8),
+            uv_index_max_kma_gdps: filled(autumn, 0),
+            uv_index_max_ncep_nam_conus: filled(autumn, 0),
+          }),
+          forecast(['kma_gdps', 'ncep_nam_conus'], ['temperature_2m_max', 'uv_index_max']),
+        ),
+      ).toBe(
+        `kma_gdps returned no daily data for temperature_2m_max_kma_gdps — all 16 values are null, while ncep_nam_conus returned values for the same variable. Read it from ncep_nam_conus. Partial daily coverage for temperature_2m_max_ncep_nam_conus: data runs 2026-10-28 to 2026-11-04, and 8 of 16 rows are null. ${allNull('uv_index_max_ncep_nam_conus', 16, 'ncep_nam_conus does')} ${REMEDY} No daily data for uv_index_max_kma_gdps: ${KMA} ${REMEDY} ${NAM}`,
+      );
+    });
+
+    it('is a fact, not the cause, of plain columns one survivor of several models left', () => {
+      expect(
+        describeNullValues(
+          daily(time, { temperature_2m_max: filled(time, 0) }),
+          forecast(['ncep_nam_conus', 'dwd_icon_d2']),
+        ),
+      ).toBe(
+        `${allNull('temperature_2m_max', 2, 'ncep_nam_conus, dwd_icon_d2 do')} ${REMEDY} ${NAM}`,
+      );
+    });
+
+    it('is their only cause when every requested model has ended', () => {
+      expect(
+        describeNullValues(
+          daily(time, { temperature_2m_max: filled(time, 0) }),
+          forecast(['ncep_nam_conus', 'geosphere_arome_austria']),
+        ),
+      ).toBe(
+        `No daily data for temperature_2m_max: Open-Meteo lists ncep_nam_conus as discontinued on 2026-11-01 and geosphere_arome_austria on 2026-11-04, so they have no current or forecast data. ${REMEDY}`,
+      );
+    });
+
+    it('says nothing of one Open-Meteo dropped for the coordinate', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            rain_sum_ecmwf_ifs025: filled(time, 1),
+            rain_sum_ncep_gfs_seamless: filled(time, 2),
+          }),
+          forecast(['ncep_nam_conus', 'ecmwf_ifs025', 'ncep_gfs_seamless'], ['rain_sum']),
+        ),
+      ).toBe(
+        'Partial daily coverage for rain_sum_ecmwf_ifs025: data runs 2026-12-23 to 2026-12-23, and 1 of 2 rows is null.',
+      );
+    });
+  });
+
+  it('says nothing of a model whose values run past its stored last data', () => {
+    const time = days(3, '2026-12-23');
+    expect(
+      describeNullValues(
+        daily(time, { temperature_2m_max: filled(time, 2), rain_sum: filled(time, 0) }),
+        forecast(['kma_gdps'], ['temperature_2m_max', 'rain_sum']),
+      ),
+    ).toBe(
+      `Partial daily coverage for temperature_2m_max: data runs 2026-12-23 to 2026-12-24, and 1 of 3 rows is null. ${allNull('rain_sum', 3, 'kma_gdps does')} ${REMEDY}`,
+    );
+  });
+
+  it('never puts a row without a moonrise on it (#141)', () => {
+    const time = days(2, '2026-12-23');
+    expect(
+      describeNullValues(
+        daily(time, { moonrise: [null, '2026-12-24T17:19+09:00'], moon_phase: [0.46, 0.5] }),
+        forecast(['kma_gdps'], ['moonrise', 'moon_phase']),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('leaves a column under the unit "undefined" to its own notice', () => {
+    const time = days(2, '2026-12-23');
+    expect(
+      describeNullValues(
+        {
+          ...daily(time, { pm2_5_max: filled(time, 0) }),
+          dailyUnits: { time: 'iso8601', pm2_5_max: 'undefined' },
+        },
+        forecast(['kma_gdps'], ['pm2_5_max']),
+      ),
+    ).toBeUndefined();
+  });
+
+  describe('where the tool names no model as a cause', () => {
+    const time = days(4, '2026-12-23');
+    const ensemble = (...models: string[]): ModelSelection => ({
+      defaultModel: 'ecmwf_ifs025_ensemble',
+      models,
+      unattributed: true,
+      variables: ['temperature_2m_max'],
+    });
+
+    it('still names the discontinued one, once for all its members', () => {
+      expect(
+        describeNullValues(
+          daily(time, {
+            temperature_2m_max: filled(time, 0),
+            temperature_2m_max_member01: filled(time, 0),
+            temperature_2m_max_member02: filled(time, 0),
+          }),
+          ensemble('bom_access_global_ensemble'),
+          byEnsembleVariable,
+        ),
+      ).toBe(
+        `No daily data for temperature_2m_max: Open-Meteo lists bom_access_global_ensemble as discontinued on 2025-06-26, so it has no current or forecast data. ${REMEDY}`,
+      );
+    });
+
+    it('reads a suffixed column as its own model’s beside a live one', () => {
+      // Live, flood given a forecast model: river_discharge is "undefined" there, °C is real.
+      expect(
+        describeNullValues(
+          {
+            ...daily(time, {
+              river_discharge_kma_gdps: filled(time, 0),
+              temperature_2m_max_kma_gdps: filled(time, 0),
+              river_discharge_seamless_v4: filled(time, 4),
+              temperature_2m_max_seamless_v4: filled(time, 0),
+            }),
+            dailyUnits: {
+              river_discharge_kma_gdps: 'undefined',
+              temperature_2m_max_kma_gdps: '°C',
+              river_discharge_seamless_v4: 'm³/s',
+              temperature_2m_max_seamless_v4: 'undefined',
+            },
+          },
+          {
+            defaultModel: 'seamless_v4',
+            models: ['kma_gdps', 'seamless_v4'],
+            unattributed: true,
+            variables: ['river_discharge', 'temperature_2m_max'],
+          },
+          byEnsembleVariable,
+        ),
+      ).toBe(`No daily data for temperature_2m_max_kma_gdps: ${KMA} Try another model.`);
+    });
+
+    it('keeps a live model’s sentence as it was', () => {
+      expect(
+        describeNullValues(
+          daily(time, { temperature_2m_max: filled(time, 0) }),
+          ensemble('ncep_gefs025'),
+          byEnsembleVariable,
+        ),
+      ).toBe(
+        'No daily data for temperature_2m_max anywhere in the requested window — all 4 values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage rather than the names being unserved.',
+      );
+    });
+  });
+});
+
 describe('describeInstantOffsets (#109)', () => {
   it('names the dates a request-time boundary misplaces: count, first, last, and the offset', () => {
     const october = Array.from(
@@ -1544,61 +2029,188 @@ describe('describeInstantOffsets (#109)', () => {
     expect(notice).toBeDefined();
     expect(renderedText(renderNotice(notice ?? ''))).toBe(notice);
   });
+
+  it('is silent for model-day rows holding no instant', () => {
+    expect(describeInstantOffsets({ kind: 'none' })).toBeUndefined();
+  });
 });
 
-describe('columnModel (#80, #83)', () => {
-  // `seamless` leads, so a bare suffix match would claim the `gfs_seamless` columns for it.
-  const selection = {
-    models: ['seamless', 'era5', 'era5_land', 'gfs_seamless'],
-    variables: ['temperature_2m', 'temperature_2m_max'],
+describe('describePolarDays (#136)', () => {
+  /** Every date from `from` through `to`. */
+  const span = (from: string, to: string): string[] => {
+    const start = Date.parse(from);
+    return Array.from({ length: (Date.parse(to) - start) / 86_400_000 + 1 }, (_, i) =>
+      new Date(start + i * 86_400_000).toISOString().slice(0, 10),
+    );
   };
+  const BOTH = ['sunrise', 'sunset'] as const;
+  const plain = (dates: { down?: string[]; up?: string[] }) => [
+    { suffix: '', down: dates.down ?? [], up: dates.up ?? [] },
+  ];
 
-  it('attributes a `<variable>_<model>` column to its requested model', () => {
-    expect(columnModel('temperature_2m_era5', selection)).toBe('era5');
-    expect(columnModel('temperature_2m_max_era5_land', selection)).toBe('era5_land');
-  });
-
-  it('keys on the exact variable–model pair, not a bare name suffix', () => {
-    // `seamless` is a suffix of `gfs_seamless`, but `temperature_2m_gfs` is no requested variable.
-    expect(columnModel('temperature_2m_gfs_seamless', selection)).toBe('gfs_seamless');
-    expect(columnModel('temperature_2m_max_gfs_seamless', selection)).toBe('gfs_seamless');
-    expect(columnModel('temperature_2m_seamless', selection)).toBe('seamless');
-  });
-
-  it('attributes nothing to a bare column, an unknown pair, or a single-model selection', () => {
-    expect(columnModel('temperature_2m', selection)).toBeUndefined();
-    expect(columnModel('wind_speed_10m_era5', selection)).toBeUndefined();
-    expect(columnModel('temperature_2m_era5', { ...selection, models: ['era5'] })).toBeUndefined();
-    expect(columnModel('temperature_2m_era5', { ...selection, models: undefined })).toBeUndefined();
-  });
-
-  it('attributes the archive’s _archive_best_match suffix to best_match (#90)', () => {
-    // Live: beside another model the archive names Best Match's columns
-    // `<variable>_archive_best_match`; the forecast endpoint uses `<variable>_best_match`.
-    const archive = { models: ['best_match', 'era5'], variables: ['temperature_2m_max'] };
-    expect(columnModel('temperature_2m_max_archive_best_match', archive)).toBe('best_match');
-    expect(columnModel('temperature_2m_max_best_match', archive)).toBe('best_match');
-    expect(columnModel('temperature_2m_max_era5', archive)).toBe('era5');
+  it('names a lone date and the offset its boundaries are at', () => {
+    // Tromsø asked in winter: the values read 01:00+02:00, which is 00:00 at UTC+01:00.
     expect(
-      columnModel('temperature_2m_max_archive_best_match', {
-        ...archive,
-        models: ['era5', 'cerra'],
-      }),
-    ).toBeUndefined();
+      describePolarDays(
+        { columns: plain({ up: ['2026-06-21'] }), events: BOTH, utcOffsetSeconds: 3600 },
+        undefined,
+      ),
+    ).toBe(
+      'The sun stays up on 2026-06-21. On that date sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+    );
   });
 
-  it('attributes the marine endpoint’s _marine_best_match suffix to best_match (#104)', () => {
-    // Live: models=best_match,ecmwf_wam at 45, −30 names Best Match's columns
-    // `wave_height_marine_best_match` and `wave_height_max_marine_best_match`.
-    const marine = {
-      models: ['best_match', 'ecmwf_wam'],
-      variables: ['wave_height', 'wave_height_max'],
-    };
-    expect(columnModel('wave_height_marine_best_match', marine)).toBe('best_match');
-    expect(columnModel('wave_height_max_marine_best_match', marine)).toBe('best_match');
-    expect(columnModel('wave_height_ecmwf_wam', marine)).toBe('ecmwf_wam');
+  it('gives a year its polar day and both halves of its polar night', () => {
+    // era5 at 78.22, 15.65 for 2025, as captured.
     expect(
-      columnModel('wave_height_marine_best_match', { ...marine, models: ['ecmwf_wam', 'gwam'] }),
+      describePolarDays(
+        {
+          columns: plain({
+            up: span('2025-04-18', '2025-08-24'),
+            down: [...span('2025-01-01', '2025-02-14'), ...span('2025-10-26', '2025-12-31')],
+          }),
+          events: BOTH,
+          utcOffsetSeconds: 3600,
+        },
+        undefined,
+      ),
+    ).toBe(
+      'The sun stays up on 129 dates (2025-04-18 to 2025-08-24). The sun stays down on 112 dates (2025-01-01 to 2025-02-14, 2025-10-26 to 2025-12-31). On those dates sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+    );
+  });
+
+  it('writes out four periods per kind and counts the rest', () => {
+    const years = [2015, 2016, 2017, 2018, 2019, 2020];
+    expect(
+      describePolarDays(
+        {
+          columns: plain({
+            up: years.flatMap((year) => span(`${year}-06-01`, `${year}-06-10`)),
+            down: years.flatMap((year) => [`${year}-12-21`]),
+          }),
+          events: BOTH,
+          utcOffsetSeconds: 0,
+        },
+        undefined,
+      ),
+    ).toBe(
+      'The sun stays up on 60 dates (2015-06-01 to 2015-06-10, 2016-06-01 to 2016-06-10, 2017-06-01 to 2017-06-10, 2018-06-01 to 2018-06-10, and 2 more periods). The sun stays down on 6 dates (2015-12-21, 2016-12-21, 2017-12-21, 2018-12-21, and 2 more periods). On those dates sunrise and sunset are both 00:00 at UTC+00:00: placeholders, not events.',
+    );
+  });
+
+  it('counts one date of each kind as two', () => {
+    expect(
+      describePolarDays(
+        {
+          columns: plain({ up: ['2025-09-21'], down: ['2025-09-20'] }),
+          events: BOTH,
+          utcOffsetSeconds: 0,
+        },
+        undefined,
+      ),
+    ).toBe(
+      'The sun stays up on 2025-09-21. The sun stays down on 2025-09-20. On those dates sunrise and sunset are both 00:00 at UTC+00:00: placeholders, not events.',
+    );
+  });
+
+  it.each([
+    ['sunrise', -10800, 'UTC-03:00'],
+    ['sunset', 20700, 'UTC+05:45'],
+  ] as const)('names %s alone when it is all the caller asked for', (event, offset, at) => {
+    const notice = describePolarDays(
+      { columns: plain({ down: ['2026-06-21'] }), events: [event], utcOffsetSeconds: offset },
+      undefined,
+    );
+    expect(notice).toBe(
+      `The sun stays down on 2026-06-21. On that date ${event} is 00:00 at ${at}: a placeholder, not an event.`,
+    );
+  });
+
+  describe('with several models', () => {
+    const model = (suffix: string, dates: { down?: string[]; up?: string[] }) => ({
+      suffix,
+      down: dates.down ?? [],
+      up: dates.up ?? [],
+    });
+    const describeModels = (
+      columns: ReturnType<typeof model>[],
+      models: readonly string[],
+    ): string | undefined =>
+      describePolarDays({ columns, events: BOTH, utcOffsetSeconds: 3600 }, models);
+
+    it('gives the dates once, with no model name, when every model agrees', () => {
+      const dates = { up: ['2040-06-20'], down: ['2040-12-20', '2040-12-21'] };
+      expect(
+        describeModels(
+          [model('_MRI_AGCM3_2_S', dates), model('_EC_Earth3P_HR', dates)],
+          ['MRI_AGCM3_2_S', 'EC_Earth3P_HR'],
+        ),
+      ).toBe(
+        'The sun stays up on 2040-06-20. The sun stays down on 2 dates (2040-12-20 to 2040-12-21). On those dates sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+      );
+    });
+
+    it('names the models that share dates together, for each kind apart', () => {
+      const notice = describeModels(
+        [
+          model('_era5', { up: ['2026-05-18'], down: ['2026-11-27', '2026-11-28'] }),
+          model('_ecmwf_ifs', { up: ['2026-05-18'], down: ['2026-11-28'] }),
+          model('_era5_land', { up: ['2026-05-18'], down: ['2026-11-28'] }),
+        ],
+        ['era5', 'ecmwf_ifs', 'era5_land'],
+      );
+      expect(notice).toBe(
+        'The sun stays up on 2026-05-18 in era5, ecmwf_ifs, era5_land. The sun stays down on 2 dates (2026-11-27 to 2026-11-28) in era5; on 2026-11-28 in ecmwf_ifs, era5_land. On the dates given for each model its sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+      );
+      expect(renderedText(renderNotice(notice ?? ''))).toBe(notice);
+    });
+
+    it('leaves out a model with no polar date', () => {
+      expect(
+        describeModels(
+          [model('_era5', { down: ['2026-11-27'] }), model('_ecmwf_ifs', {})],
+          ['era5', 'ecmwf_ifs'],
+        ),
+      ).toBe(
+        'The sun stays down on 2026-11-27 in era5. On the dates given for each model its sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+      );
+    });
+
+    it.each([
+      ['the forecast endpoint', '_best_match'],
+      ['the archive', '_archive_best_match'],
+      ['the marine endpoint', '_marine_best_match'],
+    ])('calls best_match by its requested name under the suffix of %s', (_where, suffix) => {
+      expect(
+        describeModels(
+          [model(suffix, { down: ['2026-11-27'] }), model('_era5', {})],
+          ['best_match', 'era5'],
+        ),
+      ).toContain('The sun stays down on 2026-11-27 in best_match.');
+    });
+
+    it('needs no model name when upstream kept one model’s plain columns', () => {
+      expect(
+        describeModels([model('', { down: ['2026-12-23'] })], ['ecmwf_ifs025', 'ncep_hrrr_conus']),
+      ).toBe(
+        'The sun stays down on 2026-12-23. On that date sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.',
+      );
+    });
+  });
+
+  it.each([
+    ['no row is polar', plain({})],
+    ['the response has no sun columns', []],
+    [
+      'no model has a polar row',
+      [
+        { suffix: '_era5', down: [], up: [] },
+        { suffix: '_ecmwf_ifs', down: [], up: [] },
+      ],
+    ],
+  ])('is silent when %s', (_label, columns) => {
+    expect(
+      describePolarDays({ columns, events: BOTH, utcOffsetSeconds: 0 }, ['era5', 'ecmwf_ifs']),
     ).toBeUndefined();
   });
 });
@@ -1850,6 +2462,10 @@ describe('model attribution running time (#104)', () => {
     describeDroppedModels(selection, block);
     describeModelUnserved(columns, selection);
     findCoverageGaps('hourly', block, undefined, undefined, selection);
+    // Beside a discontinued model every column is read twice more: for values, then for its nulls.
+    const beside = { ...selection, models: [...selection.models, 'kma_gdps'] };
+    describeNullValues({ hourly: block, utcOffsetSeconds: 0 }, beside);
+    describeMoonlessRows({ daily: block, utc_offset_seconds: 0 }, selection.models);
   };
 
   it.each(SHAPES)(
@@ -2153,6 +2769,53 @@ describe('describeHistoricalForecastRows (#113)', () => {
     });
     expect(notice).toBeUndefined();
   });
+
+  it.each([
+    ['is_day', 'hourly', 1],
+    ['terrestrial_radiation', 'hourly', 395.2],
+    ['terrestrial_radiation_instant', 'hourly', 412.6],
+    ['sunrise', 'daily', '2026-12-15T07:50-08:00'],
+    ['sunset', 'daily', '2026-12-15T16:18-08:00'],
+    ['daylight_duration', 'daily', 30482],
+    ['moonrise', 'daily', '2026-12-15T11:30-08:00'],
+    ['moonset', 'daily', '2026-12-15T22:41-08:00'],
+    ['moon_phase', 'daily', 0.21],
+  ] as const)(
+    'reads %s as computed, not forecast, alone and model-suffixed (#138)',
+    (name, cadence, value) => {
+      for (const column of [name, `${name}_era5`]) {
+        const time = [cadence === 'hourly' ? '2026-12-15T12:00-08:00' : '2026-12-15'];
+        const units = { time: 'iso8601', [column]: '', temperature_2m_era5: '°C' };
+        const lagging = { time, [column]: [value], temperature_2m_era5: [null] };
+        const answered = { time, [column]: [value], temperature_2m_era5: [7.4] };
+        const describeRows = (block: ColumnarBlock) =>
+          describeHistoricalForecastRows({
+            answeredAt: ANSWERED_AT,
+            utcOffsetSeconds: -28800,
+            ...(cadence === 'hourly'
+              ? { hourly: block, hourlyUnits: units }
+              : { daily: block, dailyUnits: units }),
+          });
+
+        expect(describeRows(lagging)).toBeUndefined();
+        expect(describeRows(answered)).toContain('This archive response includes forecast data');
+      }
+    },
+  );
+
+  it.each(['shortwave_radiation', 'shortwave_radiation_clear_sky'])(
+    'still counts %s as weather data (#138)',
+    (column) => {
+      expect(
+        describeHistoricalForecastRows({
+          answeredAt: ANSWERED_AT,
+          utcOffsetSeconds: -28800,
+          hourly: { time: ['2026-12-15T12:00-08:00'], [column]: [181] },
+          hourlyUnits: { time: 'iso8601', [column]: 'W/m²' },
+        }),
+      ).toContain('hourly row 2026-12-15T12:00-08:00 (after response time)');
+    },
+  );
 
   it('does not ignore cloud-dependent sunshine_duration and reports multi-day future ranges cleanly', () => {
     const notice = describeHistoricalForecastRows({

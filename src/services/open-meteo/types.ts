@@ -80,6 +80,11 @@ export interface GeocodingResult {
   longitude: number;
   name: string;
   population?: number | null;
+  /**
+   * The place's postal codes as GeoNames writes them (`02108`, `682 01`, `4730-010`,
+   * `02108 CEDEX`), up to 145 seen on one place. Absent when GeoNames lists none.
+   */
+  postcodes?: string[] | null;
   timezone?: string | null;
 }
 
@@ -113,6 +118,30 @@ export interface EnsembleEnvelope extends WeatherEnvelope {
   members?: number;
   /** Ensemble model identifier — not returned by the live API. */
   models?: string;
+}
+
+/**
+ * Seasonal Forecast API response envelope. `monthly` rows are dated by the first day of the
+ * month and `weekly` rows by their Monday, in GMT when the request names no `timezone`.
+ * A block is present only when its list was requested, and holds a row for every period in
+ * the requested window, null past the model's reach.
+ */
+export interface SeasonalEnvelope {
+  /** Terrain elevation of the requested point, not of the grid cell. */
+  elevation: number;
+  /** Present when the API returned an error. */
+  error?: boolean;
+  generationtime_ms: number;
+  latitude: number;
+  longitude: number;
+  monthly?: ColumnarBlock;
+  monthly_units?: UnitsMap;
+  reason?: string;
+  timezone: string;
+  timezone_abbreviation: string;
+  utc_offset_seconds: number;
+  weekly?: ColumnarBlock;
+  weekly_units?: UnitsMap;
 }
 
 /** GloFAS Flood API response envelope. Daily-only; no elevation field. */

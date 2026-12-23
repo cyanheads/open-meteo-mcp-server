@@ -19,6 +19,7 @@ const METHODS = [
   'getEnsemble',
   'getFlood',
   'getClimate',
+  'getSeasonal',
 ];
 
 export const getOpenMeteoService = (): Record<string, Mock> =>

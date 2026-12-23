@@ -14,4 +14,5 @@ export { openmeteoGetFloodTool } from './get-flood.tool.js';
 export { openmeteoGetForecastTool } from './get-forecast.tool.js';
 export { openmeteoGetHistoricalTool } from './get-historical.tool.js';
 export { openmeteoGetMarineTool } from './get-marine.tool.js';
+export { openmeteoGetSeasonalTool } from './get-seasonal.tool.js';
 export { openmeteoSearchLocationsTool } from './search-locations.tool.js';

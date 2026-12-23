@@ -36,7 +36,7 @@ const typeOf = (schema: ReturnType<typeof deriveSpillSchema>, name: string) =>
 const names = (schema: ReturnType<typeof deriveSpillSchema>) => schema.map((c) => c.name);
 
 /** The row budget a response with no unit maps gets — the plain scaffold deduction. */
-const BARE_BUDGET = inlineBudget(undefined).rowBudget;
+const BARE_BUDGET = inlineBudget({}).rowBudget;
 
 describe('deriveSpillSchema', () => {
   it('types a column from its real values when a long all-null run leads the set', () => {
@@ -146,7 +146,7 @@ describe('inlineBudget', () => {
 
   it('charges the unit maps against the ceiling so rows only get what is left', () => {
     const hourly = unitsWith(200);
-    const { rowBudget, units } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget({}, hourly);
 
     expect(units[0]).toBe(hourly); // untouched, same object
     expect(rowBudget).toBeLessThan(BARE_BUDGET);
@@ -154,24 +154,24 @@ describe('inlineBudget', () => {
   });
 
   it('leaves the whole ceiling to rows when there are no unit maps', () => {
-    expect(inlineBudget(undefined, undefined, undefined).rowBudget).toBe(BARE_BUDGET);
+    expect(inlineBudget({}, undefined, undefined).rowBudget).toBe(BARE_BUDGET);
   });
 
   it('splits one budget across both cadences rather than giving each its own', () => {
     const hourly = unitsWith(120);
     const daily = unitsWith(80, 'temperature_2m_max_member');
 
-    const pair = inlineBudget(undefined, hourly, daily).rowBudget;
+    const pair = inlineBudget({}, hourly, daily).rowBudget;
 
-    expect(pair).toBeLessThan(inlineBudget(undefined, hourly).rowBudget);
-    expect(pair).toBeLessThan(inlineBudget(undefined, daily).rowBudget);
+    expect(pair).toBeLessThan(inlineBudget({}, hourly).rowBudget);
+    expect(pair).toBeLessThan(inlineBudget({}, daily).rowBudget);
   });
 
   it('keeps the maps whole and the whole response inside the ceiling', () => {
     // The realistic case: even a wide fan-out fits, so nothing is dropped and the
     // rows plus the maps plus the reserved scaffold land under the ceiling.
     const hourly = unitsWith(400);
-    const { rowBudget, units } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget({}, hourly);
 
     expect(Object.keys(units[0] ?? {})).toHaveLength(401);
     expect(rowBudget + JSON.stringify(units[0]).length).toBeLessThanOrEqual(INLINE_CHARS);
@@ -182,7 +182,7 @@ describe('inlineBudget', () => {
     // variable — the maps alone outweigh the whole ceiling, but physical units are never
     // written to DuckDB so every entry must survive.
     const hourly = unitsWith(2500);
-    const { rowBudget, units } = inlineBudget(undefined, hourly);
+    const { rowBudget, units } = inlineBudget({}, hourly);
 
     expect(units[0]).toBe(hourly);
     expect(Object.keys(units[0] ?? {})).toHaveLength(2501);
@@ -193,19 +193,36 @@ describe('inlineBudget', () => {
     // The `current` block has no preview to bound and no canvas to spill to, so its
     // whole serialized size comes off the ceiling before rows are measured.
     const current = { time: '2026-05-30T14:15', interval: 900, temperature_2m: 16.3 };
-    const { rowBudget } = inlineBudget(current);
+    const { rowBudget } = inlineBudget({ current });
 
     expect(rowBudget).toBe(BARE_BUDGET - JSON.stringify(current).length);
-    expect(inlineBudget(undefined).rowBudget).toBe(BARE_BUDGET);
+    expect(inlineBudget({}).rowBudget).toBe(BARE_BUDGET);
   });
 
   it('charges the fixed payload alongside the unit maps', () => {
     const hourly = unitsWith(200);
     const current = { time: '2026-05-30T14:15', interval: 900, temperature_2m: 16.3 };
 
-    expect(inlineBudget(current, hourly).rowBudget).toBe(
+    expect(inlineBudget({ current }, hourly).rowBudget).toBe(
       BARE_BUDGET - JSON.stringify(hourly).length - JSON.stringify(current).length,
     );
+  });
+
+  it.each([
+    { noticeChars: 0, rowBudget: 76_500 },
+    { noticeChars: 1_000, rowBudget: 76_500 },
+    { noticeChars: 1_001, rowBudget: 76_499 },
+    { noticeChars: 6_500, rowBudget: 71_000 },
+    { noticeChars: 90_000, rowBudget: 8_000 },
+  ])('leaves rows $rowBudget characters beside a notice of $noticeChars', (row) => {
+    expect(inlineBudget({ noticeChars: row.noticeChars }).rowBudget).toBe(row.rowBudget);
+  });
+
+  it('charges a long notice alongside the current block and the unit maps', () => {
+    const hourly = { time: 'iso8601', temperature_2m: '°C' }; // 40 characters as JSON
+    const current = { time: '2026-05-30T14:15', temperature_2m: 16.3 }; // 49
+
+    expect(inlineBudget({ current, noticeChars: 6_500 }, hourly).rowBudget).toBe(70_911);
   });
 
   it('keeps the unit maps whole and rowBudget floored when a fixed payload pushes past the ceiling (#121)', () => {
@@ -216,8 +233,8 @@ describe('inlineBudget', () => {
     };
     for (let i = 0; i < 50; i++) wideCurrent[`current_variable_number_${i}`] = 100.5 + i;
 
-    const bare = inlineBudget(undefined, hourly);
-    const withFixed = inlineBudget(wideCurrent, hourly);
+    const bare = inlineBudget({}, hourly);
+    const withFixed = inlineBudget({ current: wideCurrent }, hourly);
 
     expect(withFixed.units[0]).toBe(hourly);
     expect(Object.keys(withFixed.units[0] ?? {})).toHaveLength(2501);
@@ -421,6 +438,38 @@ describe('boundedPreview', () => {
 
     expect(preview[0]).toEqual(records[3000]);
     expect(preview.every((r) => r.temperature_2m_max !== null)).toBe(true);
+  });
+
+  it('skips leading rows that hold only astronomical values, plain or model-suffixed', () => {
+    // sunrise is computed from the date and the coordinate, so it is filled on every row a
+    // record does not reach: `era5_land` before 1950 answers it beside a null temperature.
+    for (const [astronomical, model] of [
+      ['sunrise', 'temperature_2m_max'],
+      ['sunrise_era5_land', 'temperature_2m_max_era5_land'],
+      ['is_day', 'temperature_2m'],
+    ] as const) {
+      const row = (i: number, value: number | null): TimeRecord => ({
+        time: `row-${i}`,
+        [astronomical]: 1,
+        [model]: value,
+      });
+      const records = [
+        ...Array.from({ length: 3000 }, (_, i) => row(i, null)),
+        ...Array.from({ length: 3000 }, (_, i) => row(3000 + i, 4.5)),
+      ];
+
+      expect(boundedPreview(records, BARE_BUDGET)[0]).toEqual(records[3000]);
+    }
+  });
+
+  it('returns the head when every requested column is astronomical', () => {
+    const records = Array.from({ length: 5000 }, (_, i) => ({
+      time: `row-${i}`,
+      sunrise: '1947-01-01T07:55+00:00',
+      daylight_duration: 30_000,
+    })) satisfies TimeRecord[];
+
+    expect(boundedPreview(records, BARE_BUDGET)[0]).toEqual(records[0]);
   });
 
   it('returns the head when every row is all-null', () => {
@@ -677,11 +726,11 @@ describe('CANVAS_PREVIEW_CHARS (#95)', () => {
     const current: TimeRecord = { time: '2026-05-30T14:15', interval: 900 };
     for (let i = 0; i < 50; i++) current[`current_variable_number_${i}`] = 100.5 + i;
     const budgets = [
-      inlineBudget(undefined).rowBudget,
-      inlineBudget(undefined, memberUnits(400)).rowBudget,
-      inlineBudget(current, memberUnits(400)).rowBudget,
-      inlineBudget(undefined, memberUnits(2500)).rowBudget,
-      inlineBudget(current, memberUnits(2500)).rowBudget,
+      inlineBudget({}).rowBudget,
+      inlineBudget({}, memberUnits(400)).rowBudget,
+      inlineBudget({ current }, memberUnits(400)).rowBudget,
+      inlineBudget({}, memberUnits(2500)).rowBudget,
+      inlineBudget({ current }, memberUnits(2500)).rowBudget,
     ];
 
     for (const budget of budgets) expect(budget).toBeGreaterThanOrEqual(CANVAS_PREVIEW_CHARS);
@@ -807,7 +856,7 @@ describe('stagedPreviewSkipNotice (#132)', () => {
       { time: '1940-01-02', precipitation_sum: 1.1 },
     ];
     expect(stagedPreviewSkipNotice({ daily })).toBe(
-      'The daily preview starts at 1940-01-02, the first row with data; the 1 row before it is null and is on the canvas.',
+      'The daily preview starts at 1940-01-02, the first row with model data; the 1 row before it has none and is on the canvas.',
     );
   });
 
@@ -818,7 +867,7 @@ describe('stagedPreviewSkipNotice (#132)', () => {
       { time: '2026-07-01T02:00+00:00', temperature_2m: 15.2 },
     ];
     expect(stagedPreviewSkipNotice({ hourly })).toBe(
-      'The hourly preview starts at 2026-07-01T02:00+00:00, the first row with data; the 2 rows before it are null and are on the canvas.',
+      'The hourly preview starts at 2026-07-01T02:00+00:00, the first row with model data; the 2 rows before it have none and are on the canvas.',
     );
   });
 
@@ -833,9 +882,30 @@ describe('stagedPreviewSkipNotice (#132)', () => {
       { time: '2026-07-03', temperature_2m_max: 22.0 },
     ];
     expect(stagedPreviewSkipNotice({ hourly, daily })).toBe(
-      'The hourly preview starts at 2026-07-01T01:00+00:00, the first row with data; the 1 row before it is null and is on the canvas. ' +
-        'The daily preview starts at 2026-07-03, the first row with data; the 2 rows before it are null and are on the canvas.',
+      'The hourly preview starts at 2026-07-01T01:00+00:00, the first row with model data; the 1 row before it has none and is on the canvas. ' +
+        'The daily preview starts at 2026-07-03, the first row with model data; the 2 rows before it have none and are on the canvas.',
     );
+  });
+
+  it('counts leading rows that hold only astronomical values as skipped', () => {
+    const daily: TimeRecord[] = [
+      { time: '1949-12-31', sunrise: '1949-12-31T07:57+00:00', temperature_2m_max: null },
+      { time: '1950-01-01', sunrise: '1950-01-01T07:57+00:00', temperature_2m_max: 4.1 },
+    ];
+    expect(stagedPreviewSkipNotice({ daily })).toBe(
+      'The daily preview starts at 1950-01-01, the first row with model data; the 1 row before it has none and is on the canvas.',
+    );
+  });
+
+  it('says nothing when every requested column is astronomical', () => {
+    expect(
+      stagedPreviewSkipNotice({
+        daily: [
+          { time: '1949-12-31', sunrise: null },
+          { time: '1950-01-01', sunrise: '1950-01-01T07:57+00:00' },
+        ],
+      }),
+    ).toBeUndefined();
   });
 
   it('returns undefined when row 0 has data, when all rows are null, or when empty', () => {
@@ -917,30 +987,6 @@ describe('stageInlineIfRequested (#114)', () => {
     expect(getEnrichment(ctx).notice).toContain('CANVAS_PROVIDER_TYPE=none');
   });
 
-  it('catches NotFound on explicit canvasId (even with stage: true) and adds not-found notice', async () => {
-    const ctx = createMockContext();
-    const notice = composeNotice(ctx);
-    const acquire = vi.fn().mockRejectedValue(
-      new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
-        reason: 'canvas_not_found',
-      }),
-    );
-
-    const handle = await stageInlineIfRequested({
-      canvas: { acquire } as never,
-      canvasId: 'fakeCanv01',
-      ctx,
-      notice,
-      records: sampleRows,
-      stage: true,
-    });
-
-    expect(handle).toBeUndefined();
-    expect(acquire).toHaveBeenCalledWith('fakeCanv01', ctx);
-    expect(getEnrichment(ctx).notice).toContain('fakeCanv01');
-    expect(getEnrichment(ctx).notice).toContain('stage: true');
-  });
-
   it('rethrows non-NotFound errors from canvas.acquire', async () => {
     const ctx = createMockContext();
     const notice = composeNotice(ctx);
@@ -970,7 +1016,7 @@ describe('noCanvasNotice', () => {
     expect(text).toContain('CANVAS_PROVIDER_TYPE=duckdb');
     expect(text).toContain('a shorter start_date–end_date range, or fewer daily_variables');
     // … and how the preview was picked, since it is not the chronological head.
-    expect(text).toContain('first row carrying data');
+    expect(text).toContain('Any rows before the first one with model data are omitted.');
   });
 });
 

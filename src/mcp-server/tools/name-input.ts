@@ -1,6 +1,6 @@
 /**
  * @fileoverview Shared input handling for the variable- and model-name lists of the
- * seven weather tools. {@link nameList} is the schema of every list field: it also takes
+ * eight weather tools. {@link nameList} is the schema of every list field: it also takes
  * the names as one comma-joined string, Open-Meteo's own list format, and leaves item
  * counts uncapped while `OPENMETEO_CLAMP_LIMITS` is on (default) while preserving the
  * legacy advertised `maxItems` and raw element-count cap when `OPENMETEO_CLAMP_LIMITS=false`.
@@ -21,8 +21,14 @@ import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
-/** Canonical name-list field names across the seven weather tools. */
-export type NameListField = 'current_variables' | 'hourly_variables' | 'daily_variables' | 'models';
+/** Canonical name-list field names across the eight weather tools. */
+export type NameListField =
+  | 'current_variables'
+  | 'hourly_variables'
+  | 'daily_variables'
+  | 'monthly_variables'
+  | 'weekly_variables'
+  | 'models';
 
 /** Weather tool names that wrap variable or model lists with {@link nameList}. */
 export type WeatherToolName =
@@ -32,7 +38,8 @@ export type WeatherToolName =
   | 'openmeteo_get_air_quality'
   | 'openmeteo_get_ensemble'
   | 'openmeteo_get_flood'
-  | 'openmeteo_get_climate';
+  | 'openmeteo_get_climate'
+  | 'openmeteo_get_seasonal';
 
 /** Calls whose cleaned variable or `models` list exceeded its former item cap. */
 const nameListOverFormerCap = createCounter(
@@ -123,12 +130,15 @@ export function cleanNames(names: readonly string[] | undefined): string[] | und
  * Returns the error message and recovery hint when `raw` held non-whitespace text yet
  * `cleaned` is empty — meaning every entry held only commas and whitespace (such as
  * `[",,,"]`, `",,,"`, `[" , "]`, or `[" ", ","]`). Returns `undefined` when `raw` was
- * omitted, empty, blank-only (`""`, `[" "]`), or yielded at least one name.
+ * omitted, empty, blank-only (`""`, `[" "]`), or yielded at least one name. Omitting a
+ * variable list is offered only when `droppable`: with no other list naming a variable,
+ * the call would then request nothing.
  */
 export function delimiterOnlyError(
   field: NameListField,
   raw: readonly string[] | undefined,
   cleaned: readonly string[] | undefined,
+  droppable = true,
 ): { message: string; hint: string } | undefined {
   if (cleaned !== undefined || !raw?.some((name) => name.trim() !== '')) return undefined;
   if (field === 'models') {
@@ -136,6 +146,12 @@ export function delimiterOnlyError(
       message:
         'models contained only commas and whitespace, with no model names. Provide one or more model names, or omit models to use the default model.',
       hint: 'Provide one or more valid model names in models, or omit models entirely to use the default model.',
+    };
+  }
+  if (!droppable) {
+    return {
+      message: `${field} contained only commas and whitespace, with no variable names. Provide one or more variable names.`,
+      hint: `Provide one or more valid variable names in ${field}.`,
     };
   }
   return {
@@ -155,8 +171,9 @@ export function findDelimiterOnlyError(
     cleaned: readonly string[] | undefined;
   }[],
 ): { message: string; hint: string } | undefined {
+  const droppable = fields.some(({ field, cleaned }) => field !== 'models' && cleaned);
   for (const { field, raw, cleaned } of fields) {
-    const err = delimiterOnlyError(field, raw, cleaned);
+    const err = delimiterOnlyError(field, raw, cleaned, droppable);
     if (err) return err;
   }
   return undefined;

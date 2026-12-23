@@ -8,9 +8,11 @@
  * set, so a call naming every model is offered no other; a horizon or archive-start gap
  * under six null rows reaches the notice through each tool it was measured on; and the
  * daily-boundary and unresolvable-zone sentences of offset-suffixed timestamps reach it
- * through each tool that renders them. The full value tables live in
- * `response-notice.test.ts` and `instant-offsets.test.ts`; this file proves one case per
- * side of each branch, per tool.
+ * through each tool that renders them; and the six tools that serve sunrise and sunset name
+ * the polar dates, asking upstream for both from one request and returning only what the
+ * caller asked for. The full value tables live in `response-notice.test.ts`,
+ * `instant-offsets.test.ts`, and `polar-days.test.ts`; this file proves one case per side of
+ * each branch, per tool.
  * @module tests/tools/notice-wiring.test
  */
 
@@ -23,6 +25,7 @@ import { openmeteoGetFloodTool } from '@/mcp-server/tools/definitions/get-flood.
 import { openmeteoGetForecastTool } from '@/mcp-server/tools/definitions/get-forecast.tool.js';
 import { openmeteoGetHistoricalTool } from '@/mcp-server/tools/definitions/get-historical.tool.js';
 import { openmeteoGetMarineTool } from '@/mcp-server/tools/definitions/get-marine.tool.js';
+import { openmeteoGetSeasonalTool } from '@/mcp-server/tools/definitions/get-seasonal.tool.js';
 import {
   ARCHIVE_MODELS,
   CLIMATE_MODELS,
@@ -41,14 +44,21 @@ const service = vi.hoisted(() => ({
   getForecast: vi.fn(),
   getHistorical: vi.fn(),
   getMarine: vi.fn(),
+  getSeasonal: vi.fn(),
 }));
 
 vi.mock('@/services/open-meteo/open-meteo-service.js', () => ({
   getOpenMeteoService: () => service,
 }));
 
-// No canvas: every fixture here is small enough to return inline.
-vi.mock('@/services/canvas-accessor.js', () => ({ getCanvas: () => undefined }));
+// No canvas unless a test sets one: every fixture here is small enough to return inline.
+let canvas: { acquire: ReturnType<typeof vi.fn> } | undefined;
+const spillover = vi.fn();
+vi.mock('@/services/canvas-accessor.js', () => ({ getCanvas: () => canvas }));
+vi.mock('@cyanheads/mcp-ts-core/canvas', async (importActual) => ({
+  ...(await importActual<typeof import('@cyanheads/mcp-ts-core/canvas')>()),
+  spillover: (...args: unknown[]) => spillover(...args),
+}));
 
 type CallToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -215,6 +225,25 @@ const RENDER_CASES = [
         start_date: daily2[0] as string,
         end_date: daily2[1] as string,
         daily_variables: ['temperature_2m_max'],
+      });
+    },
+  },
+  {
+    // The seasonal endpoint never answers with the unit "undefined"; a null column is named.
+    name: 'openmeteo_get_seasonal',
+    run: () => {
+      service.getSeasonal.mockResolvedValue({
+        ...ENVELOPE,
+        monthly_units: { time: 'iso8601', temperature_2m_anomaly: 'K', [EMPHASIS_NAME]: 'K' },
+        monthly: {
+          time: ['2026-12-01', '2027-01-01'],
+          temperature_2m_anomaly: [1.6, 1.3],
+          [EMPHASIS_NAME]: [null, null],
+        },
+      });
+      return runToolContract(openmeteoGetSeasonalTool, {
+        ...POINT,
+        monthly_variables: ['temperature_2m_anomaly', EMPHASIS_NAME],
       });
     },
   },
@@ -1162,4 +1191,776 @@ describe('Previous Runs routing and lead-column notices (#130)', () => {
     expect(result.isError).toBeFalsy();
     expect((result.structuredContent as { notice?: unknown }).notice).toBeUndefined();
   });
+});
+
+// --- polar day and polar night (#136) -----------------------------------------
+
+/**
+ * Live captures at 69.65, 18.96 (Europe/Oslo, answered at UTC+01:00): the forecast tools and
+ * flood in polar night on 2026-12-23, archive and climate in polar day on 2026-06-20.
+ * Upstream writes the row's own 00:00 for both in polar night, and for sunset the next
+ * date's 00:00 in polar day.
+ */
+const POLAR_NIGHT = {
+  time: ['2026-12-23', '2026-12-24'],
+  sunrise: ['2026-12-23T00:00', '2026-12-24T00:00'],
+  sunset: ['2026-12-23T00:00', '2026-12-24T00:00'],
+};
+const POLAR_DAY = {
+  time: ['2026-06-20', '2026-06-21'],
+  sunrise: ['2026-06-20T00:00', '2026-06-21T00:00'],
+  sunset: ['2026-06-21T00:00', '2026-06-22T00:00'],
+};
+const TROMSO = {
+  ...ENVELOPE,
+  latitude: 69.65,
+  longitude: 18.96,
+  utc_offset_seconds: 3600,
+  timezone: 'Europe/Oslo',
+  timezone_abbreviation: 'GMT+1',
+};
+const TROMSO_POINT = { latitude: 69.65, longitude: 18.96, timezone: 'auto' };
+
+type SunEvent = 'sunrise' | 'sunset';
+
+/** The upstream answer to a request for exactly `variables`, as each endpoint returns it. */
+const sunAnswer = (
+  block: { time: string[] } & Record<SunEvent, string[]>,
+  variables: readonly string[],
+) => {
+  const sent = (['sunrise', 'sunset'] as const).filter((name) => variables.includes(name));
+  return {
+    ...TROMSO,
+    daily_units: {
+      time: 'iso8601',
+      ...Object.fromEntries(sent.map((name) => [name, 'iso8601'])),
+    },
+    daily: { time: block.time, ...Object.fromEntries(sent.map((name) => [name, block[name]])) },
+  };
+};
+
+const IN_JUNE = { start_date: '2026-06-20', end_date: '2026-06-21' };
+const DOWN = 'The sun stays down on 2 dates (2026-12-23 to 2026-12-24).';
+const UP = 'The sun stays up on 2 dates (2026-06-20 to 2026-06-21).';
+
+const SUN_TOOLS = [
+  {
+    name: 'openmeteo_get_forecast',
+    tool: openmeteoGetForecastTool,
+    method: 'getForecast',
+    args: { forecast_days: 2 },
+    block: POLAR_NIGHT,
+    says: DOWN,
+  },
+  {
+    name: 'openmeteo_get_historical',
+    tool: openmeteoGetHistoricalTool,
+    method: 'getHistorical',
+    args: IN_JUNE,
+    block: POLAR_DAY,
+    says: UP,
+  },
+  {
+    name: 'openmeteo_get_marine',
+    tool: openmeteoGetMarineTool,
+    method: 'getMarine',
+    args: { forecast_days: 2 },
+    block: POLAR_NIGHT,
+    says: DOWN,
+  },
+  {
+    name: 'openmeteo_get_ensemble',
+    tool: openmeteoGetEnsembleTool,
+    method: 'getEnsemble',
+    args: { forecast_days: 2 },
+    block: POLAR_NIGHT,
+    says: DOWN,
+  },
+  {
+    name: 'openmeteo_get_climate',
+    tool: openmeteoGetClimateTool,
+    method: 'getClimate',
+    args: IN_JUNE,
+    block: POLAR_DAY,
+    says: UP,
+  },
+  {
+    name: 'openmeteo_get_flood',
+    tool: openmeteoGetFloodTool,
+    method: 'getFlood',
+    args: { forecast_days: 2 },
+    block: POLAR_NIGHT,
+    says: DOWN,
+  },
+] as const;
+
+describe('polar day and polar night in daily sunrise and sunset (#136)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canvas = undefined;
+    // Answers what was asked for, as upstream does: a twin the tool did not send is absent.
+    for (const { method, block } of SUN_TOOLS) {
+      service[method].mockImplementation((_lat: number, _lon: number, params: unknown) =>
+        Promise.resolve(sunAnswer(block, (params as { daily: string[] }).daily)),
+      );
+    }
+  });
+
+  const run = (
+    { tool, args }: Pick<(typeof SUN_TOOLS)[number], 'args' | 'tool'>,
+    daily_variables: readonly string[],
+    extra: Record<string, unknown> = {},
+  ) =>
+    runToolContract(tool as Parameters<typeof runToolContract>[0], {
+      ...TROMSO_POINT,
+      ...args,
+      daily_variables,
+      ...extra,
+    });
+
+  /** The daily list a tool sent upstream, failing the test on anything but one request. */
+  const sentDaily = (method: (typeof SUN_TOOLS)[number]['method']): string[] => {
+    expect(service[method]).toHaveBeenCalledTimes(1);
+    const [[, , params]] = service[method].mock.calls as [[number, number, { daily: string[] }]];
+    return params.daily;
+  };
+
+  it.each(SUN_TOOLS)('$name: names the dates when both are requested', async (entry) => {
+    const result = await run(entry, ['sunrise', 'sunset']);
+
+    expect(noticeOf(result)).toBe(
+      `${entry.says} On those dates sunrise and sunset are both 00:00 at UTC+01:00: placeholders, not events.`,
+    );
+    expect(renderedText(trailerOf(result))).toBe(noticeOf(result));
+    expect(sentDaily(entry.method)).toEqual(['sunrise', 'sunset']);
+  });
+
+  it.each(
+    SUN_TOOLS.flatMap((entry) => [
+      { ...entry, asked: 'sunrise', twin: 'sunset' } as const,
+      { ...entry, asked: 'sunset', twin: 'sunrise' } as const,
+    ]),
+  )(
+    '$name: answers $asked alone from one request, with $twin nowhere in the response',
+    async ({ asked, twin, ...entry }) => {
+      const result = await run(entry, [asked]);
+
+      expect(noticeOf(result)).toBe(
+        `${entry.says} On those dates ${asked} is 00:00 at UTC+01:00: a placeholder, not an event.`,
+      );
+      expect(sentDaily(entry.method)).toEqual([asked, twin]);
+
+      const { daily, daily_units } = result.structuredContent as {
+        daily: Record<string, unknown>[];
+        daily_units: Record<string, string>;
+      };
+      expect(daily.map((row) => Object.keys(row))).toEqual([
+        ['time', asked],
+        ['time', asked],
+      ]);
+      expect(daily_units).toEqual({ time: 'iso8601', [asked]: 'iso8601' });
+      expect(JSON.stringify(result.structuredContent)).not.toContain(twin);
+      expect(result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n')).not.toContain(
+        twin,
+      );
+    },
+  );
+
+  it.each(SUN_TOOLS)('$name: stages sunset alone without the added sunrise', async (entry) => {
+    canvas = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-polar' }) };
+    spillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: 2, tableName: 'spilled_polar' },
+      previewRows: [],
+    });
+
+    const result = await run(entry, ['sunset'], { stage: true });
+
+    expect(noticeOf(result)).toContain('Staged 2 rows to table "spilled_polar"');
+    expect(sentDaily(entry.method)).toEqual(['sunset', 'sunrise']);
+    const [staged] = spillover.mock.calls[0] as [
+      { schema: { name: string }[]; source: Iterable<Record<string, unknown>> },
+    ];
+    expect(staged.schema.map((column) => column.name)).toEqual(['time', 'sunset']);
+    expect([...staged.source].map((row) => Object.keys(row))).toEqual([
+      ['time', 'sunset'],
+      ['time', 'sunset'],
+    ]);
+  });
+
+  it.each(SUN_TOOLS)('$name: says nothing when the sun rises and sets', async (entry) => {
+    service[entry.method].mockImplementation((_lat: number, _lon: number, params: unknown) =>
+      Promise.resolve(
+        sunAnswer(
+          {
+            time: [...entry.block.time],
+            sunrise: entry.block.time.map((date) => `${date}T00:18`),
+            sunset: entry.block.time.map((date) => `${date}T23:25`),
+          },
+          (params as { daily: string[] }).daily,
+        ),
+      ),
+    );
+
+    const result = await run(entry, ['sunrise']);
+
+    expect(result.isError).toBeFalsy();
+    expect(sentDaily(entry.method)).toEqual(['sunrise', 'sunset']);
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    { ...SUN_TOOLS[0], pair: ['ecmwf_ifs025', 'dwd_icon_seamless'] },
+    { ...SUN_TOOLS[1], pair: ['era5', 'ecmwf_ifs'] },
+    { ...SUN_TOOLS[2], pair: ['ecmwf_wam', 'ncep_gfswave025'] },
+    { ...SUN_TOOLS[3], pair: ['ecmwf_ifs025_ensemble', 'ncep_gefs025'] },
+    { ...SUN_TOOLS[4], pair: ['MRI_AGCM3_2_S', 'EC_Earth3P_HR'] },
+    { ...SUN_TOOLS[5], pair: ['seamless_v4', 'consolidated_v4'] },
+  ])('$name: names the models whose dates differ', async ({ pair, ...entry }) => {
+    // Live shape of an edge, era5 beside ecmwf_ifs on 2026-11-27: only one is in polar night.
+    const [polar, sunlit] = pair as [string, string];
+    service[entry.method].mockResolvedValue({
+      ...TROMSO,
+      daily_units: {
+        time: 'iso8601',
+        [`sunrise_${polar}`]: 'iso8601',
+        [`sunset_${polar}`]: 'iso8601',
+        [`sunrise_${sunlit}`]: 'iso8601',
+        [`sunset_${sunlit}`]: 'iso8601',
+      },
+      daily: {
+        time: ['2026-11-27', '2026-11-28'],
+        [`sunrise_${polar}`]: ['2026-11-27T00:00', '2026-11-28T00:00'],
+        [`sunset_${polar}`]: ['2026-11-27T00:00', '2026-11-28T00:00'],
+        [`sunrise_${sunlit}`]: ['2026-11-27T11:14', '2026-11-28T00:00'],
+        [`sunset_${sunlit}`]: ['2026-11-27T11:47', '2026-11-28T00:00'],
+      },
+    });
+
+    const result = await run(entry, ['sunset'], { models: pair });
+
+    expect(noticeOf(result)).toContain(
+      `The sun stays down on 2 dates (2026-11-27 to 2026-11-28) in ${polar}; on 2026-11-28 in ${sunlit}. On the dates given for each model its sunset is 00:00 at UTC+01:00: a placeholder, not an event.`,
+    );
+    expect(noticeOf(result)).not.toContain('sunrise');
+    const { daily, daily_units } = result.structuredContent as {
+      daily: Record<string, unknown>[];
+      daily_units: Record<string, string>;
+    };
+    expect(Object.keys(daily[0] ?? {})).toEqual(['time', `sunset_${polar}`, `sunset_${sunlit}`]);
+    expect(Object.keys(daily_units)).toEqual(['time', `sunset_${polar}`, `sunset_${sunlit}`]);
+  });
+});
+
+// --- rows without a moonrise or moonset (#141) ----------------------------------
+
+describe('a null moonrise or moonset (#141)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canvas = undefined;
+  });
+
+  /** Live capture at 47.6, -122.3 in America/Los_Angeles, answered in PST: no moonrise on 12-01. */
+  const DECEMBER = ['2026-12-01', '2026-12-02'];
+  const SEATTLE = { ...ENVELOPE, utc_offset_seconds: -28800, timezone: 'America/Los_Angeles' };
+  const NO_RISE =
+    'moonrise is null for 2026-12-01. That is not missing data: the moon did not rise in the 24 hours that row covers, from 00:00 at UTC-08:00.';
+
+  const answer = (
+    columns: Record<string, readonly (number | string | null)[]>,
+    units: Record<string, string>,
+  ) => ({
+    ...SEATTLE,
+    daily_units: { time: 'iso8601', ...units },
+    daily: { time: DECEMBER, ...columns },
+  });
+
+  const run = (
+    { tool, args }: Pick<(typeof SUN_TOOLS)[number], 'args' | 'tool'>,
+    daily_variables: readonly string[],
+    extra: Record<string, unknown> = {},
+  ) =>
+    runToolContract(tool as Parameters<typeof runToolContract>[0], {
+      ...POINT,
+      timezone: 'America/Los_Angeles',
+      ...args,
+      ...(args === IN_JUNE && { start_date: DECEMBER[0], end_date: DECEMBER[1] }),
+      daily_variables,
+      ...extra,
+    });
+
+  it.each(SUN_TOOLS)('$name: says there was no moonrise, on both surfaces', async (entry) => {
+    service[entry.method].mockResolvedValue(
+      answer({ moonrise: [null, '2026-12-02T00:58'] }, { moonrise: 'iso8601' }),
+    );
+
+    const result = await run(entry, ['moonrise']);
+
+    expect(noticeOf(result)).toBe(NO_RISE);
+    expect(renderedText(trailerOf(result))).toBe(NO_RISE);
+    const { daily } = result.structuredContent as { daily: Record<string, unknown>[] };
+    expect(daily).toEqual([
+      { time: '2026-12-01', moonrise: null },
+      { time: '2026-12-02', moonrise: '2026-12-02T00:58-08:00' },
+    ]);
+  });
+
+  it.each(SUN_TOOLS)('$name: says nothing when every row has the event', async (entry) => {
+    service[entry.method].mockResolvedValue(
+      answer(
+        { moonrise: ['2026-12-01T23:59', '2026-12-02T00:58'], moon_phase: [0.7, 0.75] },
+        { moonrise: 'iso8601', moon_phase: 'fraction' },
+      ),
+    );
+
+    const result = await run(entry, ['moonrise', 'moon_phase']);
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each(SUN_TOOLS)('$name: still reports a null value of another variable', async (entry) => {
+    service[entry.method].mockResolvedValue(
+      answer(
+        { moonrise: [null, '2026-12-02T00:58'], temperature_2m_max: [null, 7.1] },
+        { moonrise: 'iso8601', temperature_2m_max: '°C' },
+      ),
+    );
+
+    const notice = noticeOf(await run(entry, ['moonrise', 'temperature_2m_max']));
+
+    expect(notice).toBe(
+      `Partial daily coverage for temperature_2m_max: data runs 2026-12-02 to 2026-12-02, and 1 of 2 rows is null. ${NO_RISE}`,
+    );
+  });
+
+  it('openmeteo_get_historical: keeps the sun’s placeholders and the moon’s nulls apart on one polar date', async () => {
+    // Live at 78.22, 15.65 in polar night, the moon circumpolar from 2026-11-22.
+    service.getHistorical.mockResolvedValue({
+      ...TROMSO,
+      daily_units: {
+        time: 'iso8601',
+        sunrise: 'iso8601',
+        sunset: 'iso8601',
+        moonrise: 'iso8601',
+        moonset: 'iso8601',
+      },
+      daily: {
+        time: ['2026-11-21', '2026-11-22'],
+        sunrise: ['2026-11-21T00:00', '2026-11-22T00:00'],
+        sunset: ['2026-11-21T00:00', '2026-11-22T00:00'],
+        moonrise: ['2026-11-21T11:07', null],
+        moonset: ['2026-11-21T05:35', null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 78.22,
+      longitude: 15.65,
+      start_date: '2026-11-21',
+      end_date: '2026-11-22',
+      daily_variables: ['sunrise', 'moonrise', 'moonset'],
+    });
+
+    expect(noticeOf(result)).toBe(
+      'The sun stays down on 2 dates (2026-11-21 to 2026-11-22). On those dates sunrise is 00:00 at UTC+01:00: a placeholder, not an event. moonrise and moonset are both null for 2026-11-22. That is not missing data: the moon neither rose nor set in the 24 hours that row covers, from 00:00 at UTC+01:00. Where both are null the moon stayed above or below the horizon throughout, and the row does not say which: above if the next event after it is a moonset, below if a moonrise.',
+    );
+  });
+
+  it.each([
+    { ...SUN_TOOLS[0], pair: ['ecmwf_ifs025', 'dwd_icon_seamless'] },
+    { ...SUN_TOOLS[1], pair: ['era5', 'ecmwf_ifs'] },
+    { ...SUN_TOOLS[2], pair: ['ecmwf_wam', 'ncep_gfswave025'] },
+    { ...SUN_TOOLS[3], pair: ['ecmwf_ifs025_ensemble', 'ncep_gefs025'] },
+    { ...SUN_TOOLS[4], pair: ['MRI_AGCM3_2_S', 'EC_Earth3P_HR'] },
+    { ...SUN_TOOLS[5], pair: ['seamless_v4', 'consolidated_v4'] },
+  ])('$name: names the models whose dates differ', async ({ pair, ...entry }) => {
+    const [first, second] = pair as [string, string];
+    service[entry.method].mockResolvedValue(
+      answer(
+        {
+          [`moonrise_${first}`]: [null, '2026-12-02T00:01'],
+          [`moonrise_${second}`]: ['2026-12-01T23:59', null],
+        },
+        { [`moonrise_${first}`]: 'iso8601', [`moonrise_${second}`]: 'iso8601' },
+      ),
+    );
+
+    const notice = noticeOf(await run(entry, ['moonrise'], { models: pair }));
+
+    expect(notice).toContain(
+      `moonrise is null for 2026-12-01 in ${first}; for 2026-12-02 in ${second}. That is not missing data: the moon did not rise in the 24 hours that row covers, from 00:00 at UTC-08:00.`,
+    );
+    expect(notice).not.toMatch(/coverage|No daily data|Read it from/);
+  });
+});
+
+// --- models Open-Meteo has discontinued (#135) ----------------------------------
+
+describe('nulls of a model Open-Meteo has discontinued (#135)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canvas = undefined;
+  });
+
+  const KMA =
+    'Open-Meteo lists kma_gdps as discontinued on 2026-03-31, so it has no current or forecast data.';
+  const NAM =
+    'Open-Meteo lists ncep_nam_conus as discontinued on 2026-11-01, so it has no current or forecast data.';
+  const REMEDY = 'Try another model, or omit models to use the default.';
+  const ENDED = ['2026-12-23', '2026-12-24'];
+
+  const run = (
+    { tool, args }: Pick<(typeof SUN_TOOLS)[number], 'args' | 'tool'>,
+    extra: Record<string, unknown>,
+  ) =>
+    runToolContract(tool as Parameters<typeof runToolContract>[0], {
+      ...POINT,
+      timezone: 'GMT',
+      ...args,
+      ...(args === IN_JUNE && { start_date: ENDED[0], end_date: ENDED[1] }),
+      ...extra,
+    });
+
+  /*
+   * Live on 2026-12-22: every one of the six endpoints answers kma_gdps with HTTP 200 and
+   * nulls under °C, and fills sunrise, moon_phase, and the other variables it computes from
+   * the date whatever the model holds.
+   */
+  it.each(SUN_TOOLS)('$name: gives the discontinuation as the only cause', async (entry) => {
+    service[entry.method].mockResolvedValue({
+      ...ENVELOPE,
+      daily_units: { time: 'iso8601', temperature_2m_max: '°C', moon_phase: 'fraction' },
+      daily: { time: ENDED, temperature_2m_max: [null, null], moon_phase: [0.45, 0.49] },
+    });
+
+    const result = await run(entry, {
+      daily_variables: ['temperature_2m_max', 'moon_phase'],
+      models: ['kma_gdps'],
+    });
+
+    expect(noticeOf(result)).toBe(`No daily data for temperature_2m_max: ${KMA} ${REMEDY}`);
+    expect(renderedText(trailerOf(result))).toBe(noticeOf(result));
+  });
+
+  it.each(SUN_TOOLS)(
+    '$name: says nothing of it once values run past the last known data',
+    async (entry) => {
+      service[entry.method].mockResolvedValue({
+        ...ENVELOPE,
+        daily_units: { time: 'iso8601', temperature_2m_max: '°C', rain_sum: 'mm' },
+        daily: { time: ENDED, temperature_2m_max: [4.1, 3.8], rain_sum: [null, null] },
+      });
+
+      const result = await run(entry, {
+        daily_variables: ['temperature_2m_max', 'rain_sum'],
+        models: ['kma_gdps'],
+      });
+
+      expect(noticeOf(result)).toContain('No daily data for rain_sum');
+      expect(noticeOf(result)).not.toContain('discontinued');
+    },
+  );
+
+  it('openmeteo_get_forecast: gives it as the only cause of a null current value', async () => {
+    service.getForecast.mockResolvedValue({
+      ...ENVELOPE,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        temperature_2m: '°C',
+        temperature_2m_previous_day1: '°C',
+        is_day: '',
+      },
+      current: {
+        time: '2026-12-23T05:00',
+        interval: 900,
+        temperature_2m: null,
+        temperature_2m_previous_day1: null,
+        is_day: 1,
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...POINT,
+      timezone: 'GMT',
+      current_variables: ['temperature_2m', 'temperature_2m_previous_day1', 'is_day'],
+      models: ['kma_gdps'],
+    });
+
+    expect(noticeOf(result)).toMatch(/^Routed to the Open-Meteo Previous Runs API[^.]*\. No /);
+    expect(noticeOf(result)).toContain(
+      ` No current value for temperature_2m, temperature_2m_previous_day1: ${KMA} ${REMEDY}`,
+    );
+    expect(noticeOf(result)).not.toMatch(/coverage at this location|lead time/);
+  });
+
+  it('openmeteo_get_forecast: adds it once beside the partial and lead-time sentences of a window it ends in', async () => {
+    // Live shape, ncep_nam_conus at 37.69, -97.34: runs of 60 hours, so lead day 3 never had a value.
+    const time = hours(24 * 16, '2026-10-28T00:00');
+    const last = time.indexOf('2026-11-05T12:00');
+    service.getForecast.mockResolvedValue({
+      ...ENVELOPE,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_previous_day1: '°C',
+        temperature_2m_previous_day3: '°C',
+      },
+      hourly: {
+        time,
+        temperature_2m_previous_day1: time.map((_, row) => (row <= last ? 12 : null)),
+        temperature_2m_previous_day3: time.map(() => null),
+      },
+      current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+      current: { time: '2026-12-23T05:00', interval: 900, temperature_2m: null },
+    });
+
+    const call = {
+      ...POINT,
+      timezone: 'GMT',
+      hourly_variables: ['temperature_2m_previous_day1', 'temperature_2m_previous_day3'],
+      models: ['ncep_nam_conus'],
+      start_date: '2026-10-28',
+      end_date: '2026-11-12',
+    };
+    const notice = noticeOf(
+      await runToolContract(openmeteoGetForecastTool, {
+        ...call,
+        current_variables: ['temperature_2m'],
+      }),
+    );
+
+    expect(notice).toContain(
+      'Partial hourly coverage for temperature_2m_previous_day1: data runs 2026-10-28T00:00+00:00 to 2026-11-05T12:00+00:00, and 179 of 384 rows are null. No hourly data for temperature_2m_previous_day3 anywhere in the requested window',
+    );
+    expect(notice).toContain('falls outside the forecast horizon of ncep_nam_conus');
+    expect(notice).toContain(` No current value for temperature_2m: ${NAM} ${REMEDY}`);
+    expect(notice.match(/discontinued/g)).toHaveLength(1);
+  });
+
+  it('openmeteo_get_ensemble: names it for one model and all its members', async () => {
+    const columns = ['temperature_2m_max', 'temperature_2m_max_member01'];
+    service.getEnsemble.mockResolvedValue({
+      ...ENVELOPE,
+      daily_units: { time: 'iso8601', ...Object.fromEntries(columns.map((c) => [c, '°C'])) },
+      daily: { time: ENDED, ...Object.fromEntries(columns.map((c) => [c, [null, null]])) },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      ...POINT,
+      timezone: 'GMT',
+      daily_variables: ['temperature_2m_max'],
+      models: ['bom_access_global_ensemble'],
+      forecast_days: 2,
+    });
+
+    expect(noticeOf(result)).toBe(
+      `No daily data for temperature_2m_max: Open-Meteo lists bom_access_global_ensemble as discontinued on 2025-06-26, so it has no current or forecast data. ${REMEDY}`,
+    );
+  });
+
+  it('openmeteo_get_forecast: keeps the model that has the variable, and reads _previous_day0 columns as their model’s', async () => {
+    // Live: lead day 0 comes back under the plain variable name, so its columns are <variable>_<model>.
+    const time = hours(24, '2026-12-23T00:00');
+    service.getForecast.mockResolvedValue({
+      ...ENVELOPE,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_kma_gdps: '°C',
+        temperature_2m_ecmwf_ifs025: '°C',
+      },
+      hourly: {
+        time,
+        temperature_2m_kma_gdps: time.map(() => null),
+        temperature_2m_ecmwf_ifs025: time.map(() => 3),
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...POINT,
+      timezone: 'GMT',
+      hourly_variables: ['temperature_2m_previous_day0'],
+      models: ['kma_gdps', 'ecmwf_ifs025'],
+      forecast_days: 1,
+    });
+
+    expect(noticeOf(result)).toContain(
+      `kma_gdps returned no hourly data for temperature_2m_kma_gdps — all 24 values are null, while ecmwf_ifs025 returned values for the same variable. Read it from ecmwf_ifs025. ${KMA}`,
+    );
+  });
+});
+
+// --- instants on the two tools whose daily rows are fixed model days ------------
+
+const MODEL_DAY_TOOLS = [
+  {
+    name: 'openmeteo_get_climate',
+    tool: openmeteoGetClimateTool,
+    method: 'getClimate',
+    model: { column: 'temperature_2m_max', unit: '°C' },
+  },
+  {
+    name: 'openmeteo_get_flood',
+    tool: openmeteoGetFloodTool,
+    method: 'getFlood',
+    model: { column: 'river_discharge', unit: 'm³/s' },
+  },
+] as const;
+
+describe('sun and moon events on the daily-only model tools', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canvas = undefined;
+  });
+
+  /**
+   * Live capture, 47.6, -122.3 in America/Los_Angeles, answered in PST on 2026-12-23: both
+   * endpoints put Seattle's July sunrise at 04:19, an hour before the 05:19 PDT it rose at.
+   * Moonset is given at the same offset; the model column is per tool.
+   */
+  const JULY = {
+    time: ['2026-07-07', '2026-07-08'],
+    sunrise: ['2026-07-07T04:19', '2026-07-08T04:20'],
+    sunset: ['2026-07-07T20:07', '2026-07-08T20:07'],
+    moonset: ['2026-07-07T12:43', '2026-07-08T14:02'],
+  };
+  const JULY_UNITS = { sunrise: 'iso8601', sunset: 'iso8601', moonset: 'iso8601' };
+  const SEATTLE = { ...ENVELOPE, utc_offset_seconds: -28800, timezone: 'America/Los_Angeles' };
+  const IN_JULY = { ...POINT, start_date: '2026-07-07', end_date: '2026-07-08' };
+
+  const run = (
+    { tool }: (typeof MODEL_DAY_TOOLS)[number],
+    daily_variables: readonly string[],
+    timezone: string,
+  ) =>
+    runToolContract(tool as Parameters<typeof runToolContract>[0], {
+      ...IN_JULY,
+      daily_variables,
+      timezone,
+    });
+
+  it.each(MODEL_DAY_TOOLS)(
+    '$name: gives each instant its own offset, and claims no local-midnight boundary for the model days',
+    async (entry) => {
+      const { column, unit } = entry.model;
+      service[entry.method].mockResolvedValue({
+        ...SEATTLE,
+        daily_units: { time: 'iso8601', ...JULY_UNITS, [column]: unit },
+        daily: { ...JULY, [column]: [26.1, 26.9] },
+      });
+
+      const result = await run(
+        entry,
+        ['sunrise', 'sunset', 'moonset', column],
+        'America/Los_Angeles',
+      );
+
+      expect(result.isError).toBeFalsy();
+      const { daily } = result.structuredContent as { daily: Record<string, unknown>[] };
+      expect(daily).toEqual([
+        {
+          time: '2026-07-07',
+          sunrise: '2026-07-07T05:19-07:00',
+          sunset: '2026-07-07T21:07-07:00',
+          moonset: '2026-07-07T13:43-07:00',
+          [column]: 26.1,
+        },
+        {
+          time: '2026-07-08',
+          sunrise: '2026-07-08T05:20-07:00',
+          sunset: '2026-07-08T21:07-07:00',
+          moonset: '2026-07-08T15:02-07:00',
+          [column]: 26.9,
+        },
+      ]);
+      expect(result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n')).toContain(
+        'sunrise: 2026-07-08T05:20-07:00 | sunset: 2026-07-08T21:07-07:00',
+      );
+      // Two PDT dates of an aggregate answered in PST would earn the archive a boundary sentence.
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it.each(MODEL_DAY_TOOLS)(
+    '$name: says when every instant is at the request-time offset, by cause',
+    async (entry) => {
+      const { column, unit } = entry.model;
+      const answer = {
+        ...SEATTLE,
+        daily_units: { time: 'iso8601', ...JULY_UNITS, [column]: unit },
+        daily: { ...JULY, [column]: [26.1, 26.9] },
+      };
+      const variables = ['sunrise', 'sunset', 'moonset', column];
+
+      service[entry.method].mockResolvedValue({ ...answer, timezone: 'Mars/Olympus' });
+      const unresolved = await run(entry, variables, 'auto');
+      expect(noticeOf(unresolved)).toBe(
+        'This server cannot resolve the time zone Mars/Olympus, so per-instant offsets are unavailable and every time in this response is given at UTC-08:00, the offset Open-Meteo applied when it answered (utc_offset_seconds -28800): each timestamp still names the right instant, but on a date that observes another offset its clock time is not local time. A region-based IANA name for the same zone (Continent/City) gets each instant its own offset.',
+      );
+
+      // Answered in July, when every runtime puts Seattle at UTC-07:00, yet given at UTC-08:00.
+      service[entry.method].mockResolvedValue({
+        ...answer,
+        answeredAt: new Date('2026-07-08T19:00:00Z'),
+      });
+      const disagreeing = await run(entry, variables, 'auto');
+      expect(noticeOf(disagreeing)).toContain(
+        "This server's time-zone data gives America/Los_Angeles UTC-07:00 at the moment Open-Meteo answered, where Open-Meteo applied UTC-08:00",
+      );
+      const { daily } = disagreeing.structuredContent as { daily: Record<string, unknown>[] };
+      expect(daily[0]?.sunrise).toBe('2026-07-07T04:19-08:00');
+    },
+  );
+
+  it.each(MODEL_DAY_TOOLS)(
+    '$name: says nothing about offsets when the response holds no instant',
+    async (entry) => {
+      const { column, unit } = entry.model;
+      service[entry.method].mockResolvedValue({
+        ...SEATTLE,
+        timezone: 'Mars/Olympus',
+        answeredAt: new Date('2026-07-08T19:00:00Z'),
+        daily_units: { time: 'iso8601', [column]: unit },
+        daily: { time: JULY.time, [column]: [26.1, 26.9] },
+      });
+
+      const result = await run(entry, [column], 'auto');
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it.each(MODEL_DAY_TOOLS)(
+    '$name: dates only model values a day late at a positive offset, never sunrise and sunset',
+    async (entry) => {
+      const { column, unit } = entry.model;
+      // Live capture, climate at 48.1, 11.6: these are the sunrises of the dates they sit on.
+      const berlin = {
+        ...ENVELOPE,
+        utc_offset_seconds: 3600,
+        timezone: 'Europe/Berlin',
+        daily_units: { time: 'iso8601', sunrise: 'iso8601', sunset: 'iso8601' },
+        daily: {
+          time: ['2030-03-20', '2030-03-21'],
+          sunrise: ['2030-03-20T06:16', '2030-03-21T06:14'],
+          sunset: ['2030-03-20T18:26', '2030-03-21T18:27'],
+        },
+      };
+      service[entry.method].mockResolvedValue(berlin);
+      const sunOnly = await run(entry, ['sunrise', 'sunset'], 'Europe/Berlin');
+      expect(sunOnly.isError).toBeFalsy();
+      expect(sunOnly.structuredContent).not.toHaveProperty('notice');
+
+      service[entry.method].mockResolvedValue({
+        ...berlin,
+        daily_units: { ...berlin.daily_units, [column]: unit },
+        daily: { ...berlin.daily, [column]: [9.1, 9.4] },
+      });
+      const mixed = await run(entry, ['sunrise', 'sunset', column], 'Europe/Berlin');
+      expect(noticeOf(mixed)).toBe(
+        'This response used Europe/Berlin (UTC+01:00, positive UTC offset): Open-Meteo serves fixed daily model rows on this endpoint, so a positive UTC offset labels each daily model value one day after its model date. Pass timezone: "GMT" (or omit timezone) to keep the original model dates.',
+      );
+    },
+  );
 });

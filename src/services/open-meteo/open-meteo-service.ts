@@ -1,8 +1,8 @@
 /**
- * @fileoverview Open-Meteo API client. Wraps all nine endpoints (forecast, archive,
- * marine, air quality, geocoding, elevation, ensemble, flood, climate) with retry logic,
- * timeout, and error envelope detection. Returns raw API responses — reshaping to
- * per-timestamp records is the tool handler's responsibility.
+ * @fileoverview Open-Meteo API client. Wraps all ten endpoints (forecast, archive,
+ * marine, air quality, geocoding, elevation, ensemble, flood, climate, seasonal) with
+ * retry logic, timeout, and error envelope detection. Returns raw API responses —
+ * reshaping to per-timestamp records is the tool handler's responsibility.
  * @module services/open-meteo/open-meteo-service
  */
 
@@ -25,6 +25,7 @@ import type {
   EnsembleEnvelope,
   FloodEnvelope,
   GeocodingResponse,
+  SeasonalEnvelope,
   WeatherEnvelope,
 } from './types.js';
 
@@ -691,6 +692,23 @@ export interface ClimateParams {
   wind_speed_unit?: string | undefined;
 }
 
+/** At least one of `monthly` and `weekly`; an omitted list leaves its block out of the response. */
+export interface SeasonalParams {
+  monthly?: string[] | undefined;
+  /** Unit of precipitation, snowfall, and the other water depths; omitted means mm (snowfall cm, snow depth m). */
+  precipitation_unit?: string | undefined;
+  /** Unit of the `_mean` temperatures; omitted means °C. Every temperature anomaly stays in K. */
+  temperature_unit?: string | undefined;
+  weekly?: string[] | undefined;
+  wind_speed_unit?: string | undefined;
+}
+
+/**
+ * The longest window the seasonal endpoint accepts (218 is refused). Its default of 183
+ * days ends before the seventh month SEAS5 forecasts; 217 always reaches it.
+ */
+const SEASONAL_FORECAST_DAYS = 217;
+
 // ---------------------------------------------------------------------------
 // Public service class
 // ---------------------------------------------------------------------------
@@ -725,7 +743,7 @@ export class OpenMeteoService {
    * `forecast_days` + `past_days` or a `start_date` + `end_date` range inside that window.
    * Routes to `${previousRunsBaseUrl}/v1/forecast` when any `hourly` or `current` variable
    * ends in `_previous_day0` through `_previous_day7`, returning all requested blocks in
-   * one upstream request. The five time-series methods return {@link Answered} bodies,
+   * one upstream request. The seven time-series methods return {@link Answered} bodies,
    * which carry the instant their `utc_offset_seconds` was read at.
    */
   async getForecast(
@@ -884,7 +902,7 @@ export class OpenMeteoService {
     lon: number,
     params: FloodParams,
     ctx: Context,
-  ): Promise<FloodEnvelope> {
+  ): Promise<Answered<FloodEnvelope>> {
     const { floodBaseUrl } = getServerConfig();
     const url = openMeteoUrl(`${floodBaseUrl}/v1/flood`, {
       latitude: lat,
@@ -907,12 +925,12 @@ export class OpenMeteoService {
       start_date: params.start_date,
       end_date: params.end_date,
     });
-    return (
+    return answered(
       await withOpenMeteoRetry<FloodEnvelope>(url, ctx, {
         operation: 'flood',
         coordinate: { latitude: lat, longitude: lon },
-      })
-    ).body;
+      }),
+    );
   }
 
   /**
@@ -926,7 +944,7 @@ export class OpenMeteoService {
     lon: number,
     params: ClimateParams,
     ctx: Context,
-  ): Promise<WeatherEnvelope> {
+  ): Promise<Answered<WeatherEnvelope>> {
     const { climateBaseUrl } = getServerConfig();
     const url = openMeteoUrl(`${climateBaseUrl}/v1/climate`, {
       latitude: lat,
@@ -950,9 +968,42 @@ export class OpenMeteoService {
       end: params.end_date,
       models: params.models,
     });
-    return (
+    return answered(
       await withOpenMeteoRetry<WeatherEnvelope>(url, ctx, {
         operation: 'climate',
+        coordinate: { latitude: lat, longitude: lon },
+      }),
+    );
+  }
+
+  /**
+   * Seasonal forecast endpoint — monthly means and anomalies from ECMWF SEAS5 (this month
+   * and the next six) and weekly ones, with probabilities, from EC46 (this week and the
+   * next five or six), in one request. No `timezone` is sent: one west of UTC labels every
+   * row a day early (2026-12-01 as 2026-11-30) and changes no value.
+   */
+  async getSeasonal(
+    lat: number,
+    lon: number,
+    params: SeasonalParams,
+    ctx: Context,
+  ): Promise<SeasonalEnvelope> {
+    const { seasonalBaseUrl } = getServerConfig();
+    const url = openMeteoUrl(`${seasonalBaseUrl}/v1/seasonal`, {
+      latitude: lat,
+      longitude: lon,
+      monthly: params.monthly,
+      weekly: params.weekly,
+      forecast_days: SEASONAL_FORECAST_DAYS,
+      temperature_unit: params.temperature_unit,
+      wind_speed_unit: params.wind_speed_unit,
+      precipitation_unit: params.precipitation_unit,
+    });
+
+    ctx.log.info('Fetching seasonal outlook', { lat, lon });
+    return (
+      await withOpenMeteoRetry<SeasonalEnvelope>(url, ctx, {
+        operation: 'seasonal',
         coordinate: { latitude: lat, longitude: lon },
       })
     ).body;
@@ -999,7 +1050,8 @@ type QueryValue = string | number | string[] | undefined;
  * literal comma is rejected as `invalid String value BOGUS_MODEL` — upstream, the
  * authority on which names exist, isolates the offender itself, so no local catalog
  * has to re-derive it. This holds for every comma-joined parameter the service sends:
- * `models`, `hourly`, `daily`, and the coordinate lists on the elevation endpoint.
+ * `models`, `hourly`, `daily`, `monthly`, `weekly`, and the coordinate lists on the
+ * elevation endpoint.
  *
  * A valid list still fans out identically — verified per endpoint against the keyless
  * API: per-model suffixed climate columns, per-variable blocks everywhere else,
@@ -1053,6 +1105,8 @@ const INPUT_FIELD: Readonly<Record<string, string>> = {
   current: 'current_variables',
   daily: 'daily_variables',
   hourly: 'hourly_variables',
+  monthly: 'monthly_variables',
+  weekly: 'weekly_variables',
 };
 
 /** One scalar or list element of {@link openMeteoUrl}, percent-encoded. */

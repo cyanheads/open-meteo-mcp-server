@@ -1550,6 +1550,23 @@ describe('OpenMeteoService request encoding', () => {
     expect(forecastUrl).not.toContain('%2C');
   });
 
+  it('sends getSeasonal for 217 days with literal commas and no timezone, omitting an absent list', async () => {
+    const service = getOpenMeteoService();
+    const ctx = createMockContext();
+    await service.getSeasonal(
+      47.61,
+      -122.33,
+      { monthly: ['temperature_2m_anomaly', 'precipitation_anomaly'] },
+      ctx,
+    );
+    await service.getSeasonal(47.61, -122.33, { weekly: ['temperature_2m_efi'] }, ctx);
+
+    expect(requestedUrls()).toEqual([
+      'https://seasonal-api.open-meteo.com/v1/seasonal?latitude=47.61&longitude=-122.33&monthly=temperature_2m_anomaly,precipitation_anomaly&forecast_days=217',
+      'https://seasonal-api.open-meteo.com/v1/seasonal?latitude=47.61&longitude=-122.33&weekly=temperature_2m_efi&forecast_days=217',
+    ]);
+  });
+
   it('defaults getFlood and getClimate to timezone=GMT while keeping auto on air quality and forecast (#115)', async () => {
     const ctx = createMockContext();
     const service = getOpenMeteoService();
@@ -2391,6 +2408,47 @@ describe('OpenMeteoService answering instant (F-1)', () => {
       expect(result).toEqual({ ...body, ...extra });
     },
   );
+
+  it.each([
+    [
+      'flood',
+      () =>
+        getOpenMeteoService().getFlood(47.6, -122.3, { daily: ['sunrise'] }, createMockContext()),
+    ],
+    [
+      'climate',
+      () =>
+        getOpenMeteoService().getClimate(
+          47.6,
+          -122.3,
+          { start_date: '2026-07-08', end_date: '2026-07-08', daily: ['sunrise'] },
+          createMockContext(),
+        ),
+    ],
+  ])('returns the %s body with its Date header as answeredAt, or without it', async (_op, call) => {
+    // Both endpoints send the header live (`Wed, 23 Dec 2026 04:34:23 GMT` on climate).
+    const body = {
+      latitude: 47.6,
+      longitude: -122.3,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      daily_units: { time: 'iso8601', sunrise: 'iso8601' },
+      daily: { time: ['2026-07-08'], sunrise: ['2026-07-08T04:20'] },
+    };
+    const answerWith = (headers: Record<string, string>) =>
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify(body), { headers })),
+      );
+
+    answerWith({ date: 'Wed, 23 Dec 2026 04:34:23 GMT' });
+    await expect(call()).resolves.toEqual({
+      ...body,
+      answeredAt: new Date(Date.UTC(2026, 11, 23, 4, 34, 23)),
+    });
+
+    answerWith({});
+    await expect(call()).resolves.toEqual(body);
+  });
 });
 
 describe('OpenMeteoService elevation (#61)', () => {

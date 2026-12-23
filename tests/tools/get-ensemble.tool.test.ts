@@ -1036,7 +1036,7 @@ describe('openmeteoGetEnsembleTool', () => {
     const firstShownTime = String(result.hourly![0]?.time);
     const notice = String(getEnrichment(ctx).notice);
     expect(notice).toContain(
-      `The hourly preview starts at ${firstShownTime}, the first row with data; the ${nullLead} rows before it are null and are on the canvas.`,
+      `The hourly preview starts at ${firstShownTime}, the first row with model data; the ${nullLead} rows before it have none and are on the canvas.`,
     );
     expect(text).not.toContain('Preview favors rows with data');
     // Shown preview rows carry real values, not nulls.
@@ -1688,16 +1688,20 @@ describe('openmeteoGetEnsembleTool', () => {
   it.each([
     {
       models: 'google_weathernext2_ensemble',
-      lever: '(ecmwf_ifs025_ensemble has 51, bom_access_global_ensemble 18)',
+      lever: '(ecmwf_ifs025_ensemble has 51, ukmo_global_ensemble_20km 18)',
     },
     {
       models: 'ecmwf_ifs025_ensemble',
-      lever: '(icon_seamless_eps has 40, bom_access_global_ensemble 18)',
+      lever: '(dwd_icon_seamless_eps has 40, ukmo_global_ensemble_20km 18)',
     },
-    { models: undefined, lever: '(icon_seamless_eps has 40, bom_access_global_ensemble 18)' },
-    { models: 'ncep_gefs05', lever: '(gem_global_ensemble has 21, bom_access_global_ensemble 18)' },
-    { models: 'icon_eu_eps', lever: '(ncep_gefs_seamless has 31, bom_access_global_ensemble 18)' },
-    { models: 'gem_global_ensemble', lever: '(bom_access_global_ensemble has 18)' },
+    { models: undefined, lever: '(dwd_icon_seamless_eps has 40, ukmo_global_ensemble_20km 18)' },
+    { models: 'ncep_gefs05', lever: '(gem_global_ensemble has 21, ukmo_global_ensemble_20km 18)' },
+    { models: 'icon_eu_eps', lever: '(ncep_gefs_seamless has 31, ukmo_global_ensemble_20km 18)' },
+    {
+      models: 'dwd_icon_eu_eps',
+      lever: '(ncep_gefs_seamless has 31, ukmo_global_ensemble_20km 18)',
+    },
+    { models: 'gem_global_ensemble', lever: '(ukmo_global_ensemble_20km has 18)' },
   ])(
     'names only global models with fewer members than $models in the request_too_large message (#74)',
     async ({ models, lever }) => {
@@ -1747,7 +1751,7 @@ describe('openmeteoGetEnsembleTool', () => {
     });
 
     const lever =
-      'a models value with fewer members (gem_global_ensemble has 21, bom_access_global_ensemble 18)';
+      'a models value with fewer members (gem_global_ensemble has 21, ukmo_global_ensemble_20km 18)';
     expectNoCanvasDisclosureOnce(result, lever);
     const structured = result.structuredContent as { notice?: string };
     const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
@@ -1792,7 +1796,7 @@ describe('openmeteoGetEnsembleTool', () => {
 
     expectNoCanvasDisclosureOnce(
       result,
-      'a models value with fewer members (ncep_gefs_seamless has 31, bom_access_global_ensemble 18)',
+      'a models value with fewer members (ncep_gefs_seamless has 31, ukmo_global_ensemble_20km 18)',
     );
   });
 

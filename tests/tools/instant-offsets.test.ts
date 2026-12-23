@@ -515,7 +515,7 @@ describe('applyInstantOffsets at the instant Open-Meteo answered (F-1)', () => {
     if (offsets.kind === 'fixed') {
       expect(offsets).toMatchObject({ cause: 'zone-data-disagrees', runtimeOffsetSeconds: -18000 });
     } else {
-      expect(offsets.unalignedDailyDates).toEqual([]);
+      expect(offsets).toMatchObject({ kind: 'per-instant', unalignedDailyDates: [] });
     }
   });
 
@@ -642,6 +642,83 @@ describe('applyInstantOffsets unalignedDailyDates (#109)', () => {
     ],
   ])('names none for %s', (_label, envelope) => {
     expect(unaligned(envelope as TimedEnvelope)).toEqual([]);
+  });
+});
+
+// --- rows that are the model's fixed days (flood and climate) ------------------------
+
+describe('applyInstantOffsets on model-day rows', () => {
+  /** Live capture, climate and flood at 47.6, -122.3, answered in PST on 2026-12-23. */
+  const JULY = {
+    timezone: 'America/Los_Angeles',
+    utc_offset_seconds: -28800,
+    daily_units: {
+      time: 'iso8601',
+      sunrise: 'iso8601',
+      moonrise: 'iso8601',
+      temperature_2m_max: '°C',
+    },
+    daily: {
+      time: ['2026-07-08', '2026-07-09'],
+      sunrise: ['2026-07-08T04:20', '2026-07-09T04:21'],
+      moonrise: ['2026-07-08T23:47', null],
+      temperature_2m_max: [26.9, 26.1],
+    },
+  } satisfies TimedEnvelope;
+
+  it('renders the instants and names no unaligned date, where local-day rows name both', () => {
+    const { data, offsets } = applyInstantOffsets(JULY, 'model-day');
+
+    expect(data.daily).toEqual({
+      time: ['2026-07-08', '2026-07-09'],
+      sunrise: ['2026-07-08T05:20-07:00', '2026-07-09T05:21-07:00'],
+      moonrise: ['2026-07-09T00:47-07:00', null],
+      temperature_2m_max: [26.9, 26.1],
+    });
+    expect(offsets).toEqual({
+      kind: 'per-instant',
+      timezone: 'America/Los_Angeles',
+      unalignedDailyDates: [],
+      utcOffsetSeconds: -28800,
+    });
+    expect(applyInstantOffsets(JULY).offsets).toMatchObject({
+      unalignedDailyDates: ['2026-07-08', '2026-07-09'],
+    });
+  });
+
+  it('keeps both request-time causes when an instant is present', () => {
+    expect(
+      applyInstantOffsets({ ...JULY, timezone: 'Mars/Olympus' }, 'model-day').offsets,
+    ).toMatchObject({ kind: 'fixed', cause: 'unresolved-zone' });
+    expect(
+      applyInstantOffsets({ ...JULY, answeredAt: new Date('2026-07-08T19:00:00Z') }, 'model-day')
+        .offsets,
+    ).toMatchObject({ kind: 'fixed', cause: 'zone-data-disagrees', runtimeOffsetSeconds: -25200 });
+  });
+
+  it.each([
+    ['a model column alone', { river_discharge: 'm³/s' }, { river_discharge: [14.1, 13.29] }],
+    ['an unserved name alone', { uv_index_max: 'undefined' }, { uv_index_max: [null, null] }],
+    ['dates alone', {}, {}],
+  ])('returns %s as given, with nothing to report whatever the zone', (_label, units, columns) => {
+    const envelope: TimedEnvelope = {
+      timezone: 'Mars/Olympus',
+      utc_offset_seconds: 3600,
+      answeredAt: new Date('2026-07-08T19:00:00Z'),
+      daily_units: { time: 'iso8601', ...units },
+      daily: { time: JULY.daily.time, ...columns },
+    };
+    const { data, offsets } = applyInstantOffsets(envelope, 'model-day');
+    expect(data).toBe(envelope);
+    expect(offsets).toEqual({ kind: 'none' });
+  });
+
+  it('returns an envelope with no daily block as given', () => {
+    const envelope: TimedEnvelope = { timezone: 'GMT', utc_offset_seconds: 0 };
+    expect(applyInstantOffsets(envelope, 'model-day')).toEqual({
+      data: envelope,
+      offsets: { kind: 'none' },
+    });
   });
 });
 

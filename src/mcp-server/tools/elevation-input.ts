@@ -1,8 +1,7 @@
 /**
  * @fileoverview Shared `elevation` input and output schemas for the four atmospheric
- * weather tools whose endpoints accept a site elevation override for statistical
- * temperature downscaling: forecast, historical, ensemble, and climate. Bounds and
- * descriptions live here so all four tools stay aligned.
+ * weather tools whose endpoints accept a site elevation override: forecast, historical,
+ * ensemble, and climate. Bounds and descriptions live here so all four tools stay aligned.
  * @module mcp-server/tools/elevation-input
  */
 
@@ -19,7 +18,7 @@ export const elevationInput = z
   .max(9000)
   .optional()
   .describe(
-    'Site elevation in meters above sea level (-500 to 9000, decimals allowed), used for statistical temperature downscaling (lapse-rate adjustment). Omitted, Open-Meteo uses the terrain DEM elevation at the coordinate. Changes temperature variables with height; precipitation, snowfall, and wind speed are unaffected. Set 0 explicitly for sea level.',
+    'Site elevation in meters above sea level (-500 to 9000, decimals allowed). Omitted, Open-Meteo uses the terrain DEM elevation at the coordinate; set 0 explicitly for sea level. Temperature follows the height (about 0.65 °C per 100 m), and dew point and surface pressure move with it. On most forecast, historical, and ensemble models, rain and snowfall are split again at the adjusted temperature, so a higher site can turn rain into snow while total precipitation stays the same. A fine-grid model can also answer from a neighboring cell whose height fits better, which can change any variable, wind and total precipitation included; cell_selection "nearest" keeps the cell fixed.',
   );
 
 /** Echoed downscaling elevation returned by the four atmospheric weather tools. */

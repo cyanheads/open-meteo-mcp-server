@@ -21,6 +21,7 @@ const ENV_VARS = [
   'OPEN_METEO_FLOOD_BASE_URL',
   'OPEN_METEO_CLIMATE_BASE_URL',
   'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
+  'OPEN_METEO_SEASONAL_BASE_URL',
   'OPENMETEO_DATAFRAME_DROP_ENABLED',
   'OPENMETEO_CLAMP_LIMITS',
 ] as const;
@@ -52,6 +53,7 @@ describe('getServerConfig', () => {
       floodBaseUrl: 'https://flood-api.open-meteo.com',
       climateBaseUrl: 'https://climate-api.open-meteo.com',
       previousRunsBaseUrl: 'https://previous-runs-api.open-meteo.com',
+      seasonalBaseUrl: 'https://seasonal-api.open-meteo.com',
     });
     // The first test pays the cold framework import after vi.resetModules().
   }, 20_000);
@@ -110,6 +112,17 @@ describe('getServerConfig', () => {
       message: expect.stringContaining(
         'OPEN_METEO_PREVIOUS_RUNS_BASE_URL (previousRunsBaseUrl): Expected an http:// or https:// URL',
       ),
+    });
+  });
+
+  it('reads the OPEN_METEO_SEASONAL_BASE_URL override and rejects a value that is no URL, naming the var', async () => {
+    vi.stubEnv('OPEN_METEO_SEASONAL_BASE_URL', 'http://127.0.0.1:9997');
+    expect((await loadConfig()).seasonalBaseUrl).toBe('http://127.0.0.1:9997');
+
+    vi.stubEnv('OPEN_METEO_SEASONAL_BASE_URL', 'seasonal-api.open-meteo.com');
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining('OPEN_METEO_SEASONAL_BASE_URL (seasonalBaseUrl)'),
     });
   });
 

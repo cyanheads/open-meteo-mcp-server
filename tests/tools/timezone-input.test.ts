@@ -95,12 +95,37 @@ describe('dailyDateShiftNotice (#115)', () => {
     ['sub-hour positive offset', 20700, 'Asia/Kathmandu', 'UTC+05:45'],
     ['POSIX-inverted positive offset', 3600, 'Etc/GMT-1', 'UTC+01:00'],
   ])('warns on %s (%d, %s)', (_label, offsetSeconds, timezone, formattedOffset) => {
-    const notice = dailyDateShiftNotice(offsetSeconds, timezone);
+    const notice = dailyDateShiftNotice(offsetSeconds, timezone, ['time', 'river_discharge']);
     expect(notice).toBeDefined();
     expect(notice).toContain(timezone);
     expect(notice).toContain(formattedOffset);
-    expect(notice).toContain('one day after its model date');
+    expect(notice).toContain('labels each daily model value one day after its model date');
     expect(notice).toContain('timezone: "GMT"');
+  });
+
+  /*
+   * Live, climate at 48.1, 11.6 on 2030-03-20 to 03-22 and flood on 2024-03-20 to 03-22, GMT
+   * beside Europe/Berlin: temperature_2m_max and river_discharge move one row later at
+   * UTC+01:00, while sunrise, daylight_duration, and moon_phase stay on their own date.
+   */
+  it.each([
+    ['sunrise and sunset', ['time', 'sunrise', 'sunset']],
+    ['every other astronomical daily name', ['daylight_duration', 'moon_phase', 'moonrise']],
+    ['a model-suffixed pair', ['sunrise_MRI_AGCM3_2_S', 'sunrise_EC_Earth3P_HR']],
+    ['dates alone', ['time']],
+    ['no daily block', []],
+  ])('is silent at a positive offset for %s', (_label, columns) => {
+    expect(dailyDateShiftNotice(3600, 'Europe/Berlin', columns)).toBeUndefined();
+  });
+
+  it.each([
+    ['one model column among sun events', ['time', 'sunrise', 'river_discharge']],
+    ['a name that only resembles one', ['sunrises']],
+    ['sunshine_duration, which is model data', ['sunshine_duration']],
+  ])('warns at a positive offset for %s', (_label, columns) => {
+    expect(dailyDateShiftNotice(3600, 'Europe/Berlin', columns)).toContain(
+      'labels each daily model value one day after its model date',
+    );
   });
 
   it.each([
@@ -109,7 +134,7 @@ describe('dailyDateShiftNotice (#115)', () => {
     ['POSIX-inverted negative offset', -3600, 'Etc/GMT+1'],
     ['absent offset', undefined, 'GMT'],
   ])('returns undefined for %s', (_label, offsetSeconds, timezone) => {
-    expect(dailyDateShiftNotice(offsetSeconds, timezone)).toBeUndefined();
+    expect(dailyDateShiftNotice(offsetSeconds, timezone, ['river_discharge'])).toBeUndefined();
   });
 });
 

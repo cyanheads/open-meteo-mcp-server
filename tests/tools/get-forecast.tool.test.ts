@@ -1354,8 +1354,8 @@ describe('openmeteoGetForecastTool model comparison (#80)', () => {
         hourly_variables: ['temperature_2m'],
         models: Array.from({ length: count }, (_, i) => `m${i}`),
       }).success;
-    expect(parse(openmeteoGetForecastTool, FORECAST_MODELS.length)).toBe(true);
-    expect(parse(openmeteoGetForecastTool, FORECAST_MODELS.length + 1)).toBe(true);
+    expect(parse(openmeteoGetForecastTool, 57)).toBe(true);
+    expect(parse(openmeteoGetForecastTool, 58)).toBe(true);
 
     vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'false');
     try {
@@ -1363,8 +1363,8 @@ describe('openmeteoGetForecastTool model comparison (#80)', () => {
       const { openmeteoGetForecastTool: strictTool } = await import(
         '@/mcp-server/tools/definitions/get-forecast.tool.js'
       );
-      expect(parse(strictTool, FORECAST_MODELS.length)).toBe(true);
-      expect(parse(strictTool, FORECAST_MODELS.length + 1)).toBe(false);
+      expect(parse(strictTool, 57)).toBe(true);
+      expect(parse(strictTool, 58)).toBe(false);
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();
@@ -3088,7 +3088,9 @@ describe('openmeteoGetForecastTool offset-suffixed instants (#109)', () => {
     const { shape } = openmeteoGetForecastTool.output;
     expect(shape.utc_offset_seconds.description).toMatch(/window and each daily row/);
     expect(shape.hourly.description).toContain('"2024-03-10T03:00-07:00"');
-    expect(shape.daily.description).toMatch(/sunrise and sunset carry the UTC offset/);
+    expect(shape.daily.description).toMatch(
+      /sunrise, sunset, moonrise, and moonset carry the UTC offset/,
+    );
     expect(shape.current.unwrap().shape.time.description).toContain('2026-11-29T14:15-08:00');
     expect(openmeteoGetForecastTool.description).toMatch(/UTC offset that instant observes/);
   });
@@ -3309,6 +3311,75 @@ describe('openmeteoGetForecastTool Previous Runs API (#130)', () => {
     expect(structured.notice).toContain('valid time');
     expect(structured.notice).toContain('predicted N days earlier');
     expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it.each([
+    // Column names as the Previous Runs API returned them on 2026-12-22.
+    {
+      call: { hourly_variables: ['temperature_2m_previous_day0'] },
+      block: { hourly: { time: ['2026-12-10T00:00'], temperature_2m: [11.1] } },
+      sentence: 'temperature_2m_previous_day0 is the temperature_2m column.',
+    },
+    {
+      call: { current_variables: ['wind_speed_10m', 'temperature_2m_previous_day0'] },
+      block: {
+        current: { time: '2026-12-15T05:30', interval: 900, wind_speed_10m: 4, temperature_2m: 10 },
+      },
+      sentence: 'temperature_2m_previous_day0 is the temperature_2m column.',
+    },
+    {
+      call: {
+        hourly_variables: ['temperature_2m_previous_day0'],
+        models: ['ecmwf_ifs025', 'ncep_gfs_global'],
+      },
+      block: {
+        hourly: {
+          time: ['2026-12-10T00:00'],
+          temperature_2m_ecmwf_ifs025: [11.1],
+          temperature_2m_ncep_gfs_global: [10.9],
+        },
+      },
+      sentence: 'temperature_2m_previous_day0 is the temperature_2m column of each model.',
+    },
+  ])(
+    'says which column holds a _previous_day0 variable for $call',
+    async ({ call, block, sentence }) => {
+      const { latitude, longitude, timezone, utc_offset_seconds, elevation } = COMBINED_CAPTURE;
+      mockGetForecast.mockResolvedValue({
+        latitude,
+        longitude,
+        timezone,
+        utc_offset_seconds,
+        elevation,
+        ...block,
+      });
+
+      const result = await runToolContract(openmeteoGetForecastTool, {
+        latitude: 47.61,
+        longitude: -122.33,
+        timezone: 'GMT',
+        ...call,
+      });
+
+      const { notice } = result.structuredContent as { notice?: string };
+      expect(notice).toContain(
+        `for that valid time. Open-Meteo leaves _previous_day0 off the column name, so ${sentence}`,
+      );
+      expect(renderedText(trailerOf(result))).toBe(notice);
+    },
+  );
+
+  it('says nothing about _previous_day0 when only other lead days were requested', async () => {
+    mockGetForecast.mockResolvedValue(COMBINED_CAPTURE);
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m', 'temperature_2m_previous_day1'],
+      timezone: 'GMT',
+    });
+
+    expect((result.structuredContent as { notice?: string }).notice).not.toContain('leaves');
   });
 
   it('emits the Previous Runs notice when current_variables alone carries _previous_day0–_previous_day7', async () => {

@@ -26,12 +26,14 @@
  * Daily `time` and every `*_units` map stay exactly as upstream sent them: a daily date is
  * a label, not an instant, and upstream bounds every daily row at `utc_offset_seconds`,
  * which this change cannot move. What it reports instead is which daily dates that
- * boundary misplaces, for the notice to name.
+ * boundary misplaces, for the notice to name — none on flood and climate, whose rows are
+ * the model's fixed days ({@link DailyRows}).
  *
  * @module mcp-server/tools/instant-offsets
  */
 
 import type { ColumnarBlock, CurrentBlock, UnitsMap } from '@/services/open-meteo/types.js';
+import { DAY_MS } from './date-runs.js';
 
 /** The envelope fields {@link applyInstantOffsets} reads; it rewrites `hourly`, `daily`, and `current`. */
 export interface TimedEnvelope {
@@ -50,6 +52,9 @@ export interface TimedEnvelope {
   utc_offset_seconds: number;
 }
 
+/** The slice of an envelope that the readers of its daily rows take. */
+export type DailyEnvelope = Pick<TimedEnvelope, 'daily' | 'daily_units' | 'utc_offset_seconds'>;
+
 /**
  * How a response's instants were rendered.
  *   - `per-instant`: each at the offset its own instant observes in `timezone`.
@@ -58,7 +63,10 @@ export interface TimedEnvelope {
  *     `[date 00:00 at utcOffsetSeconds, +24 h)`, and on these dates that span starts or
  *     ends at another offset. Computed only when the daily block carries an aggregate — a
  *     column other than `time` whose unit is neither `iso8601` nor `"undefined"` — so it
- *     is empty for an hourly-only or sunrise/sunset-only response.
+ *     is empty for a response of hourly rows or sun and moon events alone, and always
+ *     empty for `model-day` rows (see {@link DailyRows}).
+ *   - `none`: a `model-day` response with no instant in it. Its dates are labels, so there is
+ *     nothing to render and nothing an offset could put wrong.
  *   - `fixed`: every instant is rendered at `utcOffsetSeconds`, still the exact instant, at
  *     upstream's wall clock, for one of two causes:
  *       - `unresolved-zone`: the runtime's `Intl` does not resolve `timezone` (Bun rejects
@@ -74,6 +82,7 @@ export type InstantOffsets =
       readonly unalignedDailyDates: readonly string[];
       readonly utcOffsetSeconds: number;
     }
+  | { readonly kind: 'none' }
   | {
       readonly kind: 'fixed';
       readonly cause: 'unresolved-zone';
@@ -88,13 +97,22 @@ export type InstantOffsets =
       readonly utcOffsetSeconds: number;
     };
 
+/**
+ * What an endpoint's daily rows cover.
+ *   - `local-day`: aggregates over `[date 00:00 at utc_offset_seconds, +24 h)`, computed for
+ *     the zone asked for. Every endpoint with an hourly resolution serves these.
+ *   - `model-day`: the model's own fixed days, whatever zone was asked for — flood and
+ *     climate, whose data is daily to begin with. No local midnight bounds them, so no date
+ *     of theirs is misplaced against one; `dailyDateShiftNotice` says what a zone does to
+ *     their labels.
+ */
+export type DailyRows = 'local-day' | 'model-day';
+
 /** {@link applyInstantOffsets}'s result: the rewritten envelope, and what the notice needs. */
 export interface OffsetInstants<E extends TimedEnvelope> {
   readonly data: E;
   readonly offsets: InstantOffsets;
 }
-
-const DAY_MS = 86_400_000;
 
 /** Upstream's instant shape: a wall clock at `utc_offset_seconds`, floored to the minute. */
 const WALL_CLOCK = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
@@ -109,10 +127,15 @@ const LONG_OFFSET = /^GMT(?:([+-])(\d{2}):(\d{2})(?::(\d{2}))?)?$/;
  * Render every instant of an Open-Meteo response at the offset it observes.
  *
  * Converts the hourly block's `time`, `current.time`, and every daily column whose unit is
- * `iso8601` other than `time` (`sunrise`, `sunset`, and their model-suffixed forms); a
- * `null` stays `null`, and member and model columns share their block's one `time`. Call
+ * `iso8601` other than `time` (`sunrise`, `sunset`, `moonrise`, `moonset`, and their
+ * model-suffixed forms); a `null`, which is what a day without a moonrise or moonset holds,
+ * stays `null`, and member and model columns share their block's one `time`. Call
  * it once, on the success envelope, before anything reads the blocks — notices, the inline
- * budget, reshaping, canvas staging — so every surface carries the same strings.
+ * budget, reshaping, canvas staging — so every surface carries the same strings. Only
+ * `readPolarDays` comes first, since it reads upstream's own strings.
+ *
+ * `dailyRows` is what the endpoint's daily rows cover. Under `model-day` no daily date is
+ * reported unaligned, and a response holding no instant comes back as it was given.
  *
  * When the envelope carries `answeredAt`, the runtime's offset for `timezone` at that
  * instant is read once and held against `utc_offset_seconds`; when they differ, every
@@ -127,7 +150,10 @@ const LONG_OFFSET = /^GMT(?:([+-])(\d{2}):(\d{2})(?::(\d{2}))?)?$/;
  * outside `YYYY-MM-DDTHH:MM` or a daily date outside `YYYY-MM-DD` — contract changes no
  * offset can be read from.
  */
-export function applyInstantOffsets<E extends TimedEnvelope>(envelope: E): OffsetInstants<E> {
+export function applyInstantOffsets<E extends TimedEnvelope>(
+  envelope: E,
+  dailyRows: DailyRows = 'local-day',
+): OffsetInstants<E> {
   const {
     answeredAt,
     daily,
@@ -135,6 +161,9 @@ export function applyInstantOffsets<E extends TimedEnvelope>(envelope: E): Offse
     timezone,
     utc_offset_seconds: fixed,
   } = envelope;
+  if (dailyRows === 'model-day' && !hasInstant(daily, dailyUnits)) {
+    return { data: envelope, offsets: { kind: 'none' } };
+  }
   if (typeof timezone !== 'string' || !Number.isFinite(fixed)) {
     throw new Error(
       'Open-Meteo returned no timezone or utc_offset_seconds to read its timestamps against.',
@@ -171,7 +200,9 @@ export function applyInstantOffsets<E extends TimedEnvelope>(envelope: E): Offse
       kind: 'per-instant',
       timezone,
       unalignedDailyDates:
-        daily && hasAggregate(daily, dailyUnits) ? unalignedDates(daily, fixed, offsetAt) : [],
+        dailyRows === 'local-day' && daily && hasAggregate(daily, dailyUnits)
+          ? unalignedDates(daily, fixed, offsetAt)
+          : [],
       utcOffsetSeconds: fixed,
     },
   };
@@ -306,11 +337,21 @@ function withInstantColumns(
 ): ColumnarBlock {
   const converted: ColumnarBlock = { ...daily };
   for (const [column, values] of Object.entries(daily)) {
-    if (column !== 'time' && units?.[column] === 'iso8601') {
+    if (isInstantColumn(column, units)) {
       converted[column] = values.map(render(`daily.${column}`));
     }
   }
   return converted;
+}
+
+/** True for a daily column of instants: `iso8601` values other than the row's own `time`. */
+function isInstantColumn(column: string, units: UnitsMap | undefined): boolean {
+  return column !== 'time' && units?.[column] === 'iso8601';
+}
+
+/** True when the daily block carries a column of instants. */
+function hasInstant(daily: ColumnarBlock | undefined, units: UnitsMap | undefined): boolean {
+  return Object.keys(daily ?? {}).some((column) => isInstantColumn(column, units));
 }
 
 /** True when the daily block carries a column bounded by the daily row: neither `time`, an instant, nor an unserved name. */

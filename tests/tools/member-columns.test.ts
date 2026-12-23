@@ -128,19 +128,71 @@ describe('countMembers', () => {
 });
 
 describe('describeModelColumns', () => {
-  it('names the column scheme from the first variable and model, and every model’s count', () => {
-    const members = new Map([
-      ['seamless_v4', new Set(['01', '02'])],
-      ['forecast_v4', new Set(['01'])],
-    ]);
+  it('names the column scheme from the first member column, and every model’s count', () => {
+    const models = ['seamless_v4', 'forecast_v4'];
+    const daily = {
+      time: ['d'],
+      river_discharge_seamless_v4: [1],
+      river_discharge_member01_seamless_v4: [1],
+      river_discharge_member02_seamless_v4: [1],
+      river_discharge_p75_seamless_v4: [1],
+      river_discharge_forecast_v4: [1],
+      river_discharge_member01_forecast_v4: [1],
+    };
 
-    expect(describeModelColumns(members, ['river_discharge', 'river_discharge_p75'])).toBe(
+    expect(describeModelColumns(membersByModel(models, daily), models, daily)).toBe(
       'This response carries 2 ensemble models, so every column ends in the name of its model: river_discharge_seamless_v4 is the control run of seamless_v4 and river_discharge_member01_seamless_v4 its member 01. Members per model, control runs not counted: seamless_v4 2, forecast_v4 1; member_count is their sum.',
     );
   });
 
-  it('says nothing for plain member columns alone, or with no variable to name', () => {
-    expect(describeModelColumns(new Map([[undefined, new Set(['01'])]]), ['t'])).toBeUndefined();
-    expect(describeModelColumns(new Map([['m', new Set(['01'])]]), [])).toBeUndefined();
+  it('passes over a variable upstream returns without members, in either cadence', () => {
+    // Live shape: sunrise comes back once per model, never per member.
+    const hourly = { time: ['t'], is_day_ecmwf_ifs025_ensemble: [1], is_day_ncep_gefs025: [1] };
+    const daily = {
+      time: ['d'],
+      sunrise_ecmwf_ifs025_ensemble: ['2026-12-22T15:55'],
+      temperature_2m_max_ecmwf_ifs025_ensemble: [7],
+      temperature_2m_max_member01_ecmwf_ifs025_ensemble: [6],
+      sunrise_ncep_gefs025: ['2026-12-22T15:55'],
+      temperature_2m_max_ncep_gefs025: [8],
+      temperature_2m_max_member01_ncep_gefs025: [9],
+    };
+
+    expect(describeModelColumns(membersByModel(PAIR, hourly, daily), PAIR, hourly, daily)).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model: temperature_2m_max_ecmwf_ifs025_ensemble is the control run of ecmwf_ifs025_ensemble and temperature_2m_max_member01_ecmwf_ifs025_ensemble its member 01. Members per model, control runs not counted: ecmwf_ifs025_ensemble 1, ncep_gefs025 1; member_count is their sum.',
+    );
+  });
+
+  it('takes the example from the model that has members when the first one has none', () => {
+    const models = ['consolidated_v4', 'forecast_v4'];
+    const daily = {
+      time: ['d'],
+      river_discharge_consolidated_v4: [1],
+      river_discharge_forecast_v4: [1],
+      river_discharge_member01_forecast_v4: [1],
+    };
+
+    expect(describeModelColumns(membersByModel(models, daily), models, daily)).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model: river_discharge_forecast_v4 is the control run of forecast_v4 and river_discharge_member01_forecast_v4 its member 01. Members per model, control runs not counted: consolidated_v4 0, forecast_v4 1; member_count is their sum.',
+    );
+  });
+
+  it('names no member column when no requested variable has members', () => {
+    const daily = {
+      time: ['d'],
+      sunrise_ecmwf_ifs025_ensemble: ['2026-12-22T15:55'],
+      sunrise_ncep_gefs025: ['2026-12-22T15:55'],
+    };
+
+    expect(describeModelColumns(membersByModel(PAIR, daily), PAIR, daily)).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model. None of the requested variables varies by member, so there is no member_count.',
+    );
+  });
+
+  it('says nothing for plain columns alone, or for none', () => {
+    const plain = { time: ['d'], temperature_2m: [1], temperature_2m_member01: [1] };
+
+    expect(describeModelColumns(membersByModel(PAIR, plain), PAIR, plain)).toBeUndefined();
+    expect(describeModelColumns(new Map(), PAIR)).toBeUndefined();
   });
 });

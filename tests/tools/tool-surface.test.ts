@@ -15,8 +15,8 @@ const TOOL_NAMES = Object.values(definitions)
   .sort();
 
 describe('advertised tool surface', () => {
-  it('registers twelve tools', () => {
-    expect(TOOL_NAMES).toHaveLength(12);
+  it('registers thirteen tools', () => {
+    expect(TOOL_NAMES).toHaveLength(13);
   });
 
   it('names every tool openmeteo_<verb>_<object> — never a bare two-token name', () => {
@@ -39,7 +39,7 @@ describe('advertised tool surface', () => {
         output: z.toJSONSchema(definition.output),
       }),
     );
-    expect(advertised).toHaveLength(12);
+    expect(advertised).toHaveLength(13);
     for (const text of advertised) expect(text).not.toContain('->');
     // The dataframe query description still teaches the lambda form that does work.
     expect(definitions.openmeteoDataframeQueryTool.input.shape.sql.description).toContain(

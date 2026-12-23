@@ -214,10 +214,19 @@ describe('elevation input wiring (#129)', () => {
     const inputDesc = tool.input.shape.elevation?.description ?? '';
     expect(inputDesc).toContain('-500');
     expect(inputDesc).toContain('9000');
-    expect(inputDesc).toMatch(/temperature/i);
-    expect(inputDesc).toMatch(/precipitation/i);
-    expect(inputDesc).toMatch(/snowfall/i);
-    expect(inputDesc).toMatch(/wind/i);
+    // What moves with the height, and what decides whether another cell answers (#134).
+    expect(inputDesc).not.toMatch(/unaffected/i);
+    expect(inputDesc).toContain('about 0.65 °C per 100 m');
+    expect(inputDesc).toContain('dew point and surface pressure move with it');
+    expect(inputDesc).toContain(
+      'On most forecast, historical, and ensemble models, rain and snowfall are split again at the adjusted temperature',
+    );
+    expect(inputDesc).toContain(
+      'can change any variable, wind and total precipitation included; cell_selection "nearest" keeps the cell fixed',
+    );
+    // One description serves all four tools, and each takes the input it points to.
+    expect(inputDesc).toBe(definitions.openmeteoGetForecastTool.input.shape.elevation.description);
+    expect(tool.input.shape.cell_selection.description).toContain('nearest');
 
     const outputDesc = tool.output.shape.elevation.description ?? '';
     expect(outputDesc).toMatch(/downscaling/i);

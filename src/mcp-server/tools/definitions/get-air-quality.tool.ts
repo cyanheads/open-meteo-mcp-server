@@ -35,14 +35,13 @@ import {
   boundedPreview,
   CANVAS_PREVIEW_CHARS,
   canvasPointerLine,
-  canvasPointerNotice,
   exceedsInlineBudget,
   inlineBudget,
   noCanvasLine,
   noCanvasNotice,
   stagedPreviewSkipNotice,
   stageInlineIfRequested,
-  stageSpill,
+  stageOnCanvas,
 } from '../spill-utils.js';
 import {
   frameInvalidTimezoneMessage,
@@ -227,7 +226,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .default(DEFAULT_TIMEZONE)
       .describe('IANA timezone or "auto". Default "auto".'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token to stage this response onto. When supplied, stages the full hourly rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full hourly rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set. An unknown or expired canvas_id gets a fresh canvas too, and the notice says so.',
     ),
     stage: z
       .boolean()
@@ -302,7 +301,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with hourly rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or canvas_id) with hourly rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -322,7 +321,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); pollen variables that came back null under domains: "cams_global" (hourly or current), noting pollen is available only from cams_europe; other current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage (such as cams_global before August 2022), with the timestamps that do carry values; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown timestamp and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no hourly rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve); pollen variables that came back null under domains: "cams_global" (hourly or current), noting pollen is available only from cams_europe; other current values that are null under a real unit (no coverage at this location and time, such as pollen outside Europe); recognized variables whose requested window or location falls outside CAMS coverage (such as cams_global before August 2022), with the timestamps that do carry values; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -461,9 +460,6 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
     const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const currentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
 
-    // Charge the current block and full unit maps against the inline ceiling before measuring rows.
-    const { rowBudget } = inlineBudget(data.current, hourlyUnits, currentUnits);
-
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
 
@@ -516,13 +512,24 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
 
+    // What the rows can take once the current block, the unit maps, and the notice are charged, so after the notice is composed.
+    const { rowBudget } = inlineBudget(
+      { current: data.current, noticeChars: notice.chars },
+      hourlyUnits,
+      currentUnits,
+    );
+
     // DataCanvas spillover for payloads too large to return inline
     if (hourlyRecords && exceedsInlineBudget(hourlyRecords, rowBudget)) {
       const canvas = getCanvas();
       if (canvas) {
-        const instance = await canvas.acquire(input.canvas_id, ctx);
-        const handle = await stageSpill(instance, hourlyRecords, ctx.signal);
-        notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+        const staged = await stageOnCanvas({
+          canvas,
+          canvasId: input.canvas_id,
+          ctx,
+          notice,
+          records: hourlyRecords,
+        });
         notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords }));
 
         return {
@@ -530,7 +537,7 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
           longitude: data.longitude,
           timezone: data.timezone,
           utc_offset_seconds: data.utc_offset_seconds,
-          record_count: handle.rowCount,
+          record_count: staged.rowCount,
           current: data.current,
           /*
            * The canvas preview budget, since every row is staged: the leading rows, starting
@@ -542,8 +549,8 @@ export const openmeteoGetAirQualityTool = tool('openmeteo_get_air_quality', {
           hourly_units: hourlyUnits,
           data_source: 'CAMS' as const,
           ...(input.domains !== undefined && { domains: input.domains }),
-          canvas_id: instance.canvasId,
-          table_name: handle.tableName,
+          canvas_id: staged.canvasId,
+          table_name: staged.tableName,
           truncated: true,
         };
       }

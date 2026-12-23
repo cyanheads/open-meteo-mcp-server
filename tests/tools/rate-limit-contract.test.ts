@@ -62,7 +62,7 @@ describe('rate_limited contract (#56)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('is declared on exactly the nine upstream-calling tools', () => {
+  it('is declared on exactly the ten upstream-calling tools', () => {
     const declaring = Object.values(definitions)
       .filter((definition) => rateLimitEntry(definition as AnyDefinition))
       .map((definition) => definition.name)

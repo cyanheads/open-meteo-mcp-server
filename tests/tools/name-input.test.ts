@@ -232,6 +232,32 @@ describe('cleanNames', () => {
     });
   });
 
+  it('words a comma-only list beside a named one as fixable or droppable, exactly', () => {
+    expect(
+      findDelimiterOnlyError([
+        { field: 'hourly_variables', raw: [','], cleaned: undefined },
+        { field: 'daily_variables', raw: ['temperature_2m_max'], cleaned: ['temperature_2m_max'] },
+      ]),
+    ).toEqual({
+      message:
+        'hourly_variables contained only commas and whitespace, with no variable names. Provide one or more variable names, or omit hourly_variables to drop that cadence.',
+      hint: 'Provide one or more valid variable names in hourly_variables, or omit hourly_variables entirely to drop that cadence.',
+    });
+  });
+
+  it('does not offer to omit a comma-only list when no other list names a variable', () => {
+    expect(
+      findDelimiterOnlyError([
+        { field: 'monthly_variables', raw: [','], cleaned: undefined },
+        { field: 'weekly_variables', raw: undefined, cleaned: undefined },
+      ]),
+    ).toEqual({
+      message:
+        'monthly_variables contained only commas and whitespace, with no variable names. Provide one or more variable names.',
+      hint: 'Provide one or more valid variable names in monthly_variables.',
+    });
+  });
+
   it('keeps delimiter-only strings unsplit in nameList while splitting valid comma strings (#119)', () => {
     expect(nameList().parse(',,,')).toEqual([',,,']);
     expect(nameList().parse(' , ')).toEqual([' , ']);

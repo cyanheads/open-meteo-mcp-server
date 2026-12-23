@@ -25,27 +25,26 @@ import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { currentMultiModelMessage } from '../current-input.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
-import { MARINE_MODEL_LIST, MARINE_MODEL_NAMES, MARINE_MODELS } from '../model-catalog.js';
+import { MARINE_MODEL_LIST, MARINE_MODEL_NAMES } from '../model-catalog.js';
+import { columnModel } from '../model-columns.js';
+import { describeMoonlessRows } from '../moon-events.js';
 import { cleanNames, findDelimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
+import { readPolarDays, withBothSunEvents } from '../polar-days.js';
 import { formatCurrent, formatRecord, formatUnits, reshapeColumnar } from '../reshape-utils.js';
 import {
-  columnModel,
   composeNotice,
   describeAnsweringModel,
-  describeCoverageGaps,
-  describeCurrentGaps,
   describeDroppedModels,
   describeInstantOffsets,
   describeModelUnserved,
-  findCoverageGaps,
-  findCurrentGaps,
+  describeNullValues,
+  describePolarDays,
   renderNotice,
 } from '../response-notice.js';
 import {
   boundedPreviewByCadence,
   CANVAS_PREVIEW_CHARS,
   canvasPointerLine,
-  canvasPointerNotice,
   exceedsInlineBudget,
   inlineBudget,
   narrowingWithModels,
@@ -53,7 +52,7 @@ import {
   noCanvasNotice,
   stagedPreviewSkipNotice,
   stageInlineIfRequested,
-  stageSpill,
+  stageOnCanvas,
 } from '../spill-utils.js';
 import {
   frameInvalidTimezoneMessage,
@@ -94,7 +93,7 @@ const VARIABLE_RECOVERY =
 
 const DEFAULT_TIMEZONE = 'auto';
 const FORMER_VARIABLE_CAP = 50;
-const FORMER_MODEL_CAP = MARINE_MODELS.length;
+const FORMER_MODEL_CAP = 10;
 
 /**
  * The marine all-null wording: no model has wave data on land or under sea ice (every
@@ -251,7 +250,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       'Hourly marine variables (e.g., ["wave_height", "wave_direction", "wave_period", "wind_wave_height", "swell_wave_height"]). Hourly names only — a daily aggregate such as wave_height_max or wave_direction_dominant belongs in daily_variables and is rejected here. At least one of current_variables, hourly_variables, or daily_variables is required.',
     ),
     daily_variables: nameList(FORMER_VARIABLE_CAP).describe(
-      'Daily marine summary variables (e.g., ["wave_height_max", "wave_direction_dominant", "wave_period_max"]). Daily names only — an hourly name such as wave_height belongs in hourly_variables and is rejected here; for a daily summary use its published aggregate (wave_height_max). At least one of current_variables, hourly_variables, or daily_variables is required.',
+      'Daily marine summary variables (e.g., ["wave_height_max", "wave_direction_dominant", "wave_period_max"]). Daily names only — an hourly name such as wave_height belongs in hourly_variables and is rejected here; for a daily summary use its published aggregate (wave_height_max). moonrise, moonset, and moon_phase are daily names too; moon_phase runs from 0 to 1, where 0 and 1 are the new moon, 0.25 first quarter, 0.5 full, and 0.75 last quarter. At least one of current_variables, hourly_variables, or daily_variables is required.',
     ),
     models: nameList(FORMER_MODEL_CAP).describe(
       `Marine models to read from — to reach past the default blend's horizon of about 9 days, or to compare wave models side by side. Documented: ${MARINE_MODEL_LIST}. Omit to use Open-Meteo's best_match blend. With 2+ models every hourly and daily column and unit key is suffixed with the model name (wave_height_ecmwf_wam, and best_match's as wave_height_marine_best_match); one model keeps plain names. A regional model serves only its own domain: when every requested model misses the coordinate the call fails as coverage_gap, and when only some do, Open-Meteo drops those and the notice names them, or, when one model is left with unsuffixed columns, says the values cannot be attributed to a model. current_variables takes at most one model. Works with either window. A name outside this list is sent upstream rather than rejected here.`,
@@ -301,7 +300,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .default(DEFAULT_TIMEZONE)
       .describe('IANA timezone or "auto". Default "auto".'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'DataCanvas token to stage this response onto. When supplied, stages the full hourly/daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set.',
+      'DataCanvas token to stage this response onto. When supplied, stages the full hourly/daily rows onto that canvas at any size — both when a wide result spills (truncated: true) and when a smaller result fits inline (truncated: false), so multiple queries can be joined in SQL via openmeteo_dataframe_query. Omit to create a fresh canvas when a result spills or stage: true is set. An unknown or expired canvas_id gets a fresh canvas too, and the notice says so.',
     ),
     stage: z
       .boolean()
@@ -367,7 +366,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .array(z.record(z.string(), z.unknown()))
       .optional()
       .describe(
-        'Per-day summary records with "time" (YYYY-MM-DD) + variable keys (e.g., wave_height_max, wave_direction_dominant, wave_period_max) — per model, suffixed with the model name, when 2+ models were requested. Units are in the daily_units map; heights follow length_unit. Absent when only hourly_variables were requested. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
+        'Per-day summary records with "time" (YYYY-MM-DD) + variable keys (e.g., wave_height_max, wave_direction_dominant, wave_period_max) — per model, suffixed with the model name, when 2+ models were requested; sunrise, sunset, moonrise, and moonset carry the UTC offset their instant observes, like hourly "time", and a null moonrise or moonset means that event did not happen in the 24 hours that row covers. Units are in the daily_units map; heights follow length_unit. Absent when only hourly_variables were requested. When truncated, contains only a preview — query canvas_id for the full dataset when one is present.',
       ),
     current_units: z
       .record(z.string(), z.string())
@@ -391,7 +390,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .string()
       .optional()
       .describe(
-        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or a valid canvas_id) with hourly/daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
+        'DataCanvas token for the staged full dataset. Present when DataCanvas is enabled (CANVAS_PROVIDER_TYPE=duckdb) and either the response spilled (truncated: true) or staging was explicitly requested (stage: true or canvas_id) with hourly/daily rows to stage — absent otherwise. Pass to openmeteo_dataframe_describe to list the staged table and its columns, then to openmeteo_dataframe_query to run SQL against it.',
       ),
     table_name: z
       .string()
@@ -411,7 +410,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column, or the plain column of a call that sent models — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location, such as a point well inland); recognized variables whose requested window or location falls outside the data\'s coverage (a point well inland returns nulls, and a forecast window past the model\'s horizon ends in nulls), with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading all-null rows, the first shown timestamp and skipped count — or, when an explicit inline stage could not run (unknown/expired canvas_id, DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column, or the plain column of a call that sent models — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location, such as a point well inland); recognized variables whose requested window or location falls outside the data\'s coverage (a point well inland returns nulls, and a forecast window past the model\'s horizon ends in nulls), with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it; the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -538,6 +537,8 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
     );
     noteOverFormerCap(ctx, 'openmeteo_get_marine', 'models', input.models, FORMER_MODEL_CAP);
 
+    const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(input.daily_variables);
+
     const service = getOpenMeteoService();
     const response = await service.getMarine(
       input.latitude,
@@ -545,7 +546,7 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
       {
         current: input.current_variables,
         hourly: input.hourly_variables,
-        daily: input.daily_variables,
+        daily: upstreamDaily,
         models: input.models,
         ...window,
         /*
@@ -602,16 +603,15 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
     /*
      * Upstream labels every time at the zone's request-time offset; each now carries the
      * offset its own instant observes. Once, here, so the notices, the inline budget, the
-     * records, and the staged rows below all read the same strings.
+     * records, and the staged rows below all read the same strings. Polar dates are read
+     * off upstream's own strings first, where the sun event added for that is dropped.
      */
-    const { data, offsets } = applyInstantOffsets(response);
+    const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
+    const { data, offsets } = applyInstantOffsets(requestedData);
 
     const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
     const currentUnits = toUnitsMap(data.current_units as Record<string, unknown> | undefined);
-
-    // Charge the current block and full unit maps against the inline ceiling before measuring rows.
-    const { rowBudget } = inlineBudget(data.current, hourlyUnits, dailyUnits, currentUnits);
 
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
@@ -650,26 +650,50 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
      * on: ecmwf_wam returns wave_height empty over a 2024 range beside an era5_ocean
      * column with values.
      */
-    notice.add(describeCurrentGaps(findCurrentGaps(data.current, currentUnits)));
     notice.add(
-      describeCoverageGaps(
-        findCoverageGaps('hourly', data.hourly, hourlyUnits, undefined, selection),
-        findCoverageGaps('daily', data.daily, dailyUnits, undefined, selection),
+      describeNullValues(
+        {
+          current: data.current,
+          currentUnits,
+          daily: data.daily,
+          dailyUnits,
+          hourly: data.hourly,
+          hourlyUnits,
+          utcOffsetSeconds: data.utc_offset_seconds,
+        },
+        selection,
       ),
     );
+    // Dates whose sunrise and sunset are day boundaries: the sun crosses no horizon on them.
+    notice.add(describePolarDays(polarDays, input.models));
+    // Rows with no moonrise or moonset, whose null is the answer rather than missing data.
+    notice.add(describeMoonlessRows(data, input.models));
+    // Daily aggregates upstream bounded at the request-time offset, not local midnight.
     notice.add(describeInstantOffsets(offsets));
 
     const hourlyRecords = data.hourly ? reshapeColumnar(data.hourly) : undefined;
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : undefined;
     const allRecords = [...(hourlyRecords ?? []), ...(dailyRecords ?? [])];
 
+    // What the rows can take once the current block, the unit maps, and the notice are charged, so after the notice is composed.
+    const { rowBudget } = inlineBudget(
+      { current: data.current, noticeChars: notice.chars },
+      hourlyUnits,
+      dailyUnits,
+      currentUnits,
+    );
+
     // DataCanvas spillover for payloads too large to return inline
     if (exceedsInlineBudget(allRecords, rowBudget)) {
       const canvas = getCanvas();
       if (canvas) {
-        const instance = await canvas.acquire(input.canvas_id, ctx);
-        const handle = await stageSpill(instance, allRecords, ctx.signal);
-        notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+        const staged = await stageOnCanvas({
+          canvas,
+          canvasId: input.canvas_id,
+          ctx,
+          notice,
+          records: allRecords,
+        });
 
         /*
          * Bound each cadence against its own share of the budget rather than splitting
@@ -689,15 +713,15 @@ export const openmeteoGetMarineTool = tool('openmeteo_get_marine', {
           timezone: data.timezone,
           utc_offset_seconds: data.utc_offset_seconds,
           models: input.models,
-          record_count: handle.rowCount,
+          record_count: staged.rowCount,
           current: data.current,
           hourly: preview.hourly,
           daily: preview.daily,
           current_units: currentUnits,
           hourly_units: hourlyUnits,
           daily_units: dailyUnits,
-          canvas_id: instance.canvasId,
-          table_name: handle.tableName,
+          canvas_id: staged.canvasId,
+          table_name: staged.tableName,
           truncated: true,
         };
       }

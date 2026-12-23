@@ -73,13 +73,14 @@ export const UPSTREAM_REJECTED_ERROR = {
 } as const;
 
 /**
- * The `request_too_long` entry of the seven time-series tools: Open-Meteo's front refused
- * the request target as too long (HTTP 414), whatever the body. The URL is built from the
+ * The `request_too_long` entry of the seven tools that take a `timezone`: Open-Meteo's
+ * front refused the request target as too long (HTTP 414), whatever the body. The URL is built from the
  * call's own text inputs, so the recovery names them — every name list and `timezone` —
  * and says nothing of whether the names are valid: a 414 is decided before Open-Meteo
- * reads them. `openmeteo_search_locations` spreads this with a recovery naming its own
- * lever, `language`; `openmeteo_get_elevation` sends only bounded numbers and cannot
- * build such a URL, so it does not declare it.
+ * reads them. `openmeteo_search_locations` and `openmeteo_get_seasonal` spread this with a
+ * recovery naming their own levers, `language` and the name lists alone;
+ * `openmeteo_get_elevation` sends only bounded numbers and cannot build such a URL, so it
+ * does not declare it.
  */
 export const REQUEST_TOO_LONG_ERROR = {
   reason: 'request_too_long',

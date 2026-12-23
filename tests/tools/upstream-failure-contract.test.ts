@@ -226,6 +226,7 @@ describe('upstream failure contracts (#77)', () => {
     it.each([
       definitions.openmeteoGetClimateTool,
       definitions.openmeteoGetElevationTool,
+      definitions.openmeteoGetSeasonalTool,
       definitions.openmeteoSearchLocationsTool,
     ])('$name declares no coverage_gap', (tool) => {
       expect(entryFor(tool as AnyDefinition, 'coverage_gap')).toBeUndefined();
@@ -336,7 +337,7 @@ describe('upstream failure contracts (#77)', () => {
     const REJECTED_404 =
       "Open-Meteo answered HTTP 404 without an input rejection, so the request's arguments did not cause this.";
 
-    it('is declared on exactly the nine upstream-calling tools', () => {
+    it('is declared on exactly the ten upstream-calling tools', () => {
       const declaring = Object.values(definitions)
         .filter((definition) => entryFor(definition as AnyDefinition, 'upstream_rejected'))
         .map((definition) => definition.name)
@@ -399,7 +400,7 @@ describe('upstream failure contracts (#77)', () => {
       ({ tool }) => tool !== definitions.openmeteoGetElevationTool,
     );
 
-    it('is declared on exactly the eight tools that can build an over-long URL', () => {
+    it('is declared on exactly the nine tools that can build an over-long URL', () => {
       const declaring = Object.values(definitions)
         .filter((definition) => entryFor(definition as AnyDefinition, 'request_too_long'))
         .map((definition) => definition.name)
@@ -423,6 +424,10 @@ describe('upstream failure contracts (#77)', () => {
         if (tool === definitions.openmeteoSearchLocationsTool) {
           expect(recovery).toContain('language');
           expect(recovery).not.toMatch(/timezone|list/);
+        } else if (tool === definitions.openmeteoGetSeasonalTool) {
+          // Two name lists and no timezone input.
+          expect(recovery).toContain('fewer names in each list');
+          expect(recovery).not.toContain('timezone');
         } else {
           expect(recovery).toContain('timezone');
           expect(recovery).toContain('fewer names in each list');
@@ -552,6 +557,8 @@ describe('upstream failure contracts (#77)', () => {
     const CASES: Case[] = [
       { tool: d.openmeteoSearchLocationsTool, field: 'name', value: LONE },
       { tool: d.openmeteoSearchLocationsTool, field: 'language', value: LONE },
+      { tool: d.openmeteoGetSeasonalTool, field: 'monthly_variables', value: [LONE] },
+      { tool: d.openmeteoGetSeasonalTool, field: 'weekly_variables', value: [LONE] },
       ...(
         [
           [d.openmeteoGetForecastTool, ['current', 'hourly', 'daily'], 'list'],
@@ -604,7 +611,7 @@ describe('upstream failure contracts (#77)', () => {
     };
 
     it.each(['upstream_unavailable', 'upstream_timeout'])(
-      '%s is declared on exactly the nine upstream-calling tools',
+      '%s is declared on exactly the ten upstream-calling tools',
       (reason) => {
         const declaring = Object.values(definitions)
           .filter((definition) => entryFor(definition as AnyDefinition, reason))

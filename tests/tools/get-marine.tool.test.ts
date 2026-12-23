@@ -1677,7 +1677,12 @@ describe('openmeteoGetMarineTool current conditions (#81)', () => {
      * leaves the block uncounted sizes the rows thousands of characters larger. Rows are
      * measured as the budget measures them: serialized length plus one per key, plus one.
      */
-    const { rowBudget } = inlineBudget(convertedCurrent, hourlyUnits, undefined, wideCurrentUnits);
+    const { rowBudget } = inlineBudget(
+      { current: convertedCurrent },
+      hourlyUnits,
+      undefined,
+      wideCurrentUnits,
+    );
     const rowCost = (result.hourly ?? []).reduce(
       (chars, row) => chars + JSON.stringify(row).length + Object.keys(row).length + 1,
       0,
@@ -2505,8 +2510,8 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
         hourly_variables: ['wave_height'],
         models: Array.from({ length: count }, (_, i) => `m${i}`),
       }).success;
-    expect(parse(openmeteoGetMarineTool, MARINE_MODELS.length)).toBe(true);
-    expect(parse(openmeteoGetMarineTool, MARINE_MODELS.length + 1)).toBe(true);
+    expect(parse(openmeteoGetMarineTool, 10)).toBe(true);
+    expect(parse(openmeteoGetMarineTool, 11)).toBe(true);
 
     vi.stubEnv('OPENMETEO_CLAMP_LIMITS', 'false');
     try {
@@ -2514,8 +2519,8 @@ describe('openmeteoGetMarineTool models and the 16-day window (#104)', () => {
       const { openmeteoGetMarineTool: strictTool } = await import(
         '@/mcp-server/tools/definitions/get-marine.tool.js'
       );
-      expect(parse(strictTool, MARINE_MODELS.length)).toBe(true);
-      expect(parse(strictTool, MARINE_MODELS.length + 1)).toBe(false);
+      expect(parse(strictTool, 10)).toBe(true);
+      expect(parse(strictTool, 11)).toBe(false);
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();

@@ -199,6 +199,40 @@ async function run(
   };
 }
 
+/**
+ * `response` with 300 more names under the unit `"undefined"`, each of which the notice
+ * lists: about 10,000 characters of notice from a source every tool has. Narrow rows are
+ * charged a few thousand characters more than they take, so a shorter one would fit anyway.
+ */
+function withLongNotice(response: ReturnType<typeof envelope>) {
+  const unserved = Object.fromEntries(
+    Array.from({ length: 300 }, (_, i) => [
+      `unserved_variable_number_${String(i).padStart(4, '0')}`,
+      'undefined',
+    ]),
+  );
+  const block = response.hourly_units ? 'hourly_units' : 'daily_units';
+  return { ...response, [block]: { ...response[block], ...unserved } };
+}
+
+/** Calls the tool on the response already stubbed and measures both whole surfaces. */
+async function measure(toolCase: ToolCase) {
+  const result = await runToolContract(toolCase.tool, {
+    ...toolCase.input,
+    ...(toolCase.hourly && { hourly_variables: [...toolCase.hourly] }),
+    ...(toolCase.daily && { daily_variables: [...toolCase.daily] }),
+  } as never);
+  expect(result.isError).toBeFalsy();
+  return {
+    contentChars: result.content.reduce(
+      (chars, part) => chars + (part.type === 'text' ? part.text.length : 0),
+      0,
+    ),
+    payload: result.structuredContent as unknown as Payload,
+    structuredChars: JSON.stringify(result.structuredContent).length,
+  };
+}
+
 /** Records the call staged: every row of every requested cadence. */
 const stagedTotal = (toolCase: ToolCase, rows: { daily: number; hourly: number }) =>
   (toolCase.hourly ? rows.hourly : 0) + (toolCase.daily ? rows.daily : 0);
@@ -345,6 +379,19 @@ describe('inline preview budget per branch (#95)', () => {
       },
     );
 
+    it.each(TOOLS)(
+      '$tool.name keeps the whole response inside the ceiling under a long notice',
+      async (toolCase) => {
+        service[toolCase.method].mockResolvedValue(withLongNotice(envelope(toolCase, OVER)));
+        const { payload, structuredChars, contentChars } = await measure(toolCase);
+
+        expect(payload.notice!.length).toBeGreaterThan(9_000);
+        expect(payload.truncated).toBe(true);
+        expect(structuredChars).toBeLessThanOrEqual(INLINE_CHARS);
+        expect(contentChars).toBeLessThanOrEqual(INLINE_CHARS);
+      },
+    );
+
     it('still returns a 10-day 51-member hourly ensemble as a full-budget preview', async () => {
       /*
        * The regression the canvas-only change must not reach: one variable across a
@@ -398,6 +445,29 @@ describe('inline preview budget per branch (#95)', () => {
       expect(mockSpillover).not.toHaveBeenCalled();
       expect(JSON.stringify(payload).length).toBeLessThan(INLINE_CHARS);
     });
+
+    it.each(TOOLS)(
+      '$tool.name returns whole only what fits beside its notice',
+      async (toolCase) => {
+        enableCanvas();
+        // Rows for the budget a short notice leaves, which the long one no longer does.
+        service[toolCase.method].mockResolvedValue(
+          withLongNotice(envelope(toolCase, { hourly: 1, daily: 1 })),
+        );
+        const sample = await measure(toolCase);
+        const spare = rowBudgetFor(sample.payload) - 200;
+        const wide = toolCase.hourly ? 'hourly' : 'daily';
+        const perRow = rowCost(sample.payload[wide]![0]!);
+        const rows = { hourly: 1, daily: 1, [wide]: Math.floor(spare / perRow) };
+        service[toolCase.method].mockResolvedValue(withLongNotice(envelope(toolCase, rows)));
+        const { payload, structuredChars, contentChars } = await measure(toolCase);
+
+        expect(structuredChars).toBeLessThanOrEqual(INLINE_CHARS);
+        expect(contentChars).toBeLessThanOrEqual(INLINE_CHARS);
+        expect(payload.truncated).toBe(true);
+        expect(payload.record_count).toBe(stagedTotal(toolCase, rows));
+      },
+    );
 
     it.each(
       TOOLS.flatMap((toolCase) => [
@@ -495,39 +565,137 @@ describe('inline preview budget per branch (#95)', () => {
       },
     );
 
+    /** A registry that knows no canvas id and mints `freshCanv1` for a call without one. */
+    const forgetfulCanvas = () => ({
+      acquire: vi.fn((id: string | undefined) =>
+        id === undefined
+          ? Promise.resolve({ canvasId: 'freshCanv1' })
+          : Promise.reject(
+              new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
+                reason: 'canvas_not_found',
+              }),
+            ),
+      ),
+    });
+
     it.each(
-      TOOLS.flatMap((toolCase) => [
-        { ...toolCase, label: 'canvas_id alone', extra: { canvas_id: 'fakeCanv01' } },
-        {
+      TOOLS.flatMap((toolCase) =>
+        [
+          { size: 'inline', rows: UNDER, extra: { canvas_id: 'fakeCanv01' } },
+          { size: 'inline', rows: UNDER, extra: { canvas_id: 'fakeCanv01', stage: true } },
+          { size: 'spilled', rows: OVER, extra: { canvas_id: 'fakeCanv01' } },
+        ].map((variant) => ({
           ...toolCase,
-          label: 'canvas_id + stage: true',
-          extra: { canvas_id: 'fakeCanv01', stage: true },
-        },
-      ]),
+          ...variant,
+          label: `${variant.size} result, ${Object.keys(variant.extra).join(' + ')}`,
+        })),
+      ),
     )(
-      '$tool.name returns full inline rows with a not-found notice for unknown $label',
-      async ({ extra, ...toolCase }) => {
-        const acquire = vi.fn().mockRejectedValue(
-          new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
-            reason: 'canvas_not_found',
-          }),
-        );
-        canvas = { acquire };
+      '$tool.name stages on a fresh canvas when canvas_id is unknown ($label, #137)',
+      async ({ extra, rows, size, ...toolCase }) => {
+        const registry = forgetfulCanvas();
+        canvas = registry;
 
-        const { payload, allText } = await runWithExtra(toolCase, UNDER, extra);
+        const { payload, text, allText } = await runWithExtra(toolCase, rows, extra);
 
-        expect(payload.truncated).toBe(false);
-        expect(payload.canvas_id).toBeUndefined();
-        expect(payload.table_name).toBeUndefined();
-        if (toolCase.hourly) expect(payload.hourly).toHaveLength(UNDER.hourly);
-        if (toolCase.daily) expect(payload.daily).toHaveLength(UNDER.daily);
-        expect(acquire).toHaveBeenCalledTimes(1);
-        expect(mockSpillover).not.toHaveBeenCalled();
-        expect(payload.notice).toContain('fakeCanv01');
-        expect(payload.notice).toContain('stage: true');
+        expect(payload.truncated).toBe(size === 'spilled');
+        expect(payload.canvas_id).toBe('freshCanv1');
+        expect(payload.table_name).toBe('spilled_preview');
+        expect(payload.record_count).toBe(stagedTotal(toolCase, rows));
+        if (size === 'inline') {
+          if (toolCase.hourly) expect(payload.hourly).toHaveLength(rows.hourly);
+          if (toolCase.daily) expect(payload.daily).toHaveLength(rows.daily);
+        }
+        expect(registry.acquire.mock.calls.map(([id]) => id)).toEqual(['fakeCanv01', undefined]);
+        expect(mockSpillover).toHaveBeenCalledTimes(1);
+        expect(service[toolCase.method]).toHaveBeenCalledTimes(1);
+
+        const lost = 'Canvas "fakeCanv01" was not found or has expired';
+        expect(payload.notice).toContain(lost);
+        expect(payload.notice).toContain('Tables staged on fakeCanv01 are not on it');
+        expect(payload.notice).toContain('to table "spilled_preview" on canvas freshCanv1');
+        expect(text).toContain('`freshCanv1`');
         expect(allText).toContain('fakeCanv01');
       },
     );
+
+    it('says nothing about a lost canvas when the supplied one is live or none was supplied', async () => {
+      enableCanvas();
+      const historical = TOOLS.find((c) => c.method === 'getHistorical')!;
+      for (const extra of [{ stage: true }, { canvas_id: 'existCv001' }]) {
+        const { payload } = await runWithExtra(historical, UNDER, extra);
+        expect(payload.notice).not.toContain('was not found or has expired');
+      }
+    });
+
+    describe('an unknown canvas_id at the canvas cap (#137)', () => {
+      const historical = TOOLS.find((c) => c.method === 'getHistorical')!;
+      const capped = () => ({
+        acquire: vi.fn((id: string | undefined) =>
+          Promise.reject(
+            id === undefined
+              ? new McpError(JsonRpcErrorCode.RateLimited, 'Tenant has reached the canvas cap.', {
+                  reason: 'canvas_capacity_exhausted',
+                  retryable: true,
+                  recovery: { hint: 'Pass a canvas_id you already hold instead of omitting it.' },
+                })
+              : new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
+                  reason: 'canvas_not_found',
+                }),
+          ),
+        ),
+      });
+      const call = async (rows: typeof UNDER | typeof OVER, extra: Record<string, unknown>) => {
+        canvas = capped();
+        service.getHistorical.mockResolvedValue(envelope(historical, rows));
+        return await runToolContract(historical.tool, {
+          ...historical.input,
+          hourly_variables: ['temperature_2m'],
+          daily_variables: ['temperature_2m_max'],
+          ...extra,
+        } as never);
+      };
+
+      it('still returns every row of an inline result, unstaged', async () => {
+        const result = await call(UNDER, { canvas_id: 'fakeCanv01' });
+        expect(result.isError).toBeFalsy();
+        const payload = result.structuredContent as unknown as Payload;
+        expect(payload.hourly).toHaveLength(UNDER.hourly);
+        expect(payload.daily).toHaveLength(UNDER.daily);
+        expect(payload.canvas_id).toBeUndefined();
+        expect(payload.notice).toContain('fakeCanv01');
+        expect(payload.notice).toContain('canvas limit');
+        expect(payload.notice).not.toContain('staged on a new canvas');
+      });
+
+      it.each([
+        { label: 'a spilled result', rows: OVER, extra: { canvas_id: 'fakeCanv01' } },
+        { label: 'an inline result with no canvas_id', rows: UNDER, extra: { stage: true } },
+      ])('fails $label with the capacity error', async ({ rows, extra }) => {
+        const result = await call(rows, extra);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'canvas_capacity_exhausted' } },
+        });
+      });
+
+      it('says the supplied canvas is gone when a spilled result fails on the cap', async () => {
+        const result = await call(OVER, { canvas_id: 'fakeCanv01' });
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.RateLimited,
+            message: expect.stringContaining('Canvas "fakeCanv01" was not found or has expired'),
+            data: { retryable: true, recovery: { hint: expect.stringContaining('still live') } },
+          },
+        });
+        const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+        expect(text).toContain('Canvas "fakeCanv01" was not found or has expired');
+        expect(text).toContain('narrow the request');
+
+        const unnamed = await call(UNDER, { stage: true });
+        expect(JSON.stringify(unnamed)).not.toContain('was not found or has expired');
+      });
+    });
 
     it('rethrows non-NotFound acquire errors on explicit inline staging', async () => {
       const acquire = vi
@@ -547,29 +715,6 @@ describe('inline preview budget per branch (#95)', () => {
 
       expect(result.isError).toBe(true);
       expect(mockSpillover).not.toHaveBeenCalled();
-    });
-
-    it('keeps canvas_not_found error on spill-sized calls with an unknown canvas_id', async () => {
-      const acquire = vi.fn().mockRejectedValue(
-        new McpError(JsonRpcErrorCode.NotFound, 'Canvas not found or expired.', {
-          reason: 'canvas_not_found',
-        }),
-      );
-      canvas = { acquire };
-      const historical = TOOLS.find((c) => c.method === 'getHistorical')!;
-      service.getHistorical.mockResolvedValue(envelope(historical, OVER));
-
-      const result = await runToolContract(historical.tool, {
-        ...historical.input,
-        hourly_variables: ['temperature_2m'],
-        daily_variables: ['temperature_2m_max'],
-        canvas_id: 'fakeCanv01',
-      } as never);
-
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'canvas_not_found' } },
-      });
     });
 
     it.each(TOOLS)(
@@ -756,8 +901,8 @@ describe('inline preview budget per branch (#95)', () => {
         const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
 
         const expected = isHourlyOnly
-          ? 'The hourly preview starts at 2026-01-01T01:00+00:00, the first row with data; the 1 row before it is null and is on the canvas.'
-          : 'The daily preview starts at 2026-01-02, the first row with data; the 1 row before it is null and is on the canvas.';
+          ? 'The hourly preview starts at 2026-01-01T01:00+00:00, the first row with model data; the 1 row before it has none and is on the canvas.'
+          : 'The daily preview starts at 2026-01-02, the first row with model data; the 1 row before it has none and is on the canvas.';
         expect(payload.truncated).toBe(true);
         expect(payload.notice).toContain(expected);
         expect(allText).toContain(expected);
@@ -789,9 +934,9 @@ describe('inline preview budget per branch (#95)', () => {
       const allText = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
 
       const hourlySentence =
-        'The hourly preview starts at 2026-01-01T03:00+00:00, the first row with data; the 3 rows before it are null and are on the canvas.';
+        'The hourly preview starts at 2026-01-01T03:00+00:00, the first row with model data; the 3 rows before it have none and are on the canvas.';
       const dailySentence =
-        'The daily preview starts at 2026-01-03, the first row with data; the 2 rows before it are null and are on the canvas.';
+        'The daily preview starts at 2026-01-03, the first row with model data; the 2 rows before it have none and are on the canvas.';
       expect(payload.notice).toContain(hourlySentence);
       expect(payload.notice).toContain(dailySentence);
       expect(allText).toContain(hourlySentence);

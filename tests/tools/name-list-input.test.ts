@@ -19,6 +19,7 @@ import {
   openmeteoGetForecastTool,
   openmeteoGetHistoricalTool,
   openmeteoGetMarineTool,
+  openmeteoGetSeasonalTool,
 } from '@/mcp-server/tools/definitions/index.js';
 import { firstText } from '../helpers/content.js';
 import { upstream } from '../helpers/upstream-spy.js';
@@ -38,9 +39,10 @@ type AnyTool =
   | typeof openmeteoGetAirQualityTool
   | typeof openmeteoGetEnsembleTool
   | typeof openmeteoGetFloodTool
-  | typeof openmeteoGetClimateTool;
+  | typeof openmeteoGetClimateTool
+  | typeof openmeteoGetSeasonalTool;
 
-type Alias = 'current' | 'hourly' | 'daily';
+type Alias = 'current' | 'hourly' | 'daily' | 'monthly' | 'weekly';
 
 /**
  * Every variable field: its tool, the rest of a valid call, and two names the tool's
@@ -126,6 +128,18 @@ const FIELDS: {
     rest: CLIMATE,
     alias: 'daily',
     pair: ['temperature_2m_max', 'precipitation_sum'],
+  },
+  {
+    tool: openmeteoGetSeasonalTool,
+    rest: SEATTLE,
+    alias: 'monthly',
+    pair: ['temperature_2m_anomaly', 'runoff_anomaly'],
+  },
+  {
+    tool: openmeteoGetSeasonalTool,
+    rest: SEATTLE,
+    alias: 'weekly',
+    pair: ['temperature_2m_anomaly', 'temperature_2m_efi'],
   },
 ];
 
@@ -443,11 +457,14 @@ describe('a comma inside a list element', () => {
   );
 
   it.each(FIELDS)(
-    '$tool.name reads [","] in its $alias field as not provided, before any request',
+    '$tool.name refuses [","] alone in its $alias field, before any request',
     async ({ tool, rest, alias }) => {
       const error = await wireError(tool, { ...rest, [`${alias}_variables`]: [','] } as never);
 
-      expect(error.data?.reason).toBe('no_variables_requested');
+      // The seasonal tool checks for a comma-only list first; the others for no list at all.
+      expect(error.data?.reason).toBe(
+        tool === openmeteoGetSeasonalTool ? 'invalid_variable' : 'no_variables_requested',
+      );
       expect(upstream).not.toHaveBeenCalled();
     },
   );
@@ -868,7 +885,8 @@ describe('advertised input schemas (#127)', () => {
       | 'openmeteoGetAirQualityTool'
       | 'openmeteoGetEnsembleTool'
       | 'openmeteoGetFloodTool'
-      | 'openmeteoGetClimateTool';
+      | 'openmeteoGetClimateTool'
+      | 'openmeteoGetSeasonalTool';
     field: string;
     legacyMaxItems?: number;
   }[] = [
@@ -892,6 +910,8 @@ describe('advertised input schemas (#127)', () => {
     { toolExport: 'openmeteoGetFloodTool', field: 'models', legacyMaxItems: 6 },
     { toolExport: 'openmeteoGetClimateTool', field: 'daily_variables', legacyMaxItems: 50 },
     { toolExport: 'openmeteoGetClimateTool', field: 'models', legacyMaxItems: 7 },
+    { toolExport: 'openmeteoGetSeasonalTool', field: 'monthly_variables' },
+    { toolExport: 'openmeteoGetSeasonalTool', field: 'weekly_variables' },
   ];
 
   async function loadTools(clampLimits: string | undefined) {
@@ -900,7 +920,7 @@ describe('advertised input schemas (#127)', () => {
     return await import('@/mcp-server/tools/definitions/index.js');
   }
 
-  it('omits maxItems on all 20 wrapped list fields by default', async () => {
+  it('omits maxItems on all 22 wrapped list fields by default', async () => {
     const tools = await loadTools(undefined);
     for (const { toolExport, field } of WRAPPED) {
       const tool = tools[toolExport];
@@ -917,7 +937,7 @@ describe('advertised input schemas (#127)', () => {
     }
   });
 
-  it('emits legacy maxItems on the 19 capped fields (ensemble models still uncapped) when OPENMETEO_CLAMP_LIMITS=false', async () => {
+  it('emits legacy maxItems on the 19 capped fields (ensemble models and the seasonal lists never had one) when OPENMETEO_CLAMP_LIMITS=false', async () => {
     const tools = await loadTools('false');
     for (const { toolExport, field, legacyMaxItems } of WRAPPED) {
       const tool = tools[toolExport];

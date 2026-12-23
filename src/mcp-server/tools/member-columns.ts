@@ -83,20 +83,27 @@ export function countMembers(
 
 /**
  * The sentence that makes a multi-model table readable: how upstream named its columns,
- * and how many members each model returned. `variables[0]` names the example columns, so
- * it has to be a variable that fans out into members. `undefined` when no column ends in a
- * model's name — one model, or the one upstream left after dropping the rest, which
- * `describeDroppedModels` reports instead.
+ * and how many members each model returned. `members` is {@link membersByModel} over the
+ * same `models` and `blocks`. The example is the first member column the response holds,
+ * never one built from a requested name: `sunrise` and the other astronomical variables
+ * come back once per model, with no member columns to point to. `undefined` when no column
+ * ends in a model's name — one model, or the one upstream left after dropping the rest,
+ * which `describeDroppedModels` reports instead.
  */
 export function describeModelColumns(
   members: ReadonlyMap<string | undefined, ReadonlySet<string>>,
-  variables: readonly string[],
+  models: readonly string[],
+  ...blocks: (ColumnarBlock | undefined)[]
 ): string | undefined {
   const perModel = [...members].flatMap(([model, set]) =>
     model === undefined ? [] : [`${model} ${set.size}`],
   );
-  const [model] = [...members.keys()].filter((key) => key !== undefined);
-  const [variable] = variables;
-  if (model === undefined || variable === undefined) return;
-  return `This response carries ${perModel.length} ensemble models, so every column ends in the name of its model: ${variable}_${model} is the control run of ${model} and ${variable}_member01_${model} its member 01. Members per model, control runs not counted: ${perModel.join(', ')}; member_count is their sum.`;
+  if (perModel.length === 0) return;
+  const lead = `This response carries ${perModel.length} ensemble models, so every column ends in the name of its model`;
+  for (const column of blocks.flatMap((block) => Object.keys(block ?? {}))) {
+    const { member, model, variable } = readColumn(column, models);
+    if (member === undefined || model === undefined) continue;
+    return `${lead}: ${variable}_${model} is the control run of ${model} and ${column} its member ${member}. Members per model, control runs not counted: ${perModel.join(', ')}; member_count is their sum.`;
+  }
+  return `${lead}. None of the requested variables varies by member, so there is no member_count.`;
 }

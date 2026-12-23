@@ -54,4 +54,8 @@ export const UPSTREAM_CALLS = [
       daily_variables: ['temperature_2m_max'],
     },
   },
+  {
+    tool: definitions.openmeteoGetSeasonalTool,
+    input: { ...point, monthly_variables: ['temperature_2m_anomaly'] },
+  },
 ] as const;

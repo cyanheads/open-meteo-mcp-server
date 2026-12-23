@@ -18,8 +18,9 @@ import {
   type RegisterTableResult,
   spillover,
 } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import type { TimeRecord, UnitsMap } from '@/services/open-meteo/types.js';
+import { isAstronomicalColumn } from './astronomical-columns.js';
 import type { NoticeComposer } from './response-notice.js';
 
 /**
@@ -44,21 +45,26 @@ import type { NoticeComposer } from './response-notice.js';
 export const INLINE_CHARS = 80_000;
 
 /**
- * Characters reserved for everything in a response that is neither a preview row, a unit
- * map, nor a caller-sized fixed payload: the scalar fields (coordinates, elevation,
- * timezone, `record_count`, `model`/`models`, `member_count`, `date_range`, `canvas_id`,
+ * Least characters reserved for everything in a response that is neither a preview row, a
+ * unit map, nor the `current` block: the scalar fields (coordinates, elevation, timezone,
+ * `record_count`, `model`/`models`, `member_count`, `date_range`, `canvas_id`,
  * `table_name`, `truncated`), the composed `notice`, and `format()`'s own header lines,
  * spill pointer or no-canvas line, section headings, and attribution footer.
  *
- * Sized against the widest of those: a climate response echoing seven model names,
- * plus a notice carrying a coverage gap, preview-skip disclosure, and the canvas pointer
- * together, plus the longest of the two spill notices ({@link noCanvasNotice}).
- *
- * It covers only what the caller cannot make bigger. A `current` block scales with
- * `current_variables` — 65 of them measured 3,927 characters, more than this whole
- * reserve — so it is charged separately, as {@link inlineBudget}'s `fixed` argument.
+ * It holds a notice of about {@link BESIDE_NOTICE_CHARS} less than itself. A longer one is
+ * charged at its own length instead, so a response with little to say keeps every row it
+ * would have had. A `current` block scales with `current_variables` — 65 of them measured
+ * 3,927 characters, more than this whole reserve — so it is charged separately.
  */
 const RESPONSE_SCAFFOLD_CHARS = 3_500;
+
+/**
+ * Characters of the reserve that a long notice leaves to the rest of it: about 1,800 for
+ * the scalar fields and `format()`'s lines on the widest response, a forecast echoing every
+ * advertised model, and about 500 for the sentences added once the budget is set, which
+ * are the canvas pointer with a lost canvas's, or {@link noCanvasNotice}.
+ */
+const BESIDE_NOTICE_CHARS = 2_500;
 
 /**
  * Minimum row budget a response receives regardless of how wide its unit maps are.
@@ -123,13 +129,27 @@ export interface InlineBudget<T> {
   readonly units: T;
 }
 
+/** What a response carries whole beside its unit maps and rows, for {@link inlineBudget}. */
+export interface CarriedWhole {
+  /**
+   * The `current` block on the forecast, marine, and air-quality tools: one record wide
+   * enough to matter, with neither a preview to bound nor a canvas to spill to.
+   */
+  readonly current?: Record<string, unknown> | undefined;
+  /**
+   * `NoticeComposer.chars` once every sentence but the staging ones is in it. A call
+   * comparing several models can draw more than 6,000 characters.
+   */
+  readonly noticeChars?: number;
+}
+
 /** Serialized cost of a unit map, or 0 when absent. */
 const unitsCost = (units: UnitsMap | undefined): number =>
   units ? JSON.stringify(units).length : 0;
 
 /**
- * Divide {@link INLINE_CHARS} between a response's fixed payload, its unit maps, and its
- * preview rows.
+ * Divide {@link INLINE_CHARS} between what a response carries whole, its unit maps, and its
+ * preview rows. Call it after the notice is composed, since a long one takes from the rows.
  *
  * Unit maps are always returned whole: they come from the upstream envelope and are
  * never written into the DuckDB canvas schema, so `openmeteo_dataframe_describe` reports
@@ -138,21 +158,17 @@ const unitsCost = (units: UnitsMap | undefined): number =>
  * enough to crowd the ceiling already spills on row 0 anyway. `rowBudget` floors at
  * {@link MIN_ROW_CHARS} so normal shapes keep the exact remaining ceiling and extreme
  * fan-outs still spill reliably.
- *
- * @param fixed - A payload the response carries whole, charged in full before anything
- * is divided: the `current` block on the forecast, marine, and air-quality tools, which is one
- * record wide enough to matter and has neither a preview to bound nor a canvas to spill
- * to. `undefined` on a response that carries none.
  */
 export function inlineBudget<T extends readonly (UnitsMap | undefined)[]>(
-  fixed: Record<string, unknown> | undefined,
+  { current, noticeChars = 0 }: CarriedWhole,
   ...unitMaps: T
 ): InlineBudget<{ [K in keyof T]: UnitsMap | undefined }> {
-  const fixedCost = fixed ? JSON.stringify(fixed).length : 0;
+  const reserve = Math.max(RESPONSE_SCAFFOLD_CHARS, BESIDE_NOTICE_CHARS + noticeChars);
+  const currentCost = current ? JSON.stringify(current).length : 0;
   const total = unitMaps.reduce<number>((chars, units) => chars + unitsCost(units), 0);
   return {
     units: unitMaps as unknown as { [K in keyof T]: UnitsMap | undefined },
-    rowBudget: Math.max(MIN_ROW_CHARS, INLINE_CHARS - RESPONSE_SCAFFOLD_CHARS - fixedCost - total),
+    rowBudget: Math.max(MIN_ROW_CHARS, INLINE_CHARS - reserve - currentCost - total),
   };
 }
 
@@ -196,7 +212,7 @@ export function exceedsInlineBudget(records: readonly TimeRecord[], budget: numb
  * assumption that weather columns are numeric — is what keeps this correct.
  * `precipitation` arrives as `[0, 0.5, 0]`: its leading `0` alone would type the
  * column integer, and the appender coerces to BIGINT through `Math.trunc`, silently
- * flattening every fractional reading to zero. `sunrise`/`sunset` are ISO 8601
+ * flattening every fractional reading to zero. Sun and moon events are ISO 8601
  * strings, not numbers. Unioning the observed types per column widens mixed
  * integer/double to DOUBLE and leaves genuine strings VARCHAR.
  *
@@ -254,16 +270,20 @@ export async function stageSpill(
   return result.handle;
 }
 
-/** True when a record carries a non-null value in any column other than `time`. */
-function hasNonNullValue(record: Record<string, unknown>): boolean {
+/**
+ * True when a record carries a value some model produced: a non-null one in a column that is
+ * neither `time` nor astronomical. `sunrise` is computed from the date and the coordinate, so
+ * it is filled on the rows a model does not reach as well.
+ */
+function hasModelValue(record: Record<string, unknown>): boolean {
   for (const [key, value] of Object.entries(record)) {
-    if (key !== 'time' && value != null) return true;
+    if (key !== 'time' && value != null && !isAstronomicalColumn(key)) return true;
   }
   return false;
 }
 
 /**
- * Rows that fit `budget`, starting at the first record carrying data.
+ * Rows that fit `budget`, starting at the first record carrying model data.
  * Always at least one row when `records` is non-empty.
  *
  * The canvas-less half of the spill decision, and the canvas half too: both paths take
@@ -275,15 +295,15 @@ function hasNonNullValue(record: Record<string, unknown>): boolean {
  * {@link CANVAS_PREVIEW_CHARS}, since the canvas holds the remainder, which
  * {@link canvasPointerNotice} names and {@link noCanvasNotice} explains the absence of.
  *
- * The leading all-null run is skipped because the preview is all the caller sees of
- * the rows themselves. Three real response shapes open with one: an ensemble
+ * The leading run without model data is skipped because the preview is all the caller sees
+ * of the rows themselves. Three real response shapes open with one: an ensemble
  * `past_days` response leads with placeholder rows the models don't hindcast; the
  * forecast API serves fewer past days than `past_days: 92` allows, so the unserved
  * head comes back null; and a GloFAS reanalysis range that starts before GloFAS
  * discharge begins (1997-01-01) is null until it does. A chronological head would spend
  * the whole budget inside that run and return a response with no data at all. When
- * every row is null the head is returned as-is — that is the honest answer, not an
- * empty array.
+ * no row carries model data — every one is null, or only astronomical variables were
+ * requested — the head is returned as-is: that is the honest answer, not an empty array.
  *
  * Charges {@link recordCost} per row and stops on the row that would cross the budget,
  * so the rows fit both inline surfaces rather than only the JSON one.
@@ -297,7 +317,7 @@ export function boundedPreview<T extends Record<string, unknown>>(
   records: readonly T[],
   budget: number,
 ): T[] {
-  const firstUseful = records.findIndex(hasNonNullValue);
+  const firstUseful = records.findIndex(hasModelValue);
   const rows: T[] = [];
   let chars = 0;
   for (const row of records.slice(Math.max(firstUseful, 0))) {
@@ -317,7 +337,7 @@ export function boundedPreview<T extends Record<string, unknown>>(
  * hourly records lead, so the budget is spent before the first daily row — and
  * splitting `spillover()`'s `previewRows` back apart afterwards, which is that same
  * concatenated head one step later. Bounding each cadence separately is what keeps both
- * surfaces populated — and it gives each its own leading-all-null skip (see
+ * surfaces populated — and it gives each its own leading skip (see
  * {@link boundedPreview}) rather than only the hourly head's.
  *
  * It is also the one place the combined row ceiling is set. Calling
@@ -396,26 +416,28 @@ export function canvasPointerLine(canvasId: string, tableName: string, truncated
 
 /**
  * Per-cadence sentence for a truncated staged preview that skipped one or more leading
- * all-null rows, or `undefined` when the first row carries data or all rows are null.
+ * rows without model data, or `undefined` when the first row carries some or no row does.
  */
 function cadencePreviewSkipSentence(
   cadence: 'hourly' | 'daily',
   records: readonly TimeRecord[] | undefined,
 ): string | undefined {
   if (!records || records.length === 0) return undefined;
-  const skipped = records.findIndex(hasNonNullValue);
+  const skipped = records.findIndex(hasModelValue);
   if (skipped <= 0) return undefined;
   const firstTime = String(records[skipped]?.time ?? '');
   const skippedText =
-    skipped === 1 ? '1 row before it is null and is' : `${skipped} rows before it are null and are`;
-  return `The ${cadence} preview starts at ${firstTime}, the first row with data; the ${skippedText} on the canvas.`;
+    skipped === 1
+      ? '1 row before it has none and is'
+      : `${skipped} rows before it have none and are`;
+  return `The ${cadence} preview starts at ${firstTime}, the first row with model data; the ${skippedText} on the canvas.`;
 }
 
 /**
  * Disclosure for a **truncated** staged preview (`truncated: true`) when
- * {@link boundedPreview} / {@link boundedPreviewByCadence} skipped one or more leading
- * all-null rows. Emits one sentence per affected cadence (hourly then daily), or
- * `undefined` when every requested cadence either opens with data or is all-null.
+ * {@link boundedPreview} / {@link boundedPreviewByCadence} skipped one or more leading rows
+ * without model data. Emits one sentence per affected cadence (hourly then daily), or
+ * `undefined` when every requested cadence either opens with model data or holds none.
  *
  * Call ONLY on the truncated canvas-staged branch — never on an inline-staged response
  * (`truncated: false`, where all rows are returned whole) and never on the canvas-less
@@ -433,78 +455,133 @@ export function stagedPreviewSkipNotice(cadences: {
   return parts.length > 0 ? parts.join(' ') : undefined;
 }
 
-/** Handle returned when an inline-sized response is explicitly staged on a DataCanvas. */
-export interface InlineStagedHandle {
+/** Where a response's full record set was staged. */
+export interface StagedHandle {
   readonly canvasId: string;
   readonly rowCount: number;
   readonly tableName: string;
 }
 
-/**
- * Stage an inline-sized record set on a DataCanvas when the caller explicitly requested
- * it (`stage: true` or a supplied `canvas_id`), returning the staged handle and adding
- * the appropriate notice. Returns `undefined` without touching the canvas when neither
- * `stage` nor `canvasId` was requested.
- *
- * On inline explicit staging, three non-fatal conditions return `undefined` with a
- * notice so the caller still receives all inline rows (`truncated: false`):
- *   - `records` is empty (e.g. a `current_variables`-only call — never calls `acquire`
- *     or `stageSpill`, which would throw on an empty schema);
- *   - DataCanvas is disabled (`CANVAS_PROVIDER_TYPE=none`, `canvas === undefined`);
- *   - An explicit `canvasId` is unknown or expired (`McpError` with
- *     `JsonRpcErrorCode.NotFound`), even when `stage: true` was also set — non-NotFound
- *     errors (cancellation, capacity, DB failures) propagate untouched.
- */
-export async function stageInlineIfRequested(options: {
-  readonly cadenceLabel?: string;
-  readonly canvas: DataCanvas | undefined;
+/** What {@link stageOnCanvas} and {@link stageInlineIfRequested} both need to stage a response. */
+interface StagingRequest {
+  /** The canvas the caller named, or `undefined` to create one. */
   readonly canvasId: string | undefined;
   readonly ctx: Context;
   readonly notice: NoticeComposer;
   readonly records: readonly TimeRecord[];
-  readonly stage: boolean;
-}): Promise<InlineStagedHandle | undefined> {
-  if (!options.stage && options.canvasId === undefined) return undefined;
+}
+
+/** True for the framework's rejection of a canvas id it does not know or has expired. */
+const isCanvasNotFound = (err: unknown): boolean =>
+  err instanceof McpError && err.code === JsonRpcErrorCode.NotFound;
+
+/** True for the framework's rejection of a new canvas past the per-tenant cap. */
+const isCanvasCapacityExhausted = (err: unknown): err is McpError =>
+  err instanceof McpError && err.data?.reason === 'canvas_capacity_exhausted';
+
+/**
+ * A fresh canvas to stand in for `lostId`. At the canvas cap the framework's rejection says to
+ * pass an id already held, which this caller did, so it is raised again naming the lost one.
+ */
+async function replaceLostCanvas(
+  canvas: DataCanvas,
+  lostId: string,
+  ctx: Context,
+): Promise<CanvasInstance> {
+  try {
+    return await canvas.acquire(undefined, ctx);
+  } catch (err) {
+    if (!isCanvasCapacityExhausted(err)) throw err;
+    throw rateLimited(
+      `Canvas "${lostId}" was not found or has expired, and this server has reached its canvas limit, so there is nowhere to stage this response.`,
+      {
+        ...err.data,
+        recovery: {
+          hint: 'Pass a canvas_id that is still live, narrow the request until its rows fit inline, or retry once idle canvases have expired.',
+        },
+      },
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * Stage `records` on the canvas the caller named, or on a fresh one when it named none or
+ * named one that is unknown or has expired, and add the canvas pointer to the notice.
+ *
+ * Open-Meteo has already answered by the time a response is staged, and re-running the call
+ * with the same arguments would lose the canvas again, so a lost canvas costs the caller
+ * only the tables that were on it: the notice says those are not on the new one. Every
+ * other error propagates, the capacity rejection of {@link replaceLostCanvas} included.
+ */
+export async function stageOnCanvas(
+  options: StagingRequest & { readonly canvas: DataCanvas },
+): Promise<StagedHandle> {
+  const { canvas, canvasId, ctx, notice, records } = options;
+  let instance: CanvasInstance;
+  try {
+    instance = await canvas.acquire(canvasId, ctx);
+  } catch (err) {
+    if (canvasId === undefined || !isCanvasNotFound(err)) throw err;
+    instance = await replaceLostCanvas(canvas, canvasId, ctx);
+    notice.add(
+      `Canvas "${canvasId}" was not found or has expired, so this response was staged on a new canvas. Tables staged on ${canvasId} are not on it: to join them, repeat the calls that staged them with the new canvas_id.`,
+    );
+  }
+  const handle = await stageSpill(instance, records, ctx.signal);
+  notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
+  return {
+    canvasId: instance.canvasId,
+    rowCount: handle.rowCount,
+    tableName: handle.tableName,
+  };
+}
+
+/**
+ * Stage an inline-sized record set on a DataCanvas when the caller explicitly requested
+ * it (`stage: true` or a supplied `canvas_id`), through {@link stageOnCanvas}. Returns
+ * `undefined` without touching the canvas when neither `stage` nor `canvasId` was requested.
+ *
+ * Every row is already in the response, so three conditions return `undefined` with a
+ * notice rather than failing the call (`truncated: false`):
+ *   - `records` is empty (e.g. a `current_variables`-only call — never calls `acquire`
+ *     or `stageSpill`, which would throw on an empty schema);
+ *   - DataCanvas is disabled (`CANVAS_PROVIDER_TYPE=none`, `canvas === undefined`);
+ *   - the named canvas is unknown or expired and the canvas cap leaves no room for a
+ *     fresh one. The cap still fails a call that named no canvas, or a live one.
+ */
+export async function stageInlineIfRequested(
+  options: StagingRequest & {
+    readonly cadenceLabel?: string;
+    readonly canvas: DataCanvas | undefined;
+    readonly stage: boolean;
+  },
+): Promise<StagedHandle | undefined> {
+  const { canvas, canvasId, notice } = options;
+  if (!options.stage && canvasId === undefined) return undefined;
 
   if (options.records.length === 0) {
     const label = options.cadenceLabel ?? 'hourly or daily';
-    options.notice.add(
-      `Nothing was staged on the canvas because this response has no ${label} rows.`,
-    );
+    notice.add(`Nothing was staged on the canvas because this response has no ${label} rows.`);
     return undefined;
   }
 
-  if (!options.canvas) {
-    options.notice.add(
+  if (!canvas) {
+    notice.add(
       'Nothing was staged because DataCanvas is disabled on this server (CANVAS_PROVIDER_TYPE=none). All rows are returned inline; set CANVAS_PROVIDER_TYPE=duckdb and restart to enable DataCanvas.',
     );
     return undefined;
   }
 
-  let instance: CanvasInstance;
   try {
-    instance = await options.canvas.acquire(options.canvasId, options.ctx);
+    return await stageOnCanvas({ ...options, canvas });
   } catch (err) {
-    if (
-      options.canvasId !== undefined &&
-      err instanceof McpError &&
-      err.code === JsonRpcErrorCode.NotFound
-    ) {
-      options.notice.add(
-        `Canvas "${options.canvasId}" was not found or has expired (24 h sliding TTL), so nothing was staged; all rows are returned inline. Re-run with stage: true and without canvas_id to stage on a fresh canvas.`,
-      );
-      return undefined;
-    }
-    throw err;
+    if (canvasId === undefined || !isCanvasCapacityExhausted(err)) throw err;
+    notice.add(
+      `Canvas "${canvasId}" was not found or has expired, and this server has reached its canvas limit, so nothing was staged; all rows are returned inline. Pass a canvas_id that is still live, or retry with stage: true later.`,
+    );
+    return undefined;
   }
-
-  const handle = await stageSpill(instance, options.records, options.ctx.signal);
-  options.notice.add(canvasPointerNotice(handle.rowCount, handle.tableName, instance.canvasId));
-  return {
-    canvasId: instance.canvasId,
-    tableName: handle.tableName,
-    rowCount: handle.rowCount,
-  };
 }
 
 /**
@@ -522,7 +599,7 @@ export function noCanvasNotice(narrowing: string): string {
   return (
     '⚠️ Large result — this is a bounded preview, and the remaining rows are not in this response. ' +
     'There is no canvas_id because DataCanvas is disabled on this server (CANVAS_PROVIDER_TYPE=none). ' +
-    'The preview starts at the first row carrying data, so any leading all-null rows are omitted. ' +
+    'Any rows before the first one with model data are omitted. ' +
     `To reach the full dataset, set CANVAS_PROVIDER_TYPE=duckdb and re-run, or narrow the request: ${narrowing}.`
   );
 }

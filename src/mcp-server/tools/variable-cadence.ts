@@ -20,8 +20,9 @@
  * allowlists out of scope in the first place.
  *
  * Provenance: each set is the variable list published on the matching Open-Meteo
- * documentation page, read on 2026-07-30, plus the names that sweep found served at the
- * cadence the page does not list them under — forecast hourly `temperature_2m_max`,
+ * documentation page, read on 2026-07-30 (the moon variables and the archive's 0–100 cm
+ * soil and soil moisture index names on 2026-12-22), plus the names that sweep found served
+ * at the cadence the page does not list them under — forecast hourly `temperature_2m_max`,
  * `temperature_2m_min`, and `growing_degree_days_base_0_limit_50`; archive hourly
  * `temperature_2m_max` and `temperature_2m_min`; ensemble daily `sunshine_duration` and
  * `weather_code`. A name served at both cadences sits in both sets and is never rejected.
@@ -34,11 +35,21 @@
  * model-specific variables are not listed on these pages as cadence-tagged entries and
  * therefore fall through as unknown, which is the intended behaviour.
  *
+ * The seasonal endpoint takes months and weeks in place of hours and days, and
+ * {@link findSeasonalMismatches} checks them the same way. Its two sets are the request
+ * enums of Open-Meteo's own server (github.com/open-meteo/open-meteo), read on
+ * 2026-12-22, when all 73 monthly and 64 weekly names were served in their own list and
+ * each of the 67 in one set alone drew the unknown-name 400 in the other.
+ *
  * @module mcp-server/tools/variable-cadence
  */
 
-/** The input field a variable arrived in, and the one it may belong in. */
-export type VariableField = 'current_variables' | 'hourly_variables' | 'daily_variables';
+/** The input field a variable arrived in. */
+export type VariableField = 'current_variables' | CadenceField;
+
+/** An input field with a variable set of its own, which a misplaced variable belongs in. */
+export type CadenceField =
+  'hourly_variables' | 'daily_variables' | 'monthly_variables' | 'weekly_variables';
 
 /** The two documented variable sets of one Open-Meteo endpoint. */
 export interface CadenceCatalog {
@@ -54,7 +65,7 @@ export interface CadenceMismatch {
    * `_min`). Empty when the endpoint publishes no counterpart.
    */
   readonly alternatives: readonly string[];
-  readonly belongsIn: VariableField;
+  readonly belongsIn: CadenceField;
   readonly passedIn: VariableField;
   readonly variable: string;
 }
@@ -131,7 +142,7 @@ const FORECAST_HOURLY = new Set([
   'wind_speed_80m',
 ]);
 
-/** Documented daily variables of the forecast endpoint (60). */
+/** Documented daily variables of the forecast endpoint (63). */
 const FORECAST_DAILY = new Set([
   'apparent_temperature_max',
   'apparent_temperature_mean',
@@ -150,6 +161,9 @@ const FORECAST_DAILY = new Set([
   'et0_fao_evapotranspiration_sum',
   'growing_degree_days_base_0_limit_50',
   'leaf_wetness_probability_mean',
+  'moon_phase',
+  'moonrise',
+  'moonset',
   'precipitation_hours',
   'precipitation_probability_max',
   'precipitation_probability_mean',
@@ -198,7 +212,7 @@ const FORECAST_DAILY = new Set([
 /** Cadence catalog for the forecast endpoint. */
 export const FORECAST_CADENCE: CadenceCatalog = { hourly: FORECAST_HOURLY, daily: FORECAST_DAILY };
 
-/** Hourly variables of the historical endpoint (74): the documented 72 plus 2 served, not listed. */
+/** Hourly variables of the historical endpoint (80): the documented 78 plus 2 served, not listed. */
 const HISTORICAL_HOURLY = new Set([
   'albedo',
   'apparent_temperature',
@@ -236,6 +250,7 @@ const HISTORICAL_HOURLY = new Set([
   'snow_depth_water_equivalent',
   'snowfall',
   'snowfall_spread',
+  'soil_moisture_0_to_100cm',
   'soil_moisture_0_to_7cm',
   'soil_moisture_0_to_7cm_spread',
   'soil_moisture_100_to_255cm',
@@ -244,6 +259,11 @@ const HISTORICAL_HOURLY = new Set([
   'soil_moisture_28_to_100cm_spread',
   'soil_moisture_7_to_28cm',
   'soil_moisture_7_to_28cm_spread',
+  'soil_moisture_index_0_to_100cm',
+  'soil_moisture_index_0_to_7cm',
+  'soil_moisture_index_28_to_100cm',
+  'soil_moisture_index_7_to_28cm',
+  'soil_temperature_0_to_100cm',
   'soil_temperature_0_to_7cm',
   'soil_temperature_0_to_7cm_spread',
   'soil_temperature_100_to_255cm',
@@ -276,7 +296,7 @@ const HISTORICAL_HOURLY = new Set([
   'wind_speed_10m_spread',
 ]);
 
-/** Documented daily variables of the historical endpoint (54). */
+/** Documented daily variables of the historical endpoint (57). */
 const HISTORICAL_DAILY = new Set([
   'apparent_temperature_max',
   'apparent_temperature_mean',
@@ -290,6 +310,9 @@ const HISTORICAL_DAILY = new Set([
   'dew_point_2m_min',
   'et0_fao_evapotranspiration',
   'et0_fao_evapotranspiration_sum',
+  'moon_phase',
+  'moonrise',
+  'moonset',
   'precipitation_hours',
   'precipitation_sum',
   'pressure_msl_max',
@@ -367,8 +390,11 @@ const MARINE_HOURLY = new Set([
   'wind_wave_period',
 ]);
 
-/** Documented daily variables of the marine endpoint (11). */
+/** Documented daily variables of the marine endpoint (14). */
 const MARINE_DAILY = new Set([
+  'moon_phase',
+  'moonrise',
+  'moonset',
   'swell_wave_direction_dominant',
   'swell_wave_height_max',
   'swell_wave_peak_period_max',
@@ -458,7 +484,7 @@ const ENSEMBLE_HOURLY = new Set([
   'wind_speed_80m',
 ]);
 
-/** Daily variables of the ensemble endpoint (43): the documented 41 plus 2 served, not listed. */
+/** Daily variables of the ensemble endpoint (46): the documented 44 plus 2 served, not listed. */
 const ENSEMBLE_DAILY = new Set([
   'apparent_temperature_max',
   'apparent_temperature_mean',
@@ -473,6 +499,9 @@ const ENSEMBLE_DAILY = new Set([
   'dew_point_2m_mean',
   'dew_point_2m_min',
   'et0_fao_evapotranspiration',
+  'moon_phase',
+  'moonrise',
+  'moonset',
   'precipitation_hours',
   'precipitation_sum',
   'pressure_msl_max',
@@ -508,6 +537,157 @@ const ENSEMBLE_DAILY = new Set([
 /** Cadence catalog for the ensemble endpoint. */
 export const ENSEMBLE_CADENCE: CadenceCatalog = { hourly: ENSEMBLE_HOURLY, daily: ENSEMBLE_DAILY };
 
+/** Monthly variables of the seasonal endpoint (73). */
+const SEASONAL_MONTHLY = new Set([
+  'albedo_anomaly',
+  'albedo_mean',
+  'cloud_cover_anomaly',
+  'cloud_cover_low_anomaly',
+  'cloud_cover_low_mean',
+  'cloud_cover_mean',
+  'dew_point_2m_anomaly',
+  'dew_point_2m_mean',
+  'evapotranspiration_anomaly',
+  'evapotranspiration_mean',
+  'latent_heat_flux_anomaly',
+  'latent_heat_flux_mean',
+  'longwave_radiation_anomaly',
+  'longwave_radiation_mean',
+  'precipitation_anomaly',
+  'precipitation_mean',
+  'pressure_msl_anomaly',
+  'pressure_msl_mean',
+  'runoff_anomaly',
+  'runoff_mean',
+  'sea_ice_cover_anomaly',
+  'sea_ice_cover_mean',
+  'sea_surface_temperature_anomaly',
+  'sea_surface_temperature_mean',
+  'sensible_heat_flux_anomaly',
+  'sensible_heat_flux_mean',
+  'shortwave_radiation_anomaly',
+  'shortwave_radiation_mean',
+  'showers_anomaly',
+  'showers_mean',
+  'snow_density_anomaly',
+  'snow_density_mean',
+  'snow_depth_anomaly',
+  'snow_depth_mean',
+  'snow_depth_water_equivalent_anomaly',
+  'snow_depth_water_equivalent_mean',
+  'snowfall_anomaly',
+  'snowfall_mean',
+  'snowfall_water_equivalent_anomaly',
+  'snowfall_water_equivalent_mean',
+  'soil_moisture_0_to_7cm_anomaly',
+  'soil_moisture_0_to_7cm_mean',
+  'soil_moisture_100_to_255cm_anomaly',
+  'soil_moisture_100_to_255cm_mean',
+  'soil_moisture_28_to_100cm_anomaly',
+  'soil_moisture_28_to_100cm_mean',
+  'soil_moisture_7_to_28cm_anomaly',
+  'soil_moisture_7_to_28cm_mean',
+  'soil_temperature_0_to_7cm_anomaly',
+  'soil_temperature_0_to_7cm_mean',
+  'soil_temperature_100_to_255cm_anomaly',
+  'soil_temperature_100_to_255cm_mean',
+  'soil_temperature_28_to_100cm_anomaly',
+  'soil_temperature_28_to_100cm_mean',
+  'soil_temperature_7_to_28cm_anomaly',
+  'soil_temperature_7_to_28cm_mean',
+  'sunshine_duration_anomaly',
+  'sunshine_duration_mean',
+  'temperature_2m_anomaly',
+  'temperature_2m_mean',
+  'temperature_max24h_2m_anomaly',
+  'temperature_max24h_2m_mean',
+  'temperature_min24h_2m_anomaly',
+  'temperature_min24h_2m_mean',
+  'total_column_integrated_water_vapour_anomaly',
+  'total_column_integrated_water_vapour_mean',
+  'wind_gusts_10m_anomaly',
+  'wind_speed_10m_anomaly',
+  'wind_speed_10m_mean',
+  'wind_u_component_10m_anomaly',
+  'wind_u_component_10m_mean',
+  'wind_v_component_10m_anomaly',
+  'wind_v_component_10m_mean',
+]);
+
+/** Weekly variables of the seasonal endpoint (64). */
+const SEASONAL_WEEKLY = new Set([
+  'cloud_cover_anomaly',
+  'cloud_cover_mean',
+  'dew_point_2m_anomaly',
+  'dew_point_2m_mean',
+  'precipitation_anomaly',
+  'precipitation_anomaly_gt0',
+  'precipitation_anomaly_gt10',
+  'precipitation_anomaly_gt20',
+  'precipitation_efi',
+  'precipitation_mean',
+  'precipitation_sot90',
+  'pressure_msl_anomaly',
+  'pressure_msl_anomaly_gt0',
+  'pressure_msl_mean',
+  'sea_surface_temperature_anomaly',
+  'sea_surface_temperature_mean',
+  'showers_mean',
+  'snow_density_anomaly',
+  'snow_density_mean',
+  'snow_depth_anomaly',
+  'snow_depth_mean',
+  'snow_depth_water_equivalent_anomaly',
+  'snow_depth_water_equivalent_mean',
+  'snowfall_anomaly',
+  'snowfall_mean',
+  'snowfall_water_equivalent_anomaly',
+  'snowfall_water_equivalent_mean',
+  'soil_temperature_0_to_7cm_anomaly',
+  'soil_temperature_0_to_7cm_mean',
+  'sunshine_duration_anomaly',
+  'sunshine_duration_mean',
+  'surface_temperature_anomaly_gt0',
+  'temperature_2m_anomaly',
+  'temperature_2m_anomaly_gt0',
+  'temperature_2m_anomaly_gt1',
+  'temperature_2m_anomaly_gt2',
+  'temperature_2m_anomaly_ltm1',
+  'temperature_2m_anomaly_ltm2',
+  'temperature_2m_efi',
+  'temperature_2m_mean',
+  'temperature_2m_sot10',
+  'temperature_2m_sot90',
+  'temperature_max6h_2m_anomaly',
+  'temperature_max6h_2m_mean',
+  'temperature_min6h_2m_anomaly',
+  'temperature_min6h_2m_mean',
+  'total_column_integrated_water_vapour_anomaly',
+  'total_column_integrated_water_vapour_mean',
+  'wind_direction_100m_anomaly',
+  'wind_direction_100m_mean',
+  'wind_direction_10m_anomaly',
+  'wind_direction_10m_mean',
+  'wind_speed_100m_anomaly',
+  'wind_speed_100m_mean',
+  'wind_speed_10m_anomaly',
+  'wind_speed_10m_mean',
+  'wind_u_component_100m_anomaly',
+  'wind_u_component_100m_mean',
+  'wind_u_component_10m_anomaly',
+  'wind_u_component_10m_mean',
+  'wind_v_component_100m_anomaly',
+  'wind_v_component_100m_mean',
+  'wind_v_component_10m_anomaly',
+  'wind_v_component_10m_mean',
+]);
+
+/** The seasonal endpoint's two sets, which {@link findSeasonalMismatches} checks. */
+export const SEASONAL_CADENCE: {
+  readonly monthly: ReadonlySet<string>;
+  readonly weekly: ReadonlySet<string>;
+} = { monthly: SEASONAL_MONTHLY, weekly: SEASONAL_WEEKLY };
+
 /** Cap on the same-subject names named in one message — enough to act on, short enough to read. */
 const MAX_ALTERNATIVES = 3;
 
@@ -526,7 +706,7 @@ function sameSubject(bucket: ReadonlySet<string>, variable: string): string[] {
 function collect(
   names: readonly string[] | undefined,
   passedIn: VariableField,
-  belongsIn: VariableField,
+  belongsIn: CadenceField,
   own: ReadonlySet<string>,
   other: ReadonlySet<string>,
 ): CadenceMismatch[] {
@@ -570,6 +750,30 @@ export function findCadenceMismatches(
 }
 
 /**
+ * {@link findCadenceMismatches} for the seasonal endpoint: every requested variable it
+ * serves only in the other list, monthly_variables first. The 35 names in both sets pass
+ * either way.
+ */
+export function findSeasonalMismatches(
+  monthlyNames: readonly string[] | undefined,
+  weeklyNames: readonly string[] | undefined,
+): CadenceMismatch[] {
+  const { monthly, weekly } = SEASONAL_CADENCE;
+  return [
+    ...collect(monthlyNames, 'monthly_variables', 'weekly_variables', monthly, weekly),
+    ...collect(weeklyNames, 'weekly_variables', 'monthly_variables', weekly, monthly),
+  ];
+}
+
+/** How a message names the kind of variable each field takes. */
+const CADENCE_PHRASE: Readonly<Record<CadenceField, string>> = {
+  daily_variables: 'a daily',
+  hourly_variables: 'an hourly',
+  monthly_variables: 'a monthly',
+  weekly_variables: 'a weekly',
+};
+
+/**
  * The surfaced message: one sentence per offender naming the value, the field it
  * arrived in, the field it belongs in, and the same-cadence counterparts when the
  * endpoint publishes them.
@@ -577,8 +781,7 @@ export function findCadenceMismatches(
 export function describeCadenceMismatches(mismatches: readonly CadenceMismatch[]): string {
   return mismatches
     .map(({ variable, passedIn, belongsIn, alternatives }) => {
-      const cadence = belongsIn === 'daily_variables' ? 'a daily' : 'an hourly';
-      const move = `${variable} is not valid in ${passedIn} — Open-Meteo publishes it as ${cadence} variable. Move it to ${belongsIn}`;
+      const move = `${variable} is not valid in ${passedIn} — Open-Meteo publishes it as ${CADENCE_PHRASE[belongsIn]} variable. Move it to ${belongsIn}`;
       return alternatives.length > 0
         ? `${move}, or stay in ${passedIn} with ${alternatives.join(', ')}.`
         : `${move} or remove it.`;

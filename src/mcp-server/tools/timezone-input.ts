@@ -12,6 +12,7 @@
  * @module mcp-server/tools/timezone-input
  */
 
+import { isAstronomicalColumn } from './astronomical-columns.js';
 import { formatUtcOffset } from './instant-offsets.js';
 
 /**
@@ -82,15 +83,21 @@ export function frameInvalidTimezoneMessage(
 /**
  * Advisory for daily-only model endpoints (`flood` and `climate`) when the response has
  * a positive UTC offset (`utc_offset_seconds > 0`). Both endpoints serve fixed daily
- * model rows, so a positive UTC offset labels each daily value one day after its model
- * date; zero or negative offsets keep the model's own dates. Returns `undefined` when
- * `utcOffsetSeconds <= 0` (or absent), so it composes straight into `NoticeComposer.add`.
+ * model rows, so a positive UTC offset labels each daily model value one day after its
+ * model date; zero or negative offsets keep the model's own dates. A column computed from
+ * the date itself, such as `sunrise`, belongs to the date it sits on at any offset, so a
+ * response whose every column is astronomical gets no advisory. Returns `undefined` when
+ * there is none to give, so it composes straight into `NoticeComposer.add`.
+ *
+ * @param columns - The daily block's column names. `time` is skipped.
  */
 export function dailyDateShiftNotice(
   utcOffsetSeconds: number | undefined,
   timezone: string,
+  columns: readonly string[],
 ): string | undefined {
   if (utcOffsetSeconds === undefined || utcOffsetSeconds <= 0) return;
+  if (columns.every((column) => column === 'time' || isAstronomicalColumn(column))) return;
   const offset = formatUtcOffset(utcOffsetSeconds);
-  return `This response used ${timezone} (UTC${offset}, positive UTC offset): Open-Meteo serves fixed daily model rows on this endpoint, so a positive UTC offset labels each daily value one day after its model date. Pass timezone: "GMT" (or omit timezone) to keep the original model dates.`;
+  return `This response used ${timezone} (UTC${offset}, positive UTC offset): Open-Meteo serves fixed daily model rows on this endpoint, so a positive UTC offset labels each daily model value one day after its model date. Pass timezone: "GMT" (or omit timezone) to keep the original model dates.`;
 }

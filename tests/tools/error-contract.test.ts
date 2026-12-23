@@ -43,6 +43,7 @@ const SERVICE_MARKED: Record<string, readonly string[]> = {
   openmeteo_get_forecast: [...TIME_SERIES, 'coverage_gap'],
   openmeteo_get_historical: [...TIME_SERIES, 'coverage_gap'],
   openmeteo_get_marine: [...TIME_SERIES, 'coverage_gap'],
+  openmeteo_get_seasonal: TIME_SERIES,
   openmeteo_search_locations: [...UPSTREAM, 'request_too_long', 'input_rejected'],
 };
 

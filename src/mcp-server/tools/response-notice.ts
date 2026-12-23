@@ -26,15 +26,21 @@
  *
  * It also attributes the columns of a multi-model forecast, archive, climate, or marine response
  * — and of an ensemble one, whose member columns {@link byEnsembleVariable} groups under their model —
- * to the models that produced them ({@link columnModel}), which is how a model upstream
+ * to the models that produced them (`model-columns.ts`), which is how a model upstream
  * silently dropped ({@link describeDroppedModels}), a model that does not serve a
  * variable ({@link describeModelUnserved}), and a model that returned nothing for a
  * variable another selected model served ({@link findCoverageGaps}) get named.
  *
+ * {@link describeNullValues} runs the whole analysis for a tool that takes `models`, and
+ * puts the nulls of a model Open-Meteo has discontinued on that (`discontinued-models.ts`).
+ * A null `moonrise` or `moonset` is no gap at all and never enters it: `moon-events.ts` says
+ * what those mean.
+ *
  * {@link describeInstantOffsets} says what offset-suffixed timestamps cannot: which daily
  * aggregates upstream bounded at the request-time offset rather than local midnight, or
  * that every time is at that offset because this server cannot resolve the zone or its
- * zone data disagrees with Open-Meteo's.
+ * zone data disagrees with Open-Meteo's. {@link describePolarDays} says which dates' sunrise
+ * and sunset are day boundaries Open-Meteo filled in rather than events.
  *
  * {@link renderNotice} is how the composed notice reaches `content[]`: every weather tool
  * and `openmeteo_search_locations` set it as their `enrichmentTrailer.notice.render`.
@@ -45,7 +51,20 @@
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { hasPreviousDaySuffix } from '@/services/open-meteo/previous-runs.js';
 import type { ColumnarBlock, UnitsMap } from '@/services/open-meteo/types.js';
+import { isAstronomicalColumn } from './astronomical-columns.js';
+import { describeDatesByModel } from './date-runs.js';
+import {
+  type DatedBlocks,
+  type DiscontinuedInRequest,
+  type DiscontinuedNulls,
+  discontinuedNulls,
+  discontinuedSentence,
+  findDiscontinued,
+} from './discontinued-models.js';
 import { formatUtcOffset, type InstantOffsets } from './instant-offsets.js';
+import { columnModel, columnSource, type RequestedColumns, suffixModel } from './model-columns.js';
+import { isMoonEventColumn } from './moon-events.js';
+import type { PolarDays } from './polar-days.js';
 
 /** The slice of the handler `Context` {@link composeNotice} writes through. */
 interface NoticeSink {
@@ -59,6 +78,8 @@ export interface NoticeComposer {
    * strings, so a source that has nothing to say can call this unconditionally.
    */
   add(part: string | undefined): void;
+  /** Characters the notice takes so far, on whichever surface spends more on it. */
+  readonly chars: number;
 }
 
 /**
@@ -76,6 +97,10 @@ export function composeNotice(ctx: NoticeSink): NoticeComposer {
       if (!part) return;
       parts.push(part);
       ctx.enrich.notice(parts.join(' '));
+    },
+    get chars() {
+      const text = parts.join(' ');
+      return Math.max(renderNotice(text).length, JSON.stringify(text).length);
     },
   };
 }
@@ -143,6 +168,8 @@ export interface CoverageGap {
   /** Whose an `all-null` gap is, when the caller selected `models`. Absent otherwise. */
   readonly attribution?: GapAttribution;
   readonly cadence: CoverageCadence;
+  /** What the gap owes to models Open-Meteo has discontinued. Absent when nothing. */
+  readonly discontinued?: DiscontinuedNulls;
   /** First timestamp carrying data. Absent when the whole window is null. */
   readonly first?: string;
   readonly kind: 'all-null' | 'partial';
@@ -190,6 +217,7 @@ export const byEnsembleVariable: ColumnGrouping = (column) =>
  * what the selected model runs, or a point the dataset carries nothing for (pollen
  * outside Europe, waves at a land point). Columns upstream marked with the unit
  * `"undefined"` are skipped; those are unserved names, already named by their own notice.
+ * So are `moonrise` and `moonset`, whose nulls are rows without the event.
  *
  * Columns are grouped by `grouping` and a group is judged on its combined values, so a
  * variable is reported once however many members or models carry it, and is reported
@@ -207,6 +235,9 @@ export const byEnsembleVariable: ColumnGrouping = (column) =>
  * selection's `defaultModel` is among the requested models, and `everyModelRequested`
  * when every one of its `acceptedModels` is. Every `all-null` entry carries the
  * selection's `allNullWording` when it gives one, models selected or not.
+ *
+ * Given the request's `discontinued` models, a gap that owes anything to one carries its
+ * {@link DiscontinuedNulls}, and an `all-null` one is never merged with a live model's.
  */
 export function findCoverageGaps(
   cadence: CoverageCadence,
@@ -214,13 +245,14 @@ export function findCoverageGaps(
   units: UnitsMap | undefined,
   grouping: ColumnGrouping = (column) => column,
   selection?: ModelSelection,
+  discontinued?: DiscontinuedInRequest,
 ): CoverageGap[] {
   const times = block?.time;
   if (!block || !times || times.length === 0) return [];
 
   const groups = new Map<string, (number | string | null)[][]>();
   for (const [column, values] of Object.entries(block)) {
-    if (column === 'time' || units?.[column] === 'undefined') continue;
+    if (column === 'time' || units?.[column] === 'undefined' || isMoonEventColumn(column)) continue;
     const name = grouping(column);
     const existing = groups.get(name);
     if (existing) existing.push(values);
@@ -228,7 +260,10 @@ export function findCoverageGaps(
   }
 
   const spans = [...groups].map(([name, columns]) => coverageSpan(name, columns, times));
-  const attribute = selection?.models?.length ? attributor(spans, selection) : undefined;
+  const attribute =
+    selection?.models?.length && !selection.unattributed
+      ? attributor(spans, selection, discontinued)
+      : undefined;
 
   /** Gaps keyed by shape, so variables that ran out together are named together. */
   const merged = new Map<string, MergedGap>();
@@ -238,13 +273,24 @@ export function findCoverageGaps(
     const source = selection ? columnSource(name, selection) : undefined;
     const previousRunLead =
       !carried && owner?.kind !== 'model' && hasPreviousDaySuffix(source ? source.variable : name);
+    const ended =
+      discontinued &&
+      discontinuedNulls(
+        {
+          model: source?.model,
+          servedByAnother: owner?.kind === 'model',
+          trailingNullRows: carried?.trailingNullRows,
+        },
+        times,
+        discontinued,
+      );
     const shape = `${carried?.first ?? ''}|${carried?.last ?? ''}|${nullRows}`;
+    // Partial gaps name no cause, so a discontinued model's can share a sentence with a live one's.
+    const endedPart = !ended || carried ? '' : ended.onlyCause ? 'only cause' : 'beside a cause';
     const key =
       owner?.kind === 'model'
         ? `${shape}|${owner.model}|${owner.servedBy.join(',')}`
-        : previousRunLead
-          ? `${shape}|lead`
-          : shape;
+        : `${shape}|${previousRunLead ? 'lead' : ''}|${endedPart}`;
 
     const wording = carried ? undefined : selection?.allNullWording;
     const entry: MergedGap = merged.get(key) ?? {
@@ -257,11 +303,14 @@ export function findCoverageGaps(
         ...(previousRunLead && { previousRunLead: true as const }),
         ...(wording && { wording }),
       },
+      ended: new Set(),
       models: new Set(),
+      ...(ended?.onlyCause && { onlyCause: ended.onlyCause }),
       ...(owner && { owner }),
       variables: [],
     };
     entry.variables.push(name);
+    for (const model of ended?.models ?? []) entry.ended.add(model);
     if (owner?.kind === 'undetermined') for (const model of owner.models) entry.models.add(model);
     merged.set(key, entry);
   }
@@ -271,9 +320,12 @@ export function findCoverageGaps(
     selection?.defaultModel !== undefined && requested.includes(selection.defaultModel);
   const everyModelRequested =
     selection?.acceptedModels?.every((model) => requested.includes(model)) === true;
-  return [...merged.values()].map(({ gap, models, owner, variables }) => ({
+  return [...merged.values()].map(({ ended, gap, models, onlyCause, owner, variables }) => ({
     ...gap,
     variables,
+    ...(ended.size > 0 && {
+      discontinued: { models: [...ended], ...(onlyCause && { onlyCause }) },
+    }),
     ...(owner && {
       attribution:
         owner.kind === 'model'
@@ -298,9 +350,12 @@ interface CoverageSpan {
 
 /** A {@link findCoverageGaps} entry while groups are merged into it. */
 interface MergedGap {
-  readonly gap: Omit<CoverageGap, 'attribution' | 'variables'>;
+  /** The discontinued models the groups merged into it owe their nulls to. */
+  readonly ended: Set<string>;
+  readonly gap: Omit<CoverageGap, 'attribution' | 'discontinued' | 'variables'>;
   /** The models an `undetermined` entry names, gathered across the groups merged into it. */
   readonly models: Set<string>;
+  readonly onlyCause?: true;
   readonly owner?: GapAttribution;
   readonly variables: string[];
 }
@@ -351,24 +406,31 @@ function coverageSpan(
  * A column that cannot be put on one requested model — a single model's plain names, or
  * the plain names the one survivor of a multi-model request keeps — names every
  * requested model.
+ *
+ * `servedBy` is where the caller is told to read the variable, so a discontinued model whose
+ * values stop inside the window is left out of it while any other model has some.
  */
 function attributor(
   spans: readonly CoverageSpan[],
   selection: ModelSelection,
+  discontinued: DiscontinuedInRequest | undefined,
 ): (name: string) => GapAttribution {
   const requested = [...new Set(selection.models)];
   /** Variable → the requested models whose column for it carries a value. */
   const served = new Map<string, Set<string>>();
+  /** The same for the discontinued models whose values stop inside the window. */
+  const stopped = new Map<string, Set<string>>();
   for (const { carried, name } of spans) {
     const source = carried && columnSource(name, selection);
-    if (source) {
-      served.set(source.variable, (served.get(source.variable) ?? new Set()).add(source.model));
-    }
+    if (!source) continue;
+    const into =
+      discontinued?.ended.has(source.model) && carried.trailingNullRows ? stopped : served;
+    into.set(source.variable, (into.get(source.variable) ?? new Set()).add(source.model));
   }
   return (name) => {
     const source = columnSource(name, selection);
     if (!source) return { kind: 'undetermined', models: requested };
-    const servers = served.get(source.variable);
+    const servers = served.get(source.variable) ?? stopped.get(source.variable);
     const servedBy = requested.filter((model) => servers?.has(model));
     return servedBy.length > 0
       ? { kind: 'model', model: source.model, servedBy }
@@ -462,7 +524,8 @@ function isolatedSentence(gaps: readonly CoverageGap[]): string {
  * An all-null gap's cause follows its {@link GapAttribution}: the model it belongs to
  * when another selected model served the same variables, the location, the window, or
  * the selected models when none did, and — with no models selected — the location or
- * the window.
+ * the window. A gap whose only cause is a model's discontinuation gets no sentence here:
+ * {@link describeNullValues} names its columns beside the date.
  *
  * `record_count` is deliberately untouched by any of this — it reports rows, and the
  * rows are real. What the caller cannot see without this sentence is that the values
@@ -475,6 +538,7 @@ export function describeCoverageGaps(...gaps: readonly CoverageGap[][]): string 
   const major: CoverageGap[] = [];
   const isolated: CoverageGap[] = [];
   for (const gap of gaps.flat()) {
+    if (gap.discontinued?.onlyCause) continue;
     if (isNegligible(gap)) isolated.push(gap);
     else major.push(gap);
   }
@@ -512,17 +576,122 @@ function allNullSentence(gap: CoverageGap): string {
         ? `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the forecast horizon of ${nameList(models)}, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7), or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`
         : `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`;
       const noSource = wording ? ` ${wording.noSource}` : '';
-      if (everyModelRequested) return `${cause}${noSource}`;
-      const remedy = defaultRequested
-        ? 'Try another model.'
-        : 'Try another model, or omit models to use the default.';
-      return `${cause} ${remedy}${noSource}`;
+      return `${cause}${otherModelRemedy({ defaultRequested, everyModelRequested })}${noSource}`;
     }
     default: {
       const unreachable: never = attribution;
       return unreachable;
     }
   }
+}
+
+/**
+ * The models left to try after an all-null gap, led by a space: none when the request named
+ * every model there is, and no offer to omit `models` when the default was among them.
+ */
+function otherModelRemedy(asked: {
+  readonly defaultRequested?: boolean | undefined;
+  readonly everyModelRequested?: boolean | undefined;
+}): string {
+  if (asked.everyModelRequested) return '';
+  return asked.defaultRequested
+    ? ' Try another model.'
+    : ' Try another model, or omit models to use the default.';
+}
+
+/** The blocks {@link describeNullValues} reads, each beside its unit map. */
+export interface NullValueBlocks extends DatedBlocks {
+  readonly currentUnits?: UnitsMap | undefined;
+  readonly dailyUnits?: UnitsMap | undefined;
+  readonly hourlyUnits?: UnitsMap | undefined;
+}
+
+/**
+ * Every sentence about values that are null under a real unit, for a tool that takes
+ * `models`: the null `current` values, the coverage gaps of both cadences, and last the
+ * models Open-Meteo has discontinued, or `undefined` when there is nothing to say.
+ *
+ * A discontinued model is named once however many blocks and columns it left empty. Where it
+ * is the only cause, its sentence opens with those columns and offers another model, and no
+ * other sentence blames the location, the window, or the lead time for them. That covers
+ * every null `current` value, since `current` is answered by one model and is always later
+ * than the last data. Everywhere else the model is a fact beside the gap's own sentence.
+ */
+export function describeNullValues(
+  blocks: NullValueBlocks,
+  selection: ModelSelection,
+  grouping: ColumnGrouping = (column) => column,
+): string | undefined {
+  const discontinued = findDiscontinued(selection, blocks, grouping);
+  const current = findCurrentGaps(blocks.current, blocks.currentUnits);
+  const gaps = [
+    ...findCoverageGaps(
+      'hourly',
+      blocks.hourly,
+      blocks.hourlyUnits,
+      grouping,
+      selection,
+      discontinued,
+    ),
+    ...findCoverageGaps(
+      'daily',
+      blocks.daily,
+      blocks.dailyUnits,
+      grouping,
+      selection,
+      discontinued,
+    ),
+  ];
+  const currentEnded =
+    discontinued !== undefined && discontinued.ended.size === discontinued.requested.length;
+  const sentences = [
+    currentEnded ? undefined : describeCurrentGaps(current),
+    describeCoverageGaps(gaps),
+    discontinued &&
+      describeDiscontinued(discontinued, currentEnded ? current : [], gaps, selection),
+  ].filter((sentence) => sentence !== undefined);
+  return sentences.length > 0 ? sentences.join(' ') : undefined;
+}
+
+/**
+ * The discontinued models behind `current` and `gaps`: first those that are the only cause
+ * of a null, with the columns they emptied and the remedy, then the rest as a fact.
+ */
+function describeDiscontinued(
+  discontinued: DiscontinuedInRequest,
+  current: readonly string[],
+  gaps: readonly CoverageGap[],
+  { acceptedModels, defaultModel }: ModelSelection,
+): string | undefined {
+  const { requested } = discontinued;
+  const emptied = gaps.filter((gap) => gap.discontinued?.onlyCause);
+  const causes = new Set([
+    ...(current.length > 0 ? requested : []),
+    ...emptied.flatMap((gap) => gap.discontinued?.models ?? []),
+  ]);
+  const facts = new Set(gaps.flatMap((gap) => gap.discontinued?.models ?? [])).difference(causes);
+
+  const sentences: string[] = [];
+  if (causes.size > 0) {
+    const columns = [
+      ...(current.length > 0 ? [`current value for ${nameList(current)}`] : []),
+      ...(['hourly', 'daily'] as const).flatMap((cadence) => {
+        const names = emptied
+          .filter((gap) => gap.cadence === cadence)
+          .flatMap((gap) => gap.variables);
+        return names.length > 0 ? [`${cadence} data for ${nameList(names)}`] : [];
+      }),
+    ];
+    const remedy = otherModelRemedy({
+      defaultRequested: defaultModel !== undefined && requested.includes(defaultModel),
+      everyModelRequested: acceptedModels?.every((model) => requested.includes(model)),
+    });
+    sentences.push(
+      `No ${columns.join(' and no ')}: ${discontinuedSentence(causes, discontinued)}${remedy}`,
+    );
+  }
+  if (facts.size > 0) sentences.push(discontinuedSentence(facts, discontinued));
+  return sentences.length > 0 ? sentences.join(' ') : undefined;
 }
 
 /**
@@ -584,15 +753,17 @@ export function describeCurrentGaps(variables: readonly string[]): string | unde
  * local time (23:00 to 23:00 east of UTC, and an off-midnight start or end on a transition
  * day) while every timestamp beside it now carries its own instant's offset. That is said
  * once per response, naming how many dates it touches and the first and last; a response
- * whose daily block holds no aggregate — sunrise and sunset are instants — says nothing.
+ * whose daily block holds no aggregate — sun and moon events are instants — says nothing.
  *
  * A response rendered at the request-time offset throughout gets the other sentence, by
  * cause: a zone the runtime cannot resolve, where a region-based name is the remedy, or
  * time-zone data that disagrees with Open-Meteo's when it answered, where no name the
  * caller can send helps, so that sentence names both offsets and offers none. Either way
  * every time is the exact instant but not the local clock on dates in the other season.
+ * A response with no instant and no local-day row (`none`) calls for nothing.
  */
 export function describeInstantOffsets(offsets: InstantOffsets): string | undefined {
+  if (offsets.kind === 'none') return;
   const atFixed = `UTC${formatUtcOffset(offsets.utcOffsetSeconds)}`;
   const applied = `${atFixed}, the offset Open-Meteo applied when it answered (utc_offset_seconds ${offsets.utcOffsetSeconds})`;
   const clock =
@@ -626,8 +797,46 @@ export function describeInstantOffsets(offsets: InstantOffsets): string | undefi
   }
 }
 
-/** What a multi-model request asked for: the models, and the variables they fan out over. */
-export interface ModelSelection {
+/**
+ * The sentence naming the dates the sun stays up and the dates it stays down, on which
+ * `sunrise` and `sunset` hold 00:00 at the response's offset instead of an event, or
+ * `undefined` when no row is one. Only the events the caller asked for are named.
+ *
+ * With several models each has its own grid cell, so at the edge of a season one can be in
+ * polar night while another still sees a sunrise. The dates are given once, with no model
+ * name, when every model's agree; otherwise each set of dates is followed by the models that
+ * share it, and a model with none is left out.
+ *
+ * It claims nothing about a row's own 24 hours: a polar-day row at a season's edge can hold
+ * the next row's real sunrise (see `polar-days.ts`).
+ */
+export function describePolarDays(
+  { columns, events, utcOffsetSeconds }: PolarDays,
+  models: readonly string[] | undefined,
+): string | undefined {
+  const agreed = new Set(columns.map(({ down, up }) => `${up.join()}|${down.join()}`)).size === 1;
+  const sentences = (['up', 'down'] as const).flatMap((kind) => {
+    const parts = describeDatesByModel(
+      columns.map(({ suffix, [kind]: dates }) => ({ dates, model: suffixModel(suffix, models) })),
+      !agreed,
+    ).map((part) => `on ${part}`);
+    return parts.length > 0 ? [`The sun stays ${kind} ${parts.join('; ')}.`] : [];
+  });
+  if (sentences.length === 0) return;
+
+  const oneDate = agreed && columns.some(({ down, up }) => up.length + down.length === 1);
+  const where = agreed
+    ? `${oneDate ? 'On that date' : 'On those dates'} `
+    : 'On the dates given for each model its ';
+  const [values, are] =
+    events.length > 1
+      ? [`${events.join(' and ')} are both`, 'placeholders, not events']
+      : [`${events.join()} is`, 'a placeholder, not an event'];
+  return `${sentences.join(' ')} ${where}${values} 00:00 at UTC${formatUtcOffset(utcOffsetSeconds)}: ${are}.`;
+}
+
+/** What a request that takes `models` asked for, and how its tool words an all-null gap. */
+export interface ModelSelection extends RequestedColumns {
   /**
    * The tool's whole model set, given only where that set is closed: no model outside it
    * serves the tool's data. Given, an all-null gap no requested model served offers no
@@ -641,54 +850,11 @@ export interface ModelSelection {
    * model served offers omitting `models` only when this model was not among them.
    */
   readonly defaultModel?: string;
-  /** The requested models, as sent; `undefined` when the caller selected none. */
-  readonly models: readonly string[] | undefined;
-  /** Every requested hourly and daily variable name. */
-  readonly variables: readonly string[];
-}
-
-/** The requested model and variable a model-suffixed column spells. */
-interface ColumnSource {
-  readonly model: string;
-  readonly variable: string;
-}
-
-/**
- * The suffixes a requested model's columns carry. Beside another model the archive
- * names Best Match's columns `<variable>_archive_best_match` and the marine endpoint
- * `<variable>_marine_best_match`, where the forecast endpoint names them
- * `<variable>_best_match`.
- */
-function modelSuffixes(model: string): readonly string[] {
-  return model === 'best_match'
-    ? ['_best_match', '_archive_best_match', '_marine_best_match']
-    : [`_${model}`];
-}
-
-/**
- * The requested model and variable `column` belongs to. With 2+ models the forecast,
- * archive, climate, and marine endpoints name every hourly and daily column
- * `<variable><suffix>` (see {@link modelSuffixes}), so a column is attributed only when
- * it spells exactly one requested variable–model pair — a bare suffix match would give
- * `temperature_2m_gfs_seamless` to a requested `seamless` too. `undefined` for a bare
- * column, an unrecognized one, or a selection of fewer than two models (whose columns
- * carry plain names).
- */
-function columnSource(column: string, selection: ModelSelection): ColumnSource | undefined {
-  const { models, variables } = selection;
-  if (!models || models.length < 2) return;
-  for (const model of models) {
-    for (const suffix of modelSuffixes(model)) {
-      const variable = column.slice(0, -suffix.length);
-      if (column.endsWith(suffix) && variables.includes(variable)) return { model, variable };
-    }
-  }
-  return;
-}
-
-/** The requested model a column belongs to — {@link columnSource}'s model. */
-export function columnModel(column: string, selection: ModelSelection): string | undefined {
-  return columnSource(column, selection)?.model;
+  /**
+   * Set where an all-null gap is worded without naming a model as its cause: flood, whose
+   * columns already carry the name, and ensemble on a call for one model.
+   */
+  readonly unattributed?: true;
 }
 
 /**
@@ -806,14 +972,6 @@ export function describeUnservedColumns(
   );
 }
 
-/** Purely astronomical archive variables: always populated regardless of model lag. */
-const ASTRONOMICAL_COLUMNS = ['sunrise', 'sunset', 'daylight_duration', 'is_day'] as const;
-
-/** True for an astronomical variable in plain or model-suffixed form (e.g. `sunrise_era5`). */
-function isAstronomicalColumn(column: string): boolean {
-  return ASTRONOMICAL_COLUMNS.some((name) => column === name || column.startsWith(`${name}_`));
-}
-
 /** Non-astronomical columns with real units whose non-null values represent weather data. */
 function weatherColumns(
   block: ColumnarBlock | undefined,
@@ -848,10 +1006,9 @@ export interface HistoricalForecastInput {
  * through the end of the current UTC day from the latest IFS forecast run).
  *
  * Uses `answeredAt` from Open-Meteo's HTTP `Date` header — never local wall-clock time;
- * returns `undefined` when `answeredAt` is absent. Ignores purely astronomical columns
- * (`sunrise`, `sunset`, `daylight_duration`, hourly `is_day`, including model-suffixed
- * forms) and `"undefined"`-unit columns so lagging models stay quiet on their trailing
- * null days. Must run after `applyInstantOffsets` (for offset-suffixed hourly instants)
+ * returns `undefined` when `answeredAt` is absent. Ignores astronomical columns
+ * ({@link isAstronomicalColumn}) and `"undefined"`-unit columns so lagging models stay
+ * quiet on their trailing null days. Must run after `applyInstantOffsets` (for offset-suffixed hourly instants)
  * and after `maskPrecipitationHours` (so zero-filled `precipitation_hours` on lag days
  * are already null).
  */

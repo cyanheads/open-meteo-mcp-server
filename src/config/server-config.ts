@@ -57,6 +57,10 @@ const ServerConfigSchema = z.object({
     'https://previous-runs-api.open-meteo.com',
     'Base URL for the Open-Meteo Previous Runs API (archived forecast runs by lead day)',
   ),
+  seasonalBaseUrl: baseUrl(
+    'https://seasonal-api.open-meteo.com',
+    'Base URL for the Open-Meteo Seasonal Forecast API (ECMWF SEAS5 monthly and EC46 weekly outlooks)',
+  ),
   dataframeDropEnabled: z
     .stringbool()
     .default(false)
@@ -82,6 +86,7 @@ const ENV_VARS = {
   floodBaseUrl: 'OPEN_METEO_FLOOD_BASE_URL',
   climateBaseUrl: 'OPEN_METEO_CLIMATE_BASE_URL',
   previousRunsBaseUrl: 'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
+  seasonalBaseUrl: 'OPEN_METEO_SEASONAL_BASE_URL',
   dataframeDropEnabled: 'OPENMETEO_DATAFRAME_DROP_ENABLED',
   clampLimits: 'OPENMETEO_CLAMP_LIMITS',
 } as const satisfies Record<keyof ServerConfig, string>;

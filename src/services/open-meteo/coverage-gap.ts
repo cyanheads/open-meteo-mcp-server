@@ -18,6 +18,7 @@ export type OpenMeteoOperation =
   | 'ensemble'
   | 'flood'
   | 'climate'
+  | 'seasonal'
   | 'elevation';
 
 /**

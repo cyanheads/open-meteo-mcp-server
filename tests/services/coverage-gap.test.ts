@@ -26,6 +26,7 @@ describe('coverageGapRecovery', () => {
     ['ensemble', undefined, SWITCH_MODELS],
     ['climate', undefined, SWITCH_MODELS],
     ['flood', ['seamless_v4'], grid('flood')],
+    ['seasonal', undefined, grid('seasonal')],
     ['air-quality', undefined, AIR_QUALITY_DOMAIN],
   ] as const)('words %s with models %j', (operation, models, expected) => {
     expect(coverageGapRecovery(operation as OpenMeteoOperation, models)).toBe(expected);
