@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-22
+
+New openmeteo_get_seasonal tool for monthly and weekly outlooks, plus documented postal-code search, advertised moon variables and new models, and fixes for lost canvas IDs, discontinued models, polar day and night, and messy location names.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-14
 
 Explicit DataCanvas staging, Previous Runs fixed-lead routing, elevation downscaling, CAMS domains, GMT daily defaults, opt-in usage reports, and input, notice, and Markdown fixes across the weather and dataframe tools.

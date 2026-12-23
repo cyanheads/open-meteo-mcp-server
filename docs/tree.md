@@ -1,6 +1,6 @@
 # open-meteo-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 07:08:08
+Generated on: 2026-12-23 06:03:50
 
 ```text
 open-meteo-mcp-server/
@@ -30,6 +30,7 @@ open-meteo-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -167,20 +168,28 @@ open-meteo-mcp-server/
 │   │       │   ├── get-forecast.tool.ts
 │   │       │   ├── get-historical.tool.ts
 │   │       │   ├── get-marine.tool.ts
+│   │       │   ├── get-seasonal.tool.ts
 │   │       │   ├── index.ts
 │   │       │   └── search-locations.tool.ts
+│   │       ├── astronomical-columns.ts
 │   │       ├── current-input.ts
 │   │       ├── date-input.ts
+│   │       ├── date-runs.ts
+│   │       ├── discontinued-models.ts
 │   │       ├── elevation-input.ts
 │   │       ├── instant-offsets.ts
 │   │       ├── integer-check.ts
 │   │       ├── member-columns.ts
 │   │       ├── model-catalog.ts
+│   │       ├── model-columns.ts
+│   │       ├── moon-events.ts
 │   │       ├── name-input.ts
+│   │       ├── polar-days.ts
 │   │       ├── precip-hours.ts
 │   │       ├── reshape-utils.ts
 │   │       ├── response-notice.ts
 │   │       ├── row-data-ceiling.ts
+│   │       ├── seasonal-outlook.ts
 │   │       ├── spill-utils.ts
 │   │       ├── tilt-input.ts
 │   │       ├── timezone-input.ts
@@ -208,6 +217,7 @@ open-meteo-mcp-server/
 │   │   ├── inline-surface.ts
 │   │   ├── marker-config.ts
 │   │   ├── no-canvas.ts
+│   │   ├── seasonal-names.ts
 │   │   ├── stdio-server.ts
 │   │   ├── upstream-calls.ts
 │   │   ├── upstream-spy.ts
@@ -238,6 +248,8 @@ open-meteo-mcp-server/
 │       ├── dataframe-query.tool.test.ts
 │       ├── date-input.test.ts
 │       ├── date-rejection.test.ts
+│       ├── date-runs.test.ts
+│       ├── discontinued-models.test.ts
 │       ├── elevation-input.test.ts
 │       ├── error-contract.test.ts
 │       ├── get-air-quality.tool.test.ts
@@ -248,12 +260,16 @@ open-meteo-mcp-server/
 │       ├── get-forecast.tool.test.ts
 │       ├── get-historical.tool.test.ts
 │       ├── get-marine.tool.test.ts
+│       ├── get-seasonal.tool.test.ts
 │       ├── instant-offsets.test.ts
 │       ├── member-columns.test.ts
 │       ├── model-catalog.test.ts
+│       ├── model-columns.test.ts
+│       ├── moon-events.test.ts
 │       ├── name-input.test.ts
 │       ├── name-list-input.test.ts
 │       ├── notice-wiring.test.ts
+│       ├── polar-days.test.ts
 │       ├── precip-hours.test.ts
 │       ├── rate-limit-contract.test.ts
 │       ├── response-notice.test.ts
