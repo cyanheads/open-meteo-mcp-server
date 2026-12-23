@@ -3,7 +3,7 @@
  * @module tests/tools/search-locations.tool.test
  */
 
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
   getEnrichment,
@@ -202,6 +202,8 @@ describe('openmeteoSearchLocationsTool', () => {
     // Both working next steps: the full administrative name and the romanized name.
     expect(hint).toMatch(/서울특별시/);
     expect(hint).toMatch(/romani[sz]ed/i);
+    // Han script is inferred as Chinese, so the Japanese-only name needs its language named.
+    expect(hint).toContain('"東京都" with language "ja"');
     // And it must not send the caller back to a language override, which cannot help here.
     expect(hint).toMatch(/language alone/i);
   });
@@ -1443,5 +1445,543 @@ describe('openmeteoSearchLocationsTool language normalization and extra qualifie
       },
       0,
     );
+  });
+});
+
+describe('openmeteoSearchLocationsTool name cleaning (#139)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Live match for "Rangli  Rangliot", which the index holds with two spaces. */
+  const RANGLI_RANGLIOT = {
+    id: 8740494,
+    name: 'Rangli  Rangliot',
+    latitude: 27.02948,
+    longitude: 88.35692,
+    elevation: 1386,
+    feature_code: 'PPLL',
+    country_code: 'IN',
+    timezone: 'Asia/Kolkata',
+    country: 'India',
+    admin1: 'West Bengal',
+    admin2: 'Darjeeling',
+  };
+
+  /** A geocoder that holds one entry, found only by its exact spelling and language. */
+  const holdOnly = (spelling: string, place: unknown, language = 'en') =>
+    mockGetGeocode.mockImplementation((name: string, _count: number, lang: string) =>
+      Promise.resolve(name === spelling && lang === language ? { results: [place] } : {}),
+    );
+
+  /** Name and language of each request sent, in order. */
+  const sent = () => mockGetGeocode.mock.calls.map((call) => [call[0], call[2]]);
+
+  const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    (result.structuredContent as { notice?: string }).notice;
+
+  it.each([
+    ['two spaces', 'New  York', 'New York'],
+    ['a tab', 'New\tYork', 'New York'],
+    ['a newline', 'New\nYork', 'New York'],
+    ['CRLF', 'New\r\nYork', 'New York'],
+    ['two non-breaking spaces', 'New\u00a0\u00a0York', 'New York'],
+    ['U+202F narrow non-breaking space', 'New\u202fYork', 'New York'],
+    ['U+2028 line separator', 'New\u2028York', 'New York'],
+    ['U+0085 next line', 'New\u0085York', 'New York'],
+    ['U+200B zero-width space', 'New\u200bYork', 'New York'],
+    ['U+2060 word joiner', 'New\u2060York', 'New York'],
+    ['U+FEFF byte-order mark', 'New\ufeffYork', 'New York'],
+    ['U+200E at both ends', '\u200eNew York\u200e', 'New York'],
+    ['U+200F at both ends', '\u200fNew York\u200f', 'New York'],
+    ['U+FEFF at both ends', '\ufeffNew York\ufeff', 'New York'],
+    ['a bidirectional isolate', '\u2068New York\u2069', 'New York'],
+    ['a bidirectional embedding', '\u202aNew York\u202c', 'New York'],
+    ['U+061C Arabic letter mark', '\u061cNew York', 'New York'],
+    ['several kinds at once', '\u2068 New \u00a0\t\u200b York\u2069 \n', 'New York'],
+    ['a doubled space before a qualifier', 'San  Francisco, CA', 'San Francisco, CA'],
+    ['a doubled space inside a qualifier', 'Concord, New  Hampshire', 'Concord, New Hampshire'],
+  ])('sends one request with single spaces for %s', async (_case, typed, cleaned) => {
+    holdOnly(cleaned, SEATTLE_RESULT);
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, { name: typed });
+
+    expect(result.isError).toBeFalsy();
+    expect(sent()).toEqual([[cleaned, 'en']]);
+    expect(result.structuredContent).toEqual({ results: [SEATTLE_RESULT], count: 1 });
+  });
+
+  it.each([
+    ['a zero-width non-joiner', '\u0633\u064a\u200c\u0633\u062e\u062a'],
+    ['a zero-width joiner', '\u0d28\u0d4d\u200d\u0d31\u0d46'],
+    ['a hyphen and an apostrophe', "Bishop's-Stortford"],
+  ])('sends a name holding %s as typed', async (_case, name) => {
+    holdOnly(name, SEATTLE_RESULT);
+    await runToolContract(openmeteoSearchLocationsTool, { name });
+    expect(sent()).toEqual([[name, 'en']]);
+  });
+
+  it('sends the name as typed once the cleaned one finds nothing, and advises on that result', async () => {
+    holdOnly('Rangli  Rangliot', RANGLI_RANGLIOT);
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, {
+      name: 'Rangli  Rangliot',
+      country: 'in',
+      count: 3,
+    });
+
+    expect(mockGetGeocode.mock.calls.map((call) => call.slice(0, 4))).toEqual([
+      ['Rangli Rangliot', 3, 'en', 'IN'],
+      ['Rangli  Rangliot', 3, 'en', 'IN'],
+    ]);
+    expect(result.structuredContent).toMatchObject({ count: 1, results: [{ id: 8740494 }] });
+    expect(noticeOf(result)).toMatch(/^Low-confidence match: the top result "Rangli {2}Rangliot" /);
+  });
+
+  it('fails as no_results after both spellings miss, quoting the name as typed', async () => {
+    mockGetGeocode.mockResolvedValue({ generationtime_ms: 0.1 });
+
+    const err = await wireError(openmeteoSearchLocationsTool, { name: ' No  Such\u200bPlace ' });
+
+    expect(err.data?.reason).toBe('no_results');
+    expect(err.message).toBe('No places found matching " No  Such\u200bPlace ".');
+    expect(sent()).toEqual([
+      ['No Such Place', 'en'],
+      [' No  Such\u200bPlace ', 'en'],
+    ]);
+  });
+
+  it.each([
+    ['unchanged', 'Rangli Rangliot'],
+    ['changed at its ends', '\u200e  Rangli Rangliot \n'],
+  ])('sends a name that misses once when cleaning left it %s', async (_case, name) => {
+    mockGetGeocode.mockResolvedValue({ generationtime_ms: 0.1 });
+
+    const err = await wireError(openmeteoSearchLocationsTool, { name });
+
+    expect(err.data?.reason).toBe('no_results');
+    expect(err.message).toBe(`No places found matching "${name}".`);
+    expect(sent()).toEqual([['Rangli Rangliot', 'en']]);
+  });
+
+  it('fails with the as-typed request’s own error, not no_results', async () => {
+    mockGetGeocode
+      .mockResolvedValueOnce({ generationtime_ms: 0.1 })
+      .mockRejectedValueOnce(
+        rateLimited('Open-Meteo rate limit reached.', { reason: 'rate_limited' }),
+      );
+
+    const err = await wireError(openmeteoSearchLocationsTool, { name: 'Rangli  Rangliot' });
+
+    expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(err.data?.reason).toBe('rate_limited');
+    expect(mockGetGeocode).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a native-script name in its own language with the cleaned name, after the as-typed one', async () => {
+    holdOnly('上海 市', SHANGHAI_ZH_RESULT, 'zh');
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, { name: '上海 \u3000市' });
+
+    expect(sent()).toEqual([
+      ['上海 市', 'en'],
+      ['上海 \u3000市', 'en'],
+      ['上海 市', 'zh'],
+    ]);
+    expect(result.structuredContent).toMatchObject({ count: 1, effective_language: 'zh' });
+  });
+
+  it('sends a native-script name as typed in its own language too, once the cleaned one misses there', async () => {
+    // Live match for "Пацова  Слобода", which the Russian index holds with two spaces.
+    const PATSAVA_SLABADA = {
+      id: 623749,
+      name: 'Пацова  Слобода',
+      latitude: 53.2927,
+      longitude: 29.3953,
+      elevation: 167,
+      feature_code: 'PPL',
+      country_code: 'BY',
+      timezone: 'Europe/Minsk',
+      country: 'Беларусь',
+      admin1: 'Могилевская область',
+    };
+    holdOnly('Пацова  Слобода', PATSAVA_SLABADA, 'ru');
+
+    const result = await runToolContract(openmeteoSearchLocationsTool, { name: 'Пацова  Слобода' });
+
+    expect(sent()).toEqual([
+      ['Пацова Слобода', 'en'],
+      ['Пацова  Слобода', 'en'],
+      ['Пацова Слобода', 'ru'],
+      ['Пацова  Слобода', 'ru'],
+    ]);
+    expect(result.structuredContent).toMatchObject({ count: 1, effective_language: 'ru' });
+  });
+
+  it('skips the as-typed request for a native-script name cleaned only at its ends', async () => {
+    holdOnly('上海', SHANGHAI_ZH_RESULT, 'zh');
+    await runToolContract(openmeteoSearchLocationsTool, { name: '\u200f上海\u3000' });
+    expect(sent()).toEqual([
+      ['上海', 'en'],
+      ['上海', 'zh'],
+    ]);
+  });
+
+  it('skips the language retry when the as-typed name is found', async () => {
+    holdOnly('上海  市', SHANGHAI_ZH_RESULT);
+    const result = await runToolContract(openmeteoSearchLocationsTool, { name: '上海  市' });
+    expect(sent()).toEqual([
+      ['上海 市', 'en'],
+      ['上海  市', 'en'],
+    ]);
+    expect(result.structuredContent).not.toHaveProperty('effective_language');
+  });
+
+  it('reads the ignored text after a second comma from the cleaned name', async () => {
+    mockGetGeocode.mockResolvedValue({ results: [SEATTLE_RESULT] });
+    const search = async (name: string) =>
+      noticeOf(await runToolContract(openmeteoSearchLocationsTool, { name }));
+
+    expect(await search('Seattle, WA, United  \u200bStates')).toContain(
+      'so "United States" after the second comma was ignored',
+    );
+    expect(await search('Seattle, WA,\u200b\u2060')).toBeUndefined();
+  });
+
+  const BLANK_RECOVERY =
+    'Start name with the place name or postal code, written with at least one letter or number ("Paris", "98101"), and put any qualifier after a comma ("Paris, France").';
+
+  it.each([
+    ['a space', ' '],
+    ['a comma', ','],
+    ['two commas', ',,'],
+    ['a qualifier with no place', ', Paris'],
+    ['a symbol before a qualifier', '\u2605, Paris'],
+    ['punctuation', '???'],
+    ['an emoji', '\u{1f5fd}'],
+    ['invisible characters', '\u200b\u2060\u2068\u2069'],
+  ])('fails %s as blank_name before any request', async (_case, name) => {
+    clampCounter.add.mockClear();
+
+    const err = await wireError(openmeteoSearchLocationsTool, { name, count: 500 });
+
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data?.reason).toBe('blank_name');
+    expect(err.data?.recovery?.hint).toBe(BLANK_RECOVERY);
+    expect(err.message).toBe(
+      `name "${name}" holds no place to search for: the text before any comma needs at least one letter or number.`,
+    );
+    expect(mockGetGeocode).not.toHaveBeenCalled();
+    expect(clampCounter.add).not.toHaveBeenCalled();
+  });
+
+  it.each(['東京都', '98101', '१२३', '９８１０１', 'Å', '?a', '\u30121'])(
+    'still sends %s',
+    async (name) => {
+      mockGetGeocode.mockResolvedValue({ results: [SEATTLE_RESULT] });
+      const result = await runToolContract(openmeteoSearchLocationsTool, { name });
+      expect(result.isError).toBeFalsy();
+      expect(sent()).toEqual([[name, 'en']]);
+    },
+  );
+});
+
+describe('openmeteoSearchLocationsTool postal codes (#142)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Live rank 1 for "9810": the geocoder matched the start of 98101. */
+  const SEATTLE_POSTAL = { ...SEATTLE_RESULT, postcodes: ['98101', '98102', '98103'] };
+
+  /** Live rank 2 for "9810". */
+  const NAZARETH_BE = {
+    id: 2790433,
+    name: 'Nazareth',
+    latitude: 50.95686,
+    longitude: 3.59425,
+    elevation: 12,
+    feature_code: 'PPL',
+    country_code: 'BE',
+    timezone: 'Europe/Brussels',
+    population: 10890,
+    postcodes: ['9810'],
+    country: 'Belgium',
+    admin1: 'Flanders',
+    admin2: 'East Flanders',
+  };
+
+  /** Live rank 1 for "100 Mile House": a name, on a place with no `postcodes`. */
+  const HUNDRED_MILE_HOUSE = {
+    id: 5881639,
+    name: '100 Mile House',
+    latitude: 51.64982,
+    longitude: -121.28594,
+    elevation: 928,
+    feature_code: 'PPL',
+    country_code: 'CA',
+    timezone: 'America/Vancouver',
+    population: 1980,
+    country: 'Canada',
+    admin1: 'British Columbia',
+    admin2: 'Cariboo Regional District',
+  };
+
+  const LOW_CONFIDENCE_100_MILE =
+    'Low-confidence match: the top result "100 Mile House" (Canada, feature_code PPL) has a population of 1,980, below the 100,000 this tool reads as a confident city match. Verify the coordinates before passing them to a weather tool. If the query was a historic or colonial exonym, the index may hold no entry for it at all and has returned an unrelated feature — retry with the place’s current official name.';
+
+  type SearchArgs = Parameters<typeof runToolContract<typeof openmeteoSearchLocationsTool>>[1];
+
+  /** Runs a search against `results` and returns its notice, checked to read the same on both surfaces. */
+  const search = async (args: SearchArgs, results: unknown[]) => {
+    mockGetGeocode.mockResolvedValue({ results });
+    const result = await runToolContract(openmeteoSearchLocationsTool, args);
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      count: number;
+      notice?: string;
+      results: Record<string, unknown>[];
+    };
+    if (structured.notice !== undefined) {
+      const trailer = result.content.at(-1);
+      expect(renderedText(trailer?.type === 'text' ? trailer.text : '').split('\n')).toContain(
+        structured.notice,
+      );
+    }
+    return { ...structured, text: firstText(result.content) };
+  };
+
+  it('returns every row in upstream order without its postcodes', async () => {
+    const { count, results, text } = await search({ name: '9810', country: 'BE' }, [
+      SEATTLE_POSTAL,
+      NAZARETH_BE,
+    ]);
+    const { postcodes: _postcodes, ...nazareth } = NAZARETH_BE;
+    expect(count).toBe(2);
+    expect(results).toEqual([SEATTLE_RESULT, nazareth]);
+    expect(text).not.toContain('98102');
+  });
+
+  it.each([
+    [
+      'a city with postal codes',
+      'Paris',
+      { ...PARIS_FR, postcodes: ['75001', '75002'] },
+      undefined,
+    ],
+    [
+      'a name that starts with a number',
+      '100 Mile House',
+      HUNDRED_MILE_HOUSE,
+      LOW_CONFIDENCE_100_MILE,
+    ],
+  ])('says nothing about postal codes on %s', async (_case, name, place, expected) => {
+    expect((await search({ name }, [place])).notice).toBe(expected);
+  });
+
+  /** Every other notice a call can raise, for a `count` of 500, `language` "!!!", and "BC" after a second comma. */
+  const OTHER_PARTS =
+    'count 500 is above the geocoder’s maximum of 100 matches, so 100 was applied. Unrecognized language "!!!" — expected a two- or three-letter ISO 639 code (e.g. "en", "de", "zh"), so results are in English ("en"). The geocoder uses only one qualifier after a comma, so "BC" after the second comma was ignored; use the country input to filter by country alongside an administrative qualifier.';
+
+  it('composes the clamp, language, second-comma, and low-confidence parts in that order', async () => {
+    const { notice } = await search(
+      { name: '100 Mile House, Canada, BC', count: 500, language: '!!!', country: 'CA' },
+      [HUNDRED_MILE_HOUSE],
+    );
+    expect(notice).toBe(`${OTHER_PARTS} ${LOW_CONFIDENCE_100_MILE}`);
+  });
+
+  /** Live rank 1 for "SW1": a longer code, on a town too small to be a confident match. */
+  const MORTLAKE = {
+    ...NAZARETH_BE,
+    id: 11551058,
+    name: 'Mortlake',
+    country_code: 'GB',
+    country: 'United Kingdom',
+    population: 10919,
+    postcodes: ['SW14'],
+  };
+
+  /** Live only match for "SW1A". */
+  const WESTMINSTER_ABBEY = {
+    ...MORTLAKE,
+    id: 11591738,
+    name: 'Westminster Abbey',
+    population: undefined,
+    postcodes: ['SW1A'],
+  };
+
+  /** Live rank 1 for "4730 010", stored with a hyphen. */
+  const POVOA_DURA = {
+    ...NAZARETH_BE,
+    id: 2735770,
+    name: 'Póvoa Dura',
+    country_code: 'PT',
+    country: 'Portugal',
+    population: undefined,
+    postcodes: ['4730-010'],
+  };
+
+  const CHECK_COUNTRY =
+    'One code can exist in several countries, so check the country of the result you use, or set the country input.';
+  const SEATTLE_EXACT = 'matched postal code 98101 of the top result, "Seattle" (United States).';
+
+  it.each([
+    ['98101', SEATTLE_POSTAL, `"98101" ${SEATTLE_EXACT}`],
+    ['98101, US', SEATTLE_POSTAL, `"98101" ${SEATTLE_EXACT}`],
+    [' 98101\u200b , US', SEATTLE_POSTAL, `"98101" ${SEATTLE_EXACT}`],
+    ['９８１０１', SEATTLE_POSTAL, `"９８１０１" ${SEATTLE_EXACT}`],
+    [
+      'SW1A',
+      WESTMINSTER_ABBEY,
+      '"SW1A" matched postal code SW1A of the top result, "Westminster Abbey" (United Kingdom).',
+    ],
+    [
+      'sw1a',
+      WESTMINSTER_ABBEY,
+      '"sw1a" matched postal code SW1A of the top result, "Westminster Abbey" (United Kingdom).',
+    ],
+    [
+      '4730 010',
+      POVOA_DURA,
+      '"4730 010" matched postal code 4730-010 of the top result, "Póvoa Dura" (Portugal).',
+    ],
+    [
+      '4730\u2013010',
+      POVOA_DURA,
+      '"4730\u2013010" matched postal code 4730-010 of the top result, "Póvoa Dura" (Portugal).',
+    ],
+    [
+      '9810',
+      { ...NAZARETH_BE, country: undefined },
+      '"9810" matched postal code 9810 of the top result, "Nazareth".',
+    ],
+  ])(
+    'names the code the top result holds for %j, with no exonym advisory',
+    async (name, place, said) => {
+      expect((await search({ name }, [place])).notice).toBe(
+        `Postal-code match: ${said} ${CHECK_COUNTRY}`,
+      );
+    },
+  );
+
+  it('names the longer code on top and the first later result holding the exact one', async () => {
+    const eke = { ...NAZARETH_BE, id: 2798882, name: 'Eke' };
+    const { notice } = await search({ name: '9810' }, [SEATTLE_POSTAL, MORTLAKE, NAZARETH_BE, eke]);
+    expect(notice).toBe(
+      `Postal-code match: "9810" matched the start of a longer postal code, 98101, of the top result, "Seattle" (United States). Result 3, "Nazareth" (Belgium), has postal code 9810 itself. ${CHECK_COUNTRY}`,
+    );
+  });
+
+  it('prefers an exact code over a longer one listed before it on the same place', async () => {
+    const both = { ...SEATTLE_POSTAL, postcodes: ['98101', '9810'] };
+    expect((await search({ name: '9810', country: 'US' }, [both, NAZARETH_BE])).notice).toBe(
+      'Postal-code match: "9810" matched postal code 9810 of the top result, "Seattle" (United States).',
+    );
+  });
+
+  const SW1_ONLY_LONGER =
+    'Postal-code match: "SW1" matched the start of a longer postal code, SW14, of the top result, "Mortlake" (United Kingdom). No returned result has postal code "SW1" itself, so if that is the full code, search the town name instead.';
+
+  it('says no result holds the searched code when every match is a longer one', async () => {
+    const { notice } = await search({ name: 'SW1' }, [MORTLAKE, { ...MORTLAKE, id: 2 }]);
+    expect(notice).toBe(`${SW1_ONLY_LONGER} ${CHECK_COUNTRY}`);
+  });
+
+  it('leaves out the country request when country is set, whatever matched', async () => {
+    const noticeIn = async (name: string, country: string, places: unknown[]) =>
+      (await search({ name, country }, places)).notice;
+
+    expect(await noticeIn('98101', 'us', [SEATTLE_POSTAL])).toBe(
+      `Postal-code match: "98101" ${SEATTLE_EXACT}`,
+    );
+    expect(await noticeIn('SW1', 'GB', [MORTLAKE])).toBe(SW1_ONLY_LONGER);
+    expect(await noticeIn('9810', 'BE', [{ ...SEATTLE_RESULT, name: '9810' }, NAZARETH_BE])).toBe(
+      'The top result does not match "9810" by postal code, but 1 later result does. Result 2, "Nazareth" (Belgium), has postal code 9810.',
+    );
+  });
+
+  it('counts later matches, names the exact one first, and keeps the top result’s own advisory', async () => {
+    const { notice } = await search({ name: '9810' }, [
+      HUNDRED_MILE_HOUSE,
+      SEATTLE_POSTAL,
+      NAZARETH_BE,
+    ]);
+    expect(notice).toBe(
+      `The top result does not match "9810" by postal code, but 2 later results do. Result 3, "Nazareth" (Belgium), has postal code 9810. ${CHECK_COUNTRY} ${LOW_CONFIDENCE_100_MILE}`,
+    );
+  });
+
+  it('names a longer later code when no later result holds the exact one', async () => {
+    const { notice } = await search({ name: 'SW1' }, [SEATTLE_POSTAL, MORTLAKE]);
+    expect(notice).toBe(
+      `The top result does not match "SW1" by postal code, but 1 later result does. Result 2, "Mortlake" (United Kingdom), has postal code SW14. ${CHECK_COUNTRY}`,
+    );
+  });
+
+  it.each([
+    ['no postcodes key', {}],
+    ['a null postcodes', { postcodes: null }],
+    ['an empty postcodes', { postcodes: [] }],
+    ['only codes the searched one is longer than', { postcodes: ['981', '9810'] }],
+    ['the searched text inside a code, not at its start', { postcodes: ['A98101'] }],
+  ])('does not match a result with %s', async (_case, extra) => {
+    expect((await search({ name: '98101' }, [{ ...SEATTLE_RESULT, ...extra }])).notice).toBe(
+      undefined,
+    );
+  });
+
+  it('composes with the clamp, language, and second-comma parts', async () => {
+    const { notice } = await search(
+      { name: '4730 010, Braga, BC', count: 500, language: '!!!', country: 'PT' },
+      [POVOA_DURA],
+    );
+    expect(notice).toBe(
+      `${OTHER_PARTS} Postal-code match: "4730 010" matched postal code 4730-010 of the top result, "Póvoa Dura" (Portugal).`,
+    );
+  });
+
+  it('reads postal codes on results the as-typed request found', async () => {
+    const place = { ...NAZARETH_BE, postcodes: ['98  10'] };
+    mockGetGeocode.mockResolvedValueOnce({ generationtime_ms: 0.1 });
+    const { notice } = await search({ name: '98  10', country: 'BE' }, [place]);
+    expect(mockGetGeocode).toHaveBeenCalledTimes(2);
+    expect(notice).toBe(
+      'Postal-code match: "98 10" matched postal code 98  10 of the top result, "Nazareth" (Belgium).',
+    );
+  });
+
+  it('reads postal codes on results the native-script retry found', async () => {
+    const place = { ...SHANGHAI_ZH_RESULT, population: 900, postcodes: ['京101000'] };
+    mockGetGeocode.mockResolvedValueOnce({ generationtime_ms: 0.1 });
+    const { notice } = await search({ name: '京101000' }, [place]);
+    expect(mockGetGeocode.mock.calls.map((call) => call[2])).toEqual(['en', 'zh']);
+    expect(notice).toBe(
+      `Postal-code match: "京101000" matched postal code 京101000 of the top result, "上海" (中国). ${CHECK_COUNTRY}`,
+    );
+  });
+
+  it('no_results suggests spelling out abbreviations and the town behind a postal code, and never names St', async () => {
+    mockGetGeocode.mockResolvedValue({ generationtime_ms: 0.1 });
+    const err = await wireError(openmeteoSearchLocationsTool, { name: '10115', country: 'DE' });
+    const hint = err.data?.recovery?.hint ?? '';
+    expect(err.data?.reason).toBe('no_results');
+    expect(hint).toContain(
+      'Spell out an abbreviation inside the place name ("Mount", not "Mt"; "Fort", not "Ft"). Postal-code coverage is partial, so if a postal code misses, search the town name instead.',
+    );
+    expect(hint).not.toMatch(/"St\.?"/);
+  });
+
+  it('the tool and name descriptions say postal codes are accepted, partial, and paired with country', () => {
+    for (const text of [
+      openmeteoSearchLocationsTool.description,
+      openmeteoSearchLocationsTool.input.shape.name.description,
+    ]) {
+      expect(text).toMatch(/postal code/);
+      expect(text).toContain(
+        'Postal-code coverage is partial and varies by country, whatever the code’s format; set country with a postal code, because one code can exist in several countries.',
+      );
+    }
+    expect(openmeteoSearchLocationsTool.enrichment?.notice?.description).toMatch(/postal code/);
   });
 });

@@ -9,9 +9,10 @@ import { toolContractSuite } from '@cyanheads/mcp-ts-core/testing/vitest';
 import { describe, expect, it, vi } from 'vitest';
 import { openmeteoSearchLocationsTool } from '@/mcp-server/tools/definitions/search-locations.tool.js';
 
+/** Answers only the spellings the index holds, as the geocoder does with whitespace inside a name. */
 const mockGetGeocode = vi.fn((name: string) =>
   Promise.resolve(
-    name === 'NoSuchPlace'
+    !['Seattle', 'West Seattle', '98101'].includes(name)
       ? {}
       : {
           results: [
@@ -28,6 +29,7 @@ const mockGetGeocode = vi.fn((name: string) =>
               admin2: 'King',
               timezone: 'America/Los_Angeles',
               population: 780995,
+              postcodes: ['98101', '98102'],
             },
           ],
         },
@@ -45,8 +47,30 @@ toolContractSuite(openmeteoSearchLocationsTool, {
       input: { name: 'Seattle' },
       expected: { count: 1 },
     },
+    {
+      name: 'finds a name pasted with a doubled space and invisible characters around it',
+      input: { name: '\u2068West  Seattle\u2069' },
+      expected: { count: 1 },
+    },
+    {
+      name: 'reports a postal-code match in the notice',
+      input: { name: '98101', country: 'US' },
+      expected: { count: 1 },
+      assert: (result) => {
+        expect(result.structuredContent).toMatchObject({
+          notice:
+            'Postal-code match: "98101" matched postal code 98101 of the top result, "Seattle" (United States).',
+        });
+      },
+    },
   ],
   errors: [
+    {
+      name: 'returns the declared dual-surface blank-name envelope',
+      input: { name: ', Paris' },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'blank_name',
+    },
     {
       name: 'returns the declared dual-surface no-results envelope',
       input: { name: 'NoSuchPlace' },

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool: openmeteo_search_locations — resolve a place name to ranked coordinate matches.
+ * @fileoverview Tool: openmeteo_search_locations — resolve a place name or postal code to ranked coordinate matches.
  * Required prerequisite for weather tools, which take coordinates not place names.
  * @module mcp-server/tools/definitions/search-locations
  */
@@ -93,6 +93,28 @@ function normalizeLanguage(raw: string): NormalizedLanguage {
 }
 
 /**
+ * A run of whitespace and of characters that render as nothing. `\s` covers the Unicode
+ * spaces, line breaks, and U+FEFF; U+0085, the zero-width space, the word joiner, and the
+ * bidirectional controls that surround text copied from a right-to-left page are outside
+ * it. The zero-width joiner and non-joiner stay out: some scripts spell words with them.
+ */
+const SEPARATOR_RUN = /[\s\u0085\u200B\u2060\p{Bidi_Control}]+/gu;
+
+/**
+ * `text` with each {@link SEPARATOR_RUN} as one space, and trimmed. The geocoder compares
+ * whitespace inside a name literally, so "New  York" finds nothing until it is cleaned.
+ */
+function collapseSeparators(text: string): string {
+  return text.replace(SEPARATOR_RUN, ' ').trim();
+}
+
+/** The part of `name` the geocoder searches for: the text before the first comma, trimmed. */
+function searchedText(name: string): string {
+  const comma = name.indexOf(',');
+  return (comma === -1 ? name : name.slice(0, comma)).trim();
+}
+
+/**
  * Non-blank text after a second comma in `name`, trimmed, or `undefined` when absent.
  *
  * Open-Meteo's geocoder reads only the place name before the first comma and one
@@ -127,6 +149,89 @@ function extraQualifier(name: string): string | undefined {
  */
 const CONFIDENT_MATCH_POPULATION = 100_000;
 
+/**
+ * `text` in the form the geocoder indexes and searches postal codes in: lowercase, with
+ * full-width characters as their ASCII ones and every dash as a space.
+ */
+function foldPostalCode(text: string): string {
+  return collapseSeparators(text)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\p{Pd}/gu, ' ');
+}
+
+/** One of a place's own postal codes that the searched text matched. */
+interface PostalCodeMatch {
+  /** The code as GeoNames writes it. */
+  readonly code: string;
+  /** False when `code` only starts with the searched text. */
+  readonly exact: boolean;
+}
+
+/** The code in `postcodes` that equals `folded`, else the first that starts with it. */
+function matchPostalCode(
+  postcodes: GeocodingResult['postcodes'],
+  folded: string,
+): PostalCodeMatch | undefined {
+  let longer: string | undefined;
+  for (const code of postcodes ?? []) {
+    const own = foldPostalCode(code);
+    if (own === folded) return { code, exact: true };
+    if (own.startsWith(folded)) longer ??= code;
+  }
+  return longer === undefined ? undefined : { code: longer, exact: false };
+}
+
+/** What a response says about the results that `name` matched by postal code. */
+interface PostalCodeAdvisory {
+  readonly notice: string;
+  /** True when the top result is one of them. */
+  readonly onTop: boolean;
+}
+
+/**
+ * Describe which results `searched` matched by postal code, or `undefined` when none did.
+ *
+ * The geocoder indexes a place's postal codes beside its names and matches both by prefix,
+ * so a code can return a place whose own code is only longer: "9810" ranks Seattle (98101)
+ * above Nazareth, Belgium (9810). The results' own codes are the only sign of it, since no
+ * input format separates a code from a name such as "100 Mile House".
+ */
+function describePostalCodeMatches(
+  results: readonly GeocodingResult[],
+  searched: string,
+  countrySet: boolean,
+): PostalCodeAdvisory | undefined {
+  const folded = foldPostalCode(searched);
+  const matches = results.flatMap(({ name, country, postcodes }, index) => {
+    const match = matchPostalCode(postcodes, folded);
+    return match ? [{ ...match, index, place: `"${name}"${country ? ` (${country})` : ''}` }] : [];
+  });
+  const [first] = matches;
+  if (!first) return;
+
+  const exact = matches.find((match) => match.exact);
+  const onTop = first.index === 0;
+  let found: string;
+  if (!onTop) {
+    const { code, index, place } = exact ?? first;
+    found = `The top result does not match "${searched}" by postal code, but ${matches.length} later ${matches.length === 1 ? 'result does' : 'results do'}. Result ${index + 1}, ${place}, has postal code ${code}.`;
+  } else if (first.exact) {
+    found = `Postal-code match: "${searched}" matched postal code ${first.code} of the top result, ${first.place}.`;
+  } else {
+    const holder = exact
+      ? `Result ${exact.index + 1}, ${exact.place}, has postal code ${exact.code} itself.`
+      : `No returned result has postal code "${searched}" itself, so if that is the full code, search the town name instead.`;
+    found = `Postal-code match: "${searched}" matched the start of a longer postal code, ${first.code}, of the top result, ${first.place}. ${holder}`;
+  }
+  return {
+    onTop,
+    notice: countrySet
+      ? found
+      : `${found} One code can exist in several countries, so check the country of the result you use, or set the country input.`,
+  };
+}
+
 /** Matches a call returns when it passes no `count`. */
 const DEFAULT_COUNT = 5;
 
@@ -152,8 +257,8 @@ const countClamped = createCounter(
 );
 
 /** Normalize raw API results — coalesce fields the API omits on sparse features. */
-function normalizeResults(results: GeocodingResult[] | undefined) {
-  return (results ?? []).map((r) => ({
+function normalizeResults(results: readonly GeocodingResult[]) {
+  return results.map((r) => ({
     id: r.id,
     name: r.name,
     latitude: r.latitude,
@@ -171,7 +276,7 @@ function normalizeResults(results: GeocodingResult[] | undefined) {
 
 export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
   description:
-    'Resolve a place name to ranked coordinate matches with country, region, elevation, timezone, and population. Required prerequisite for name-based queries — all weather tools take latitude/longitude, not place names. Search by a bare place name ("Paris", "Mount Rainier") or with one exact qualifier after a comma: a country name, a two-letter country code, a first-level administrative area, or that area’s abbreviation ("Paris, France", "Springfield, IL"). Only the text between the first and second comma is used; a space-separated suffix ("Baoding Hebei") or partial qualifier ("Springfield, Illin") can miss. An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel), so use the country input (ISO 3166-1 alpha-2, e.g. "US", "IL") for unambiguous country filtering and read admin1 and country on each ranked result. Populated places, countries, and some landmarks are indexed, though landmark coverage varies. Returns up to count matches (default 5, at most 100), ranked by population and relevance.',
+    'Resolve a place name or postal code to ranked coordinate matches with country, region, elevation, timezone, and population. Required prerequisite for name-based queries — all weather tools take latitude/longitude, not place names. Search by a bare place name ("Paris", "Mount Rainier") or with one exact qualifier after a comma: a country name, a two-letter country code, a first-level administrative area, or that area’s abbreviation ("Paris, France", "Springfield, IL"). Only the text between the first and second comma is used; a space-separated suffix ("Baoding Hebei") or partial qualifier ("Springfield, Illin") can miss. An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel), so use the country input (ISO 3166-1 alpha-2, e.g. "US", "IL") for unambiguous country filtering and read admin1 and country on each ranked result. Populated places, countries, and some landmarks are indexed, though landmark coverage varies. Postal-code coverage is partial and varies by country, whatever the code’s format; set country with a postal code, because one code can exist in several countries. Returns up to count matches (default 5, at most 100), ranked by population and relevance.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -180,7 +285,15 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The search returned no matching places.',
       recovery:
-        'If a space-separated or partial qualifier was folded into name ("Baoding Hebei", "Springfield, Illin"), drop it to search the bare place name ("Baoding") or use one exact comma qualifier ("Springfield, IL", "Paris, France") — or use the country input and read admin1 on the results to disambiguate. A one- or two-character native-script name ("서울", "大阪", "東京") is matched only against an index entry of exactly that length, so retry with the full administrative name ("서울특별시", "大阪市", "東京都") or the romanized name ("Seoul", "Osaka", "Tokyo") — setting language alone will not resolve it. Landmark and physical-feature coverage varies (e.g. "Mount Rainier" resolves, while "Sahara Desert" and "Banzai Pipeline" do not), so if a landmark misses, search the nearest town or city instead. Otherwise check the spelling.',
+        'If a space-separated or partial qualifier was folded into name ("Baoding Hebei", "Springfield, Illin"), drop it to search the bare place name ("Baoding") or use one exact comma qualifier ("Springfield, IL", "Paris, France") — or use the country input and read admin1 on the results to disambiguate. A one- or two-character native-script name ("서울", "大阪", "東京") is matched only against an index entry of exactly that length, so retry with the full administrative name ("서울특별시", "大阪市", or "東京都" with language "ja") or the romanized name ("Seoul", "Osaka", "Tokyo") — setting language alone will not resolve it. Landmark and physical-feature coverage varies (e.g. "Mount Rainier" resolves, while "Sahara Desert" and "Banzai Pipeline" do not), so if a landmark misses, search the nearest town or city instead. Spell out an abbreviation inside the place name ("Mount", not "Mt"; "Fort", not "Ft"). Postal-code coverage is partial, so if a postal code misses, search the town name instead. Otherwise check the spelling.',
+      retryable: false,
+    },
+    {
+      reason: 'blank_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The text before the first comma in name has no letter or number: name is blank, starts with a comma, or holds only punctuation or symbols.',
+      recovery:
+        'Start name with the place name or postal code, written with at least one letter or number ("Paris", "98101"), and put any qualifier after a comma ("Paris, France").',
       retryable: false,
     },
     {
@@ -210,7 +323,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       .min(1)
       .max(100)
       .describe(
-        'Place name to search — a bare city, region, or landmark ("Seattle", "Mount Rainier"), or a name followed by one exact comma qualifier: a country name, two-letter country code, first-level administrative area, or its abbreviation ("Paris, France", "Springfield, IL"). Only text between the first and second comma is used; text after a second comma is ignored and reported in notice. Avoid space-separated suffixes ("Baoding", not "Baoding Hebei") or partial qualifiers ("Springfield, Illin"). An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel); use the country input for unambiguous country filtering. Landmark coverage varies. A one- or two-character native-script name ("서울", "大阪") needs the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka") — see the language field. Weather tools require coordinates — use the lat/lon from this result.',
+        'Place name or postal code to search — a bare city, region, or landmark ("Seattle", "Mount Rainier"), a postal code ("98101"), or a name followed by one exact comma qualifier: a country name, two-letter country code, first-level administrative area, or its abbreviation ("Paris, France", "Springfield, IL"). Only text between the first and second comma is used; text after a second comma is ignored and reported in notice. Avoid space-separated suffixes ("Baoding", not "Baoding Hebei") or partial qualifiers ("Springfield, Illin"). An abbreviation that is also a country code reads as the administrative area ("IL" is Illinois, not Israel); use the country input for unambiguous country filtering. Landmark coverage varies. Postal-code coverage is partial and varies by country, whatever the code’s format; set country with a postal code, because one code can exist in several countries. A one- or two-character native-script name ("서울", "大阪") needs the full administrative name ("서울특별시", "大阪市") or the romanized name ("Seoul", "Osaka") — see the language field. Weather tools require coordinates — use the lat/lon from this result.',
       ),
     country: z
       .string()
@@ -315,7 +428,7 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: when count was above the geocoder’s maximum of 100, the requested and the applied count; when language could not be normalized to a two- or three-letter primary subtag, the raw value and that results are in English; when non-blank text followed a second comma in name, the ignored text; and when the top match’s population is null or under 100,000 — the shape a historic or colonial exonym returns, where the upstream index answers with an unrelated small feature and never surfaces the modern city — the returned place, country, and feature_code, with a request to verify the coordinates or retry with the place’s current official name. Never changes results.',
+        'Everything this response needs to say beyond the data, composed into one advisory: when count was above the geocoder’s maximum of 100, the requested and the applied count; when language could not be normalized to a two- or three-letter primary subtag, the raw value and that results are in English; when non-blank text followed a second comma in name, the ignored text; when name matched a result by postal code, that code and place, whether the code is only longer than name, how many later results match when the top one does not, and, with country not set, a request to check the country; and when the top match was not found by postal code and its population is null or under 100,000 — the shape a historic or colonial exonym returns, where the upstream index answers with an unrelated small feature and never surfaces the modern city — the returned place, country, and feature_code, with a request to verify the coordinates or retry with the place’s current official name. Never changes results.',
       ),
     effective_language: z
       .string()
@@ -339,7 +452,16 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       allowScriptRetry,
       notice: languageNotice,
     } = normalizeLanguage(input.language);
-    const droppedQualifier = extraQualifier(input.name);
+    // Everything below reads the cleaned name; input.name is only quoted back, or sent as typed.
+    const name = collapseSeparators(input.name);
+    const searched = searchedText(name);
+    if (!/[\p{L}\p{N}]/u.test(searched)) {
+      throw ctx.fail(
+        'blank_name',
+        `name "${input.name}" holds no place to search for: the text before any comma needs at least one letter or number.`,
+      );
+    }
+    const droppedQualifier = extraQualifier(name);
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
 
@@ -360,29 +482,46 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       );
     }
 
-    const response = await service.getGeocode(input.name, count, language, country, ctx);
-    let results = normalizeResults(response.results);
+    const geocode = async (query: string, queryLanguage: string) =>
+      (await service.getGeocode(query, count, queryLanguage, country, ctx)).results ?? [];
+
+    /*
+     * A few index entries hold a doubled space of their own ("Rangli  Rangliot"), so a
+     * name that cleaning changed inside is tried once as typed. One changed only at its
+     * ends still contains the cleaned name, and is not sent again. Names are indexed by
+     * language, so this holds for each language searched ("Пацова  Слобода" is in "ru").
+     */
+    const search = async (queryLanguage: string) => {
+      const found = await geocode(name, queryLanguage);
+      if (found.length > 0 || input.name.includes(name)) return found;
+      ctx.log.info('Retrying geocode with the name as typed', {
+        name: input.name,
+        language: queryLanguage,
+      });
+      return await geocode(input.name, queryLanguage);
+    };
+    let places = await search(language);
 
     // Native-script fallback: the "en" index has no entry for e.g. "上海", so an
     // empty first pass under a clean "en" selection retries once with a language
     // inferred from the query's script.
-    if (results.length === 0 && allowScriptRetry) {
-      const inferred = inferLanguageFromScript(input.name);
+    if (places.length === 0 && allowScriptRetry) {
+      const inferred = inferLanguageFromScript(name);
       if (inferred) {
         ctx.log.info('Retrying geocode with script-inferred language', {
           name: input.name,
           language: inferred,
         });
-        const retry = await service.getGeocode(input.name, count, inferred, country, ctx);
-        results = normalizeResults(retry.results);
+        places = await search(inferred);
         // Names in the results are now localized in `inferred`, not the requested "en".
-        if (results.length > 0) ctx.enrich({ effective_language: inferred });
+        if (places.length > 0) ctx.enrich({ effective_language: inferred });
       }
     }
 
-    if (results.length === 0) {
+    if (places.length === 0) {
       throw ctx.fail('no_results', `No places found matching "${input.name}".`);
     }
+    const results = normalizeResults(places);
 
     notice.add(languageNotice);
     if (droppedQualifier !== undefined) {
@@ -391,14 +530,18 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
       );
     }
 
+    const postalCodes = describePostalCodeMatches(places, searched, country !== undefined);
+    notice.add(postalCodes?.notice);
+
     /*
      * Confidence advisory on the top match — see CONFIDENT_MATCH_POPULATION. Raised
      * after the no_results throw so there is always a result to name; an empty set is
-     * the error path's business, not this one's. Advisory only: results and count are
-     * returned exactly as upstream ranked them.
+     * the error path's business, not this one's. A top match found by its postal code is
+     * no exonym, however small the place. Advisory only: results and count are returned
+     * exactly as upstream ranked them.
      */
     const top = results[0];
-    if (top && (top.population ?? 0) < CONFIDENT_MATCH_POPULATION) {
+    if (top && !postalCodes?.onTop && (top.population ?? 0) < CONFIDENT_MATCH_POPULATION) {
       const where = top.country ? `${top.country}, ` : '';
       const size =
         top.population == null
