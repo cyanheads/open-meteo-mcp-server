@@ -9,7 +9,7 @@ metadata:
 
 ## Scope
 
-Modeled, gridded data from Open-Meteo, keyless: deterministic and ensemble forecasts, weekly and monthly outlooks, the reanalysis archive, marine waves, CAMS air quality, GloFAS river discharge, CMIP6 climate projections, terrain elevation, and a geocoder (populated places, countries, some landmarks, and postal codes in some countries). Not here: official watches and warnings, station observations, and weather for a particular day past the ensemble's 35-day ceiling. Past that ceiling there are only monthly departures from normal, up to the sixth month after this one; never substitute a climate projection for them.
+Modeled, gridded data from Open-Meteo, keyless: deterministic and ensemble forecasts, weekly and monthly outlooks, the reanalysis archive, marine waves, CAMS air quality, GloFAS river discharge, CMIP6 climate projections, terrain elevation, and a geocoder (populated places, countries, some landmarks, and postal codes in some countries). Not here: official watches and warnings, station observations, and weather for a particular day past the ensemble's 35-day ceiling. Past that ceiling there are only departures from normal: weekly ones to the fifth or sixth week after this one, and monthly ones to the sixth month after this one. Never substitute a climate projection for them.
 
 | The question | Tool | Not |
 |:--|:--|:--|
