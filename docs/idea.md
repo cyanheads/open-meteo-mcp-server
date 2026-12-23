@@ -26,7 +26,7 @@ Travel/logistics planning, agriculture, climate and trend analysis, outdoor-acti
 
 - Get current conditions and a multi-day forecast for a place (by name or coordinates)
 - Pull historical weather for a date range ("was last July unusually hot in Seville?")
-- Resolve a place name to coordinates, elevation, and timezone
+- Resolve a place name or postal code to coordinates, elevation, and timezone
 - Get marine/wave conditions for a coastal or ocean point
 - Compare weather variables across locations or time windows
 - Look up terrain elevation for a coordinate
@@ -41,7 +41,7 @@ Multiple Open-Meteo endpoints under one provider, no key. Each weather call take
 | Historical (archive) | `archive-api.open-meteo.com/v1/archive` | Reanalysis 1940→present, hourly/daily. Best Match (IFS HRES + ERA5 + ERA5-Land) by default, `models` pins one source; the ERA5 family lags about a week, IFS HRES does not |
 | Marine | `marine-api.open-meteo.com/v1/marine` | Wave height/period/direction, swell, sea-surface temp |
 | Air Quality | `air-quality-api.open-meteo.com/v1/air-quality` | Modeled PM2.5/PM10/O3/NO2/SO2/CO, dust, pollen, AQI (CAMS) |
-| Geocoding | `geocoding-api.open-meteo.com/v1/search` | Place name → coordinates, country, admin, elevation, timezone, population |
+| Geocoding | `geocoding-api.open-meteo.com/v1/search` | Place name or postal code → coordinates, country, admin, elevation, timezone, population |
 | Elevation | `api.open-meteo.com/v1/elevation` | Terrain elevation (Copernicus DEM) for coordinates |
 
 Variables are selected explicitly (`temperature_2m`, `precipitation`, `wind_speed_10m`, `relative_humidity_2m`, `cloud_cover`, `uv_index`, …). Units configurable (metric/imperial). Responses are **columnar** (parallel `time[]` + `value[]` arrays) and must be reshaped into per-timestamp records for the LLM.
@@ -50,7 +50,7 @@ Variables are selected explicitly (`temperature_2m`, `precipitation`, `wind_spee
 
 | Tool | Behavior |
 |:---|:---|
-| `openmeteo_search_locations` | Resolve a place name to ranked coordinate matches: name, country, admin1/2, lat, lon, elevation, timezone, population, feature code. Required first step for name-based queries — weather tools take coordinates. Disambiguates duplicate names by country/population. |
+| `openmeteo_search_locations` | Resolve a place name or postal code to ranked coordinate matches: name, country, admin1/2, lat, lon, elevation, timezone, population, feature code. Required first step for name-based queries — weather tools take coordinates. Disambiguates duplicate names by country/population. |
 | `openmeteo_forecast` | Forecast for coordinates. Hourly and/or daily variables; horizon ≤16 days; optional `past_days`. `timezone=auto` default. Returns reshaped per-timestamp records + units. Temp, precip, wind, humidity, cloud, UV, pressure, more. |
 | `openmeteo_historical` | Historical weather from the reanalysis archive (1940→present) — Best Match (IFS HRES + ERA5 + ERA5-Land) by default, with `models` to pin one source; the ERA5 family lags about a week, IFS HRES does not. Coordinates, date range, hourly/daily variables — same vocabulary as forecast, so past vs. forecast compare on one schema. Large ranges spill to DataCanvas. |
 | `openmeteo_marine` | Marine forecast for a coastal/ocean coordinate: wave height/period/direction, wind-wave and swell components, sea-surface temp. Same reshaped time-series shape. |

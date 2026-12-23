@@ -243,10 +243,18 @@ src/
   services/
     open-meteo/
       coverage-gap.ts                   # Coverage-gap recovery per endpoint and, on marine, per the models sent, shared by the service message and the tools' coverage_gap contract; also supplies the marine wording for all-null notices
-      open-meteo-service.ts             # HTTP client: forecast, archive, marine, air quality, geocoding, elevation, ensemble, flood, climate
+      open-meteo-service.ts             # HTTP client: forecast, archive, marine, air quality, geocoding, elevation, ensemble, flood, climate, seasonal
       types.ts                          # API response types
     canvas-accessor.ts                  # DataCanvas accessor for the spill-capable tools (forecast / historical / marine / air quality / ensemble / flood / climate)
   mcp-server/
+    tools/
+      astronomical-columns.ts           # Daily and hourly variables computed from the date and coordinate, which are no sign of model data
+      date-runs.ts                      # Writes a list of dates as ranges for a notice
+      discontinued-models.ts            # Decides which nulls a discontinued model explains, and words the notice sentence
+      model-columns.ts                  # Which requested model and variable a model-suffixed column belongs to
+      moon-events.ts                    # Names the daily rows with no moonrise or moonset, which are not missing data
+      polar-days.ts                     # Finds the dates whose sunrise / sunset are day boundaries, not events
+      seasonal-outlook.ts               # openmeteo_get_seasonal rules: refused names, land check on sea surface temperature, rows kept, notice sentences
     tools/definitions/
       search-locations.tool.ts          # openmeteo_search_locations
       get-forecast.tool.ts              # openmeteo_get_forecast (DataCanvas spillover)
@@ -257,6 +265,7 @@ src/
       get-ensemble.tool.ts              # openmeteo_get_ensemble (DataCanvas spillover)
       get-flood.tool.ts                 # openmeteo_get_flood (DataCanvas spillover)
       get-climate.tool.ts               # openmeteo_get_climate (DataCanvas spillover)
+      get-seasonal.tool.ts              # openmeteo_get_seasonal
       dataframe-describe.tool.ts        # openmeteo_dataframe_describe
       dataframe-query.tool.ts           # openmeteo_dataframe_query
       dataframe-drop.tool.ts            # openmeteo_dataframe_drop (opt-in: OPENMETEO_DATAFRAME_DROP_ENABLED; disabledTool() otherwise)
