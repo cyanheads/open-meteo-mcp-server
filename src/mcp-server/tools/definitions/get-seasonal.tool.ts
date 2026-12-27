@@ -15,7 +15,10 @@ import { formatRecord, formatUnits } from '../reshape-utils.js';
 import { composeNotice, renderNotice } from '../response-notice.js';
 import { describeMislabeled, monthlyRequest, readOutlook } from '../seasonal-outlook.js';
 import {
+  API_KEY_REJECTED_ERROR,
   frameInvalidVariableMessage,
+  PLAN_QUOTA_EXHAUSTED_ERROR,
+  PLAN_REQUIRED_ERROR,
   RATE_LIMITED_ERROR,
   REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
@@ -70,6 +73,9 @@ export const openmeteoGetSeasonalTool = tool('openmeteo_get_seasonal', {
         'Wait a minute, then call again. If the request names many variables, send fewer in each list so it can finish in time.',
     },
     UPSTREAM_REJECTED_ERROR,
+    API_KEY_REJECTED_ERROR,
+    PLAN_REQUIRED_ERROR,
+    PLAN_QUOTA_EXHAUSTED_ERROR,
     {
       ...REQUEST_TOO_LONG_ERROR,
       recovery:

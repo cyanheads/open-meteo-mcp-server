@@ -779,7 +779,7 @@ describe('openmeteoGetMarineTool', () => {
       canvas_id: 'existCv001',
     });
     await openmeteoGetMarineTool.handler(input, ctx);
-    expect(acquire).toHaveBeenCalledWith('existCv001', ctx);
+    expect(acquire).toHaveBeenCalledWith('existCv001', ctx, { signal: ctx.signal });
   });
 
   it('stages on its own budget decision rather than re-asking spillover (#41)', async () => {

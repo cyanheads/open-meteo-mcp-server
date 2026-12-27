@@ -199,22 +199,18 @@ export function exceedsInlineBudget(records: readonly TimeRecord[], budget: numb
 /**
  * Derive the canvas column schema for a spill from the complete staged record set.
  *
- * Handed to `spillover()` so it never falls back to inferring from its own preview
- * buffer, which samples only `previewChars` worth of leading rows. That window is the
- * root of two defects: a long leading run of all-null rows (the placeholder rows an
- * ensemble `past_days` response opens with, which the models don't hindcast) leaves
- * every column with no non-null evidence and types them all VARCHAR; and because
- * hourly records are concatenated ahead of daily ones, a large hourly pull exhausts
- * the window before a daily row is ever sampled, so daily-only columns never enter
- * the schema — and a column absent from the schema is never created on the table.
+ * Handed to `spillover()` because, left to infer, it takes the table's columns from its
+ * preview buffer and the first row past it. Hourly records are concatenated ahead of
+ * daily ones, so no daily row is among those, and a column missing from them is left out
+ * of the table: every daily-only column would be lost.
  *
- * Typing from every observed value — rather than the first non-null one, or an
- * assumption that weather columns are numeric — is what keeps this correct.
- * `precipitation` arrives as `[0, 0.5, 0]`: its leading `0` alone would type the
- * column integer, and the appender coerces to BIGINT through `Math.trunc`, silently
- * flattening every fractional reading to zero. Sun and moon events are ISO 8601
- * strings, not numbers. Unioning the observed types per column widens mixed
- * integer/double to DOUBLE and leaves genuine strings VARCHAR.
+ * A declared column refuses a value its type has no reading for, so the types come from
+ * every value being staged rather than from the first ones, or from an assumption that
+ * weather columns are numeric. `precipitation` arrives as `[0, 0.5, 0]`: its leading `0`
+ * alone would type the column BIGINT, and the `0.5` would fail the spill. A column can
+ * open on hundreds of nulls (the placeholder rows an ensemble `past_days` response leads
+ * with), and sun and moon events are ISO 8601 strings, not numbers. Over the whole set,
+ * mixed integer/double widens to DOUBLE and genuine strings stay VARCHAR.
  *
  * Rows may be ragged: the appender walks the schema's columns and treats a key
  * missing from a row exactly like an explicit null, so one union schema covers
@@ -489,7 +485,7 @@ async function replaceLostCanvas(
   ctx: Context,
 ): Promise<CanvasInstance> {
   try {
-    return await canvas.acquire(undefined, ctx);
+    return await canvas.acquire(undefined, ctx, { signal: ctx.signal });
   } catch (err) {
     if (!isCanvasCapacityExhausted(err)) throw err;
     throw rateLimited(
@@ -497,7 +493,7 @@ async function replaceLostCanvas(
       {
         ...err.data,
         recovery: {
-          hint: 'Pass a canvas_id that is still live, narrow the request until its rows fit inline, or retry once idle canvases have expired.',
+          hint: 'Pass a canvas_id that is still live, narrow the request until its rows fit inline, or retry later: an HTTP server without authentication reclaims a canvas once it has been idle for 10 minutes, and any other server frees one only when it expires.',
         },
       },
       { cause: err },
@@ -520,7 +516,7 @@ export async function stageOnCanvas(
   const { canvas, canvasId, ctx, notice, records } = options;
   let instance: CanvasInstance;
   try {
-    instance = await canvas.acquire(canvasId, ctx);
+    instance = await canvas.acquire(canvasId, ctx, { signal: ctx.signal });
   } catch (err) {
     if (canvasId === undefined || !isCanvasNotFound(err)) throw err;
     instance = await replaceLostCanvas(canvas, canvasId, ctx);

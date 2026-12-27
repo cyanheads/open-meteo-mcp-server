@@ -534,7 +534,9 @@ describe('inline preview budget per branch (#95)', () => {
         expect(payload.record_count).toBe(stagedTotal(toolCase, UNDER));
         if (toolCase.hourly) expect(payload.hourly).toHaveLength(UNDER.hourly);
         if (toolCase.daily) expect(payload.daily).toHaveLength(UNDER.daily);
-        expect(canvas!.acquire).toHaveBeenCalledWith(undefined, expect.anything());
+        expect(canvas!.acquire).toHaveBeenCalledWith(undefined, expect.anything(), {
+          signal: expect.any(AbortSignal),
+        });
         expect(mockSpillover).toHaveBeenCalledTimes(1);
         expect(payload.notice).toContain('Staged');
         expect(payload.notice).toContain('canvas canvas-preview');
@@ -557,7 +559,9 @@ describe('inline preview budget per branch (#95)', () => {
         expect(payload.truncated).toBe(false);
         expect(payload.canvas_id).toBe('existCv001');
         expect(payload.table_name).toBe('spilled_preview');
-        expect(acquire).toHaveBeenCalledWith('existCv001', expect.anything());
+        expect(acquire).toHaveBeenCalledWith('existCv001', expect.anything(), {
+          signal: expect.any(AbortSignal),
+        });
         expect(mockSpillover).toHaveBeenCalledTimes(1);
         expect(payload.notice).toContain('canvas existCv001');
         expect(text).toContain('`existCv001`');
@@ -691,6 +695,8 @@ describe('inline preview budget per branch (#95)', () => {
         const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
         expect(text).toContain('Canvas "fakeCanv01" was not found or has expired');
         expect(text).toContain('narrow the request');
+        // stdio has no authentication either, and never reclaims.
+        expect(text).toContain('an HTTP server without authentication reclaims a canvas');
 
         const unnamed = await call(UNDER, { stage: true });
         expect(JSON.stringify(unnamed)).not.toContain('was not found or has expired');

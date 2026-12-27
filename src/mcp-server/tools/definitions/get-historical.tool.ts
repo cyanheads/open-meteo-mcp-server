@@ -51,11 +51,14 @@ import {
   resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
+  API_KEY_REJECTED_ERROR,
   coverageGapContract,
   frameInvalidVariableMessage,
   frameRequestTooLargeMessage,
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
+  PLAN_QUOTA_EXHAUSTED_ERROR,
+  PLAN_REQUIRED_ERROR,
   RATE_LIMITED_ERROR,
   REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
@@ -163,6 +166,9 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    API_KEY_REJECTED_ERROR,
+    PLAN_REQUIRED_ERROR,
+    PLAN_QUOTA_EXHAUSTED_ERROR,
     REQUEST_TOO_LONG_ERROR,
   ],
 

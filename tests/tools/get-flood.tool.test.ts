@@ -726,7 +726,7 @@ describe('openmeteoGetFloodTool', () => {
       canvas_id: 'existCv001',
     });
     await openmeteoGetFloodTool.handler(input, ctx);
-    expect(acquire).toHaveBeenCalledWith('existCv001', ctx);
+    expect(acquire).toHaveBeenCalledWith('existCv001', ctx, { signal: ctx.signal });
   });
 
   it('types discharge columns from every staged row, not a leading window', async () => {
@@ -1257,6 +1257,8 @@ describe('openmeteoGetFloodTool river-selection wording (#43)', () => {
       'upstream_unavailable',
       'upstream_timeout',
       'upstream_rejected',
+      'api_key_rejected',
+      'plan_quota_exhausted',
       'request_too_long',
     ]);
   });

@@ -2,7 +2,8 @@
  * @fileoverview Wire-level contract for the Open-Meteo failures other than HTTP 429: a
  * coordinate the requested dataset does not cover (`coverage_gap`), a 4xx that is not an
  * input rejection (`upstream_rejected`), an over-long request (`request_too_long`), an
- * enveloped 400 on geocoding or elevation (`input_rejected`), a value the request URL
+ * enveloped 400 on geocoding or elevation (`input_rejected`), a refused API key or plan
+ * (`api_key_rejected`, `plan_required`, `plan_quota_exhausted`), a value the request URL
  * cannot carry, and a retry ladder that runs out on an outage (`upstream_unavailable`) or
  * on the per-attempt timeout (`upstream_timeout`). Runs each tool through
  * `runToolContract` over the real service with only `fetch` stubbed, so the service's
@@ -12,11 +13,20 @@
  */
 
 import type { ErrorContract } from '@cyanheads/mcp-ts-core/errors';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as definitions from '@/mcp-server/tools/definitions/index.js';
-import { initOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
+import { isInvalidTimezoneReason } from '@/mcp-server/tools/timezone-input.js';
+import {
+  frameInvalidVariableMessage,
+  isDateOutOfRangeReason,
+  isRequestTooLargeReason,
+} from '@/mcp-server/tools/upstream-error.js';
+import {
+  getOpenMeteoService,
+  initOpenMeteoService,
+} from '@/services/open-meteo/open-meteo-service.js';
 import { firstText } from '../helpers/content.js';
 import { URL_MARKERS } from '../helpers/marker-config.js';
 import { UPSTREAM_CALLS } from '../helpers/upstream-calls.js';
@@ -541,6 +551,245 @@ describe('upstream failure contracts (#77)', () => {
       expect(error.data?.reason).toBe('input_rejected');
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+  });
+
+  describe('a refused API key or plan (#146)', () => {
+    const d = definitions;
+    /** Every upstream-calling tool but the one whose host checks no key. */
+    const KEY_CHECKED = UPSTREAM_CALLS.filter(
+      ({ tool }) => tool !== d.openmeteoSearchLocationsTool,
+    );
+    /** The tools that read an API the Standard plan leaves out, the forecast by its input. */
+    const PLAN_CHECKED: { tool: AnyDefinition; input: AnyInput }[] = KEY_CHECKED.flatMap(
+      ({ tool, input }): { tool: AnyDefinition; input: AnyInput }[] => {
+        switch (tool) {
+          case d.openmeteoGetHistoricalTool:
+          case d.openmeteoGetClimateTool:
+          case d.openmeteoGetEnsembleTool:
+          case d.openmeteoGetSeasonalTool:
+            return [{ tool: tool as AnyDefinition, input: input as AnyInput }];
+          case d.openmeteoGetForecastTool:
+            return [
+              {
+                tool: tool as AnyDefinition,
+                input: { ...input, hourly_variables: ['temperature_2m_previous_day1'] } as AnyInput,
+              },
+            ];
+          default:
+            return [];
+        }
+      },
+    );
+
+    const INVALID_KEY = 'The supplied API key is invalid.';
+    const envelope = (reason: string) => JSON.stringify({ error: true, reason });
+    const answer = (status: number, reason: string) =>
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(new Response(envelope(reason), { status })),
+      );
+
+    it.each([
+      ['api_key_rejected', JsonRpcErrorCode.ConfigurationError, KEY_CHECKED],
+      ['plan_quota_exhausted', JsonRpcErrorCode.RateLimited, KEY_CHECKED],
+      ['plan_required', JsonRpcErrorCode.Forbidden, PLAN_CHECKED],
+    ] as const)(
+      '%s is declared, service-thrown and not retryable, on exactly the tools that can meet it',
+      (reason, code, calls) => {
+        const declaring = Object.values(definitions).filter((definition) =>
+          entryFor(definition as AnyDefinition, reason),
+        );
+        expect(declaring.map(({ name }) => name).sort()).toEqual(
+          calls.map(({ tool }) => tool.name).sort(),
+        );
+        for (const definition of declaring) {
+          const entry = entryFor(definition as AnyDefinition, reason);
+          expect(entry).toMatchObject({ code, thrownBy: 'service', retryable: false });
+          // The caller cannot fix a setting or a plan, so the recovery names who can.
+          expect(entry?.recovery).toMatch(/arguments (caused this|are not at fault)/);
+          expect(entry?.recovery).toContain('whoever operates this server');
+        }
+      },
+    );
+
+    /** One call answered with a refusal: the error both surfaces carry, after one request. */
+    const refusedCall = async (tool: AnyDefinition, input: AnyInput, hint: string | undefined) => {
+      const { result, error, text } = await failedCall(runToolContract(tool, input));
+      const { reason, ...data } = error.data ?? {};
+      expect(data).toEqual({ retryable: false, recovery: { hint } });
+      expect(text).toContain(error.message);
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain(`reason ${reason} · not retryable`);
+      // Never Open-Meteo's own advice, nor a handler's framing of it as a bad argument.
+      expect(text).not.toMatch(/apikey=|Upstream:|API name/);
+      for (const marker of URL_MARKERS) expect(JSON.stringify(result)).not.toContain(marker);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      return { code: error.code, message: error.message, reason };
+    };
+
+    it.each(KEY_CHECKED)(
+      '$tool.name answers an invalid key with api_key_rejected and the declared recovery',
+      async ({ tool, input }) => {
+        answer(400, INVALID_KEY);
+        const recovery = entryFor(tool as AnyDefinition, 'api_key_rejected')?.recovery;
+
+        const error = await refusedCall(tool as AnyDefinition, input as AnyInput, recovery);
+
+        expect(recovery).toContain('has to correct OPEN_METEO_API_KEY');
+        expect(error).toEqual({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message: "Open-Meteo refused the request's API key as invalid.",
+          reason: 'api_key_rejected',
+        });
+      },
+    );
+
+    it.each(KEY_CHECKED)(
+      '$tool.name answers a missing key with api_key_rejected and a recovery of its own',
+      async ({ tool, input }) => {
+        answer(401, 'API key required. Please add &apikey= to the URL.');
+
+        const error = await refusedCall(
+          tool as AnyDefinition,
+          input as AnyInput,
+          "Nothing in this call's arguments caused this, and retrying will not clear it. Report it to whoever operates this server, who has to set OPEN_METEO_API_KEY. That key is sent only to open-meteo.com hosts, so a proxy in front of Open-Meteo has to add its own.",
+        );
+
+        expect(error).toEqual({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message:
+            'Open-Meteo requires an API key for this endpoint, and the request carried none.',
+          reason: 'api_key_rejected',
+        });
+      },
+    );
+
+    it.each(KEY_CHECKED)(
+      '$tool.name answers a used-up quota with plan_quota_exhausted, not rate_limited',
+      async ({ tool, input }) => {
+        answer(403, 'Your API key is over quota.');
+        const recovery = entryFor(tool as AnyDefinition, 'plan_quota_exhausted')?.recovery;
+
+        const error = await refusedCall(tool as AnyDefinition, input as AnyInput, recovery);
+
+        expect(error).toEqual({
+          code: JsonRpcErrorCode.RateLimited,
+          message: 'The monthly quota of the Open-Meteo plan this server uses is used up.',
+          reason: 'plan_quota_exhausted',
+        });
+      },
+    );
+
+    it.each(PLAN_CHECKED)(
+      '$tool.name answers an API its plan leaves out with plan_required, naming the plan',
+      async ({ tool, input }) => {
+        answer(403, 'This API endpoint requires the API Professional or Enterprise plan');
+        const recovery = entryFor(tool, 'plan_required')?.recovery;
+
+        const error = await refusedCall(tool, input, recovery);
+
+        expect(error).toEqual({
+          code: JsonRpcErrorCode.Forbidden,
+          message:
+            'This Open-Meteo API needs the Professional or Enterprise plan, and the plan this server uses does not cover it.',
+          reason: 'plan_required',
+        });
+        if (tool.name === 'openmeteo_get_forecast') {
+          expect(recovery).toContain('temperature_2m_previous_day0');
+          expect(recovery).toContain('without them');
+          expect(recovery).toContain('the call works');
+        } else {
+          expect(recovery).not.toContain('_previous_day');
+        }
+      },
+    );
+
+    it.each(KEY_CHECKED.filter(({ tool }) => tool !== d.openmeteoGetElevationTool))(
+      '$tool.name still blames an unknown name that is the text of a refusal',
+      async (call) => {
+        const { tool, input } = call as { tool: AnyDefinition; input: AnyInput };
+        answer(
+          400,
+          `Invalid value: Cannot initialize ForecastVariable from invalid String value ${INVALID_KEY}`,
+        );
+
+        const { error } = await failedCall(runToolContract(tool, input));
+
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data?.reason).toBe('invalid_variable');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('takes a 403 with any other text as upstream_rejected', async () => {
+      answer(403, 'Blocked by policy');
+      const { tool, input } = KEY_CHECKED[0] as { tool: AnyDefinition; input: AnyInput };
+
+      const { error } = await failedCall(runToolContract(tool, input));
+
+      expect(error.data).toMatchObject({ reason: 'upstream_rejected', status: 403 });
+    });
+  });
+
+  /**
+   * A handler tells its input rejections apart by the wording of a reason. No message the
+   * service writes for a failure of another kind may match one of those patterns, or passing
+   * through one would turn an outage or a refused key into advice about the arguments.
+   */
+  it('writes no service message that a tool reads as an input rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      const reply = (status: number, body: string) => () =>
+        Promise.resolve(new Response(body, { status }));
+      const failures = [
+        reply(429, 'Too Many Requests'),
+        reply(429, '{"error":true,"reason":"Daily API request limit exceeded."}'),
+        reply(429, '{"error":true,"reason":"Too many concurrent requests"}'),
+        reply(401, '{"error":true,"reason":"API key required. Please add &apikey= to the URL."}'),
+        reply(400, '{"error":true,"reason":"The supplied API key is invalid."}'),
+        reply(
+          403,
+          '{"error":true,"reason":"This API endpoint requires the API Professional or Enterprise plan"}',
+        ),
+        reply(403, '{"error":true,"reason":"This API endpoint requires the API Enterprise plan"}'),
+        reply(403, '{"error":true,"reason":"Your API key is over quota."}'),
+        reply(302, ''),
+        reply(404, 'Not Found'),
+        reply(408, ''),
+        reply(414, ''),
+        reply(502, '<html></html>'),
+        reply(503, '{}'),
+        reply(200, 'not json'),
+        reply(200, NAN_BODY),
+        reply(400, NO_DATA_ENVELOPE),
+        timeoutRejection,
+        OUTAGES[2][1],
+      ];
+      const messages = new Set<string>();
+      for (const fail of failures) {
+        fetchMock.mockImplementation(fail);
+        const settled = getOpenMeteoService()
+          .getForecast(47.6, -122.3, { hourly: ['temperature_2m'] }, createMockContext())
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        await vi.advanceTimersByTimeAsync(10_000);
+        for (let link = await settled; link instanceof McpError; link = link.cause) {
+          messages.add(link.message);
+        }
+      }
+
+      expect(messages.size).toBeGreaterThan(failures.length);
+      for (const message of messages) {
+        expect(isInvalidTimezoneReason(message), message).toBe(false);
+        expect(isRequestTooLargeReason(message), message).toBe(false);
+        expect(isDateOutOfRangeReason(message), message).toBe(false);
+        // The framing names an offender only when the text holds upstream's unknown-name shape.
+        expect(frameInvalidVariableMessage(message)).toMatch(/^The API rejected a requested/);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe('a lone UTF-16 surrogate in a text input', () => {

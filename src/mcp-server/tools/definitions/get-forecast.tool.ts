@@ -26,6 +26,13 @@ import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { currentMultiModelMessage } from '../current-input.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { elevationInput, elevationOutput } from '../elevation-input.js';
+import {
+  describeWithheldEvapotranspiration,
+  describeWithheldPreviewStart,
+  maskEvapotranspiration,
+  withFluxForEvapotranspiration,
+  withheldSources,
+} from '../evapotranspiration.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
 import { FORECAST_MODEL_NAMES } from '../model-catalog.js';
 import { describeMoonlessRows } from '../moon-events.js';
@@ -62,11 +69,14 @@ import {
   resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
+  API_KEY_REJECTED_ERROR,
   coverageGapContract,
   frameInvalidVariableMessage,
   frameRequestTooLargeMessage,
   isDateOutOfRangeReason,
   isRequestTooLargeReason,
+  PLAN_QUOTA_EXHAUSTED_ERROR,
+  PLAN_REQUIRED_ERROR,
   RATE_LIMITED_ERROR,
   REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
@@ -225,6 +235,13 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    API_KEY_REJECTED_ERROR,
+    {
+      ...PLAN_REQUIRED_ERROR,
+      recovery:
+        'The arguments are not at fault, and retrying the same call will not clear it. Lead-suffixed variables (e.g. temperature_2m_previous_day0 through temperature_2m_previous_day7) are what need the larger plan: without them in hourly_variables and current_variables, the call works. To read them, report it to whoever operates this server, who has to move its Open-Meteo plan up to one the message names.',
+    },
+    PLAN_QUOTA_EXHAUSTED_ERROR,
     REQUEST_TOO_LONG_ERROR,
   ],
 
@@ -438,7 +455,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: when _previous_day0–_previous_day7 variables routed the call to Open-Meteo’s Previous Runs API, that each row’s timestamp is the valid time and _previous_dayN is the value predicted N days earlier, and which column holds a _previous_day0 variable; columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location and time, or lead-time limits on _previous_dayN columns); recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, to forecast horizon / Previous Runs archive start (most models January 2024) / 0–7 day lead limits for unserved _previous_dayN columns, and otherwise to the location, the window, or the selected models; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data — in place of those causes when its data ended before the window, and always for a null current value; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: when _previous_day0–_previous_day7 variables routed the call to Open-Meteo’s Previous Runs API, that each row’s timestamp is the valid time and _previous_dayN is the value predicted N days earlier, and which column holds a _previous_day0 variable; columns the endpoint returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models Open-Meteo left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; current values that are null under a real unit (no coverage at this location and time, or lead-time limits on _previous_dayN columns); recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, to forecast horizon / Previous Runs archive start (most models January 2024) / 0–7 day lead limits for unserved _previous_dayN columns, and otherwise to the location, the window, or the selected models; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data — in place of those causes when its data ended before the window, and always for a null current value; evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux (best_match’s included) with the wrong sign, with how many and what to read instead; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -572,6 +589,8 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
 
     const { daily: dailyWithSum, addedSum } = withPrecipitationSumForHours(input.daily_variables);
     const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(dailyWithSum);
+    const upstreamHourly = withFluxForEvapotranspiration(input.hourly_variables);
+    const upstreamCurrent = withFluxForEvapotranspiration(input.current_variables);
 
     const service = getOpenMeteoService();
     const response = await service.getForecast(
@@ -579,8 +598,8 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       input.longitude,
       {
         elevation: input.elevation,
-        current: input.current_variables,
-        hourly: input.hourly_variables,
+        current: upstreamCurrent.variables,
+        hourly: upstreamHourly.variables,
         daily: upstreamDaily,
         models: input.models,
         ...window,
@@ -637,12 +656,18 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
      * own before anything reads the blocks, so the notices, the inline budget, the
      * records, and the staged rows all carry the same strings. Polar dates are read off
      * upstream's own strings first, where the sun event added for that is dropped. Mask
-     * precipitation_hours against precipitation_sum right after, before inlineBudget,
-     * notices, reshaping, or staging read the daily block or its units.
+     * precipitation_hours against precipitation_sum and evapotranspiration against
+     * latent_heat_flux right after, before inlineBudget, notices, reshaping, or staging read
+     * the blocks or their units. `covered` still holds the evapotranspiration withheld for its
+     * sign, and only the coverage notice reads it.
      */
     const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
     const { data: offsetData, offsets } = applyInstantOffsets(requestedData);
-    const data = maskPrecipitationHours(offsetData, addedSum);
+    const { covered, data, withheld } = maskEvapotranspiration(
+      maskPrecipitationHours(offsetData, addedSum),
+      input.models,
+      { current: upstreamCurrent.addedFlux, hourly: upstreamHourly.addedFlux },
+    );
 
     const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
@@ -670,6 +695,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
       variables: [...(input.hourly_variables ?? []), ...(input.daily_variables ?? [])].map(
         returnedName,
       ),
+      withheld: withheldSources(withheld),
     };
     notice.add(
       describeUnservedColumns(
@@ -698,17 +724,19 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
     notice.add(
       describeNullValues(
         {
-          current: data.current,
+          current: covered.current,
           currentUnits,
-          daily: data.daily,
+          daily: covered.daily,
           dailyUnits,
-          hourly: data.hourly,
+          hourly: covered.hourly,
           hourlyUnits,
           utcOffsetSeconds: data.utc_offset_seconds,
         },
         selection,
       ),
     );
+    // The nulls that are not missing data: evapotranspiration derived with the wrong sign.
+    notice.add(describeWithheldEvapotranspiration(withheld, input.models, 'dwd_icon_seamless'));
     // A tilted variable computed on a plane upstream filled in, under a name that says otherwise.
     notice.add(tiltNotice(input, input.hourly_variables, input.current_variables));
     // Dates whose sunrise and sunset are day boundaries: the sun crosses no horizon on them.
@@ -752,7 +780,14 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
          * canvas, so the preview only has to show the columns and the leading rows.
          */
         const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, CANVAS_PREVIEW_CHARS);
-        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords, daily: dailyRecords }));
+        const withheldStart = describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly);
+        notice.add(withheldStart);
+        notice.add(
+          stagedPreviewSkipNotice({
+            hourly: withheldStart ? undefined : hourlyRecords,
+            daily: dailyRecords,
+          }),
+        );
 
         return {
           latitude: data.latitude,
@@ -789,6 +824,7 @@ export const openmeteoGetForecastTool = tool('openmeteo_get_forecast', {
        */
       notice.add(noCanvasNotice(narrowing));
       const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, rowBudget);
+      notice.add(describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly));
       return {
         latitude: data.latitude,
         longitude: data.longitude,

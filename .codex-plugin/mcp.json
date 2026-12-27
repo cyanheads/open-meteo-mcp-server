@@ -4,6 +4,7 @@
     "args": ["-y", "@cyanheads/open-meteo-mcp-server"],
     "env": {
       "MCP_TRANSPORT_TYPE": "stdio"
-    }
+    },
+    "env_vars": ["OPEN_METEO_API_KEY"]
   }
 }

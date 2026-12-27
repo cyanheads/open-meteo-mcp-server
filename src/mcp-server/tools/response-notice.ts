@@ -34,7 +34,8 @@
  * {@link describeNullValues} runs the whole analysis for a tool that takes `models`, and
  * puts the nulls of a model Open-Meteo has discontinued on that (`discontinued-models.ts`).
  * A null `moonrise` or `moonset` is no gap at all and never enters it: `moon-events.ts` says
- * what those mean.
+ * what those mean. Nor does an `evapotranspiration` value withheld for its sign, which
+ * `evapotranspiration.ts` counts and explains.
  *
  * {@link describeInstantOffsets} says what offset-suffixed timestamps cannot: which daily
  * aggregates upstream bounded at the request-time offset rather than local midnight, or
@@ -139,7 +140,16 @@ export type CoverageCadence = 'daily' | 'hourly';
  *     model set is closed, so there is no other model to try either.
  */
 export type GapAttribution =
-  | { readonly kind: 'model'; readonly model: string; readonly servedBy: readonly string[] }
+  | {
+      readonly kind: 'model';
+      readonly model: string;
+      readonly servedBy: readonly string[];
+      /**
+       * Set where the response withholds the values of some of `servedBy` as wrong: the rest,
+       * which are the only ones to read the variable from.
+       */
+      readonly readFrom?: readonly string[];
+    }
   | {
       readonly kind: 'undetermined';
       readonly models: readonly string[];
@@ -289,7 +299,7 @@ export function findCoverageGaps(
     const endedPart = !ended || carried ? '' : ended.onlyCause ? 'only cause' : 'beside a cause';
     const key =
       owner?.kind === 'model'
-        ? `${shape}|${owner.model}|${owner.servedBy.join(',')}`
+        ? `${shape}|${owner.model}|${owner.servedBy.join(',')}|${owner.readFrom ? `read ${owner.readFrom.join(',')}` : ''}`
         : `${shape}|${previousRunLead ? 'lead' : ''}|${endedPart}`;
 
     const wording = carried ? undefined : selection?.allNullWording;
@@ -408,7 +418,8 @@ function coverageSpan(
  * requested model.
  *
  * `servedBy` is where the caller is told to read the variable, so a discontinued model whose
- * values stop inside the window is left out of it while any other model has some.
+ * values stop inside the window is left out of it while any other model has some. `readFrom`
+ * narrows it further where the response withholds a serving model's values as wrong.
  */
 function attributor(
   spans: readonly CoverageSpan[],
@@ -432,8 +443,16 @@ function attributor(
     if (!source) return { kind: 'undetermined', models: requested };
     const servers = served.get(source.variable) ?? stopped.get(source.variable);
     const servedBy = requested.filter((model) => servers?.has(model));
+    const withheld = selection.withheld?.get(source.variable);
     return servedBy.length > 0
-      ? { kind: 'model', model: source.model, servedBy }
+      ? {
+          kind: 'model',
+          model: source.model,
+          servedBy,
+          ...(servedBy.some((model) => withheld?.has(model)) && {
+            readFrom: servedBy.filter((model) => !withheld?.has(model)),
+          }),
+        }
       : { kind: 'undetermined', models: [source.model] };
   };
 }
@@ -566,9 +585,10 @@ function allNullSentence(gap: CoverageGap): string {
   const [them, variables] = gap.variables.length === 1 ? ['it', 'variable'] : ['them', 'variables'];
   switch (attribution.kind) {
     case 'model': {
-      const { model, servedBy } = attribution;
-      const from = servedBy.length === 1 ? servedBy[0] : `one of ${nameList(servedBy)}`;
-      return `${model} returned no ${cadence} data for ${columns} — all ${totalRows} values are null, while ${nameList(servedBy)} returned values for the same ${variables}. Read ${them} from ${from}.`;
+      const { model, servedBy, readFrom = servedBy } = attribution;
+      const from = readFrom.length === 1 ? readFrom[0] : `one of ${nameList(readFrom)}`;
+      const remedy = readFrom.length > 0 ? ` Read ${them} from ${from}.` : '';
+      return `${model} returned no ${cadence} data for ${columns} — all ${totalRows} values are null, while ${nameList(servedBy)} returned values for the same ${variables}.${remedy}`;
     }
     case 'undetermined': {
       const { defaultRequested, everyModelRequested, models } = attribution;
@@ -616,6 +636,9 @@ export interface NullValueBlocks extends DatedBlocks {
  * other sentence blames the location, the window, or the lead time for them. That covers
  * every null `current` value, since `current` is answered by one model and is always later
  * than the last data. Everywhere else the model is a fact beside the gap's own sentence.
+ *
+ * Every null in `blocks` is read as missing data, so pass them before a value is withheld for
+ * any other reason (`maskEvapotranspiration`'s `covered`).
  */
 export function describeNullValues(
   blocks: NullValueBlocks,
@@ -855,6 +878,11 @@ export interface ModelSelection extends RequestedColumns {
    * columns already carry the name, and ensemble on a call for one model.
    */
   readonly unattributed?: true;
+  /**
+   * By variable, the requested models whose values for it the response withholds as wrong
+   * (`withheldSources` in `evapotranspiration.ts`): none is offered as the place to read it.
+   */
+  readonly withheld?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 /**

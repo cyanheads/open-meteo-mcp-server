@@ -10,9 +10,10 @@
  * daily-boundary and unresolvable-zone sentences of offset-suffixed timestamps reach it
  * through each tool that renders them; and the six tools that serve sunrise and sunset name
  * the polar dates, asking upstream for both from one request and returning only what the
- * caller asked for. The full value tables live in `response-notice.test.ts`,
- * `instant-offsets.test.ts`, and `polar-days.test.ts`; this file proves one case per side of
- * each branch, per tool.
+ * caller asked for; and forecast and ensemble explain an `evapotranspiration` value withheld
+ * for its sign without blaming coverage. The full value tables live in
+ * `response-notice.test.ts`, `instant-offsets.test.ts`, `polar-days.test.ts`, and
+ * `evapotranspiration.test.ts`; this file proves one case per side of each branch, per tool.
  * @module tests/tools/notice-wiring.test
  */
 
@@ -1137,6 +1138,106 @@ describe('forecast rows, precipitation_hours masking, and isolated nulls (#113, 
       'Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).',
     );
     expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+});
+
+// --- evapotranspiration withheld for its sign (#143) --------------------------
+
+describe('evapotranspiration withheld for its sign (#143)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** A column in which every value is evaporation upstream clamped to 0. */
+  const ALL_FALSE = {
+    ...ENVELOPE,
+    hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+    hourly: {
+      time: hours(3, '2026-12-28T16:00'),
+      evapotranspiration: [0, 0, 0],
+      latent_heat_flux: [48.6, 83.3, 97.2],
+    },
+  };
+
+  it.each([
+    {
+      name: 'openmeteo_get_forecast',
+      run: () => {
+        service.getForecast.mockResolvedValue({
+          ...ALL_FALSE,
+          current_units: {
+            time: 'iso8601',
+            interval: 'seconds',
+            evapotranspiration: 'mm',
+            latent_heat_flux: 'W/m²',
+          },
+          current: {
+            time: '2026-12-28T17:15',
+            interval: 900,
+            evapotranspiration: 0,
+            latent_heat_flux: 83.3,
+          },
+        });
+        return runToolContract(openmeteoGetForecastTool, {
+          ...POINT,
+          timezone: 'GMT',
+          models: ['ncep_gfs_seamless'],
+          hourly_variables: ['evapotranspiration'],
+          current_variables: ['evapotranspiration'],
+        });
+      },
+      opens: '3 of 3 hourly evapotranspiration values and the current one are withheld as null: ',
+      offersIcon: true,
+    },
+    {
+      name: 'openmeteo_get_ensemble',
+      run: () => {
+        service.getEnsemble.mockResolvedValue(ALL_FALSE);
+        return runToolContract(openmeteoGetEnsembleTool, {
+          ...POINT,
+          timezone: 'GMT',
+          models: ['ncep_gefs025'],
+          hourly_variables: ['evapotranspiration'],
+        });
+      },
+      opens: '3 of 3 hourly evapotranspiration values are withheld as null: ',
+      offersIcon: false,
+    },
+  ])(
+    '$name: puts a wholly withheld column on its sign alone, and offers only what it serves',
+    async ({ run, opens, offersIcon }) => {
+      const result = await run();
+      const notice = noticeOf(result);
+      expect(notice.slice(0, opens.length)).toBe(opens);
+      expect(notice).not.toMatch(/coverage|No hourly data|No current value/);
+      expect(notice.includes('dwd_icon_seamless')).toBe(offersIcon);
+      expect(notice).toContain('et0_fao_evapotranspiration');
+      expect(renderedText(trailerOf(result))).toBe(notice);
+    },
+  );
+
+  it('openmeteo_get_historical: asks for no flux, which the archive does not serve either', async () => {
+    service.getHistorical.mockResolvedValue({
+      ...ENVELOPE,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'undefined' },
+      hourly: { time: hours(2, '2026-12-01T00:00'), evapotranspiration: [null, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...POINT,
+      timezone: 'GMT',
+      start_date: '2026-12-01',
+      end_date: '2026-12-01',
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    const [, , params] = service.getHistorical.mock.calls[0] as [
+      number,
+      number,
+      { hourly?: string[] },
+    ];
+    expect(params.hourly).toEqual(['evapotranspiration']);
+    expect(noticeOf(result)).toContain('evapotranspiration returned no data');
   });
 });
 

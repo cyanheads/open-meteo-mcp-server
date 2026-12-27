@@ -17,6 +17,13 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { elevationInput, elevationOutput } from '../elevation-input.js';
+import {
+  describeWithheldEvapotranspiration,
+  describeWithheldPreviewStart,
+  maskEvapotranspiration,
+  withFluxForEvapotranspiration,
+  withheldSources,
+} from '../evapotranspiration.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
 import {
   countMembers,
@@ -65,10 +72,13 @@ import {
   resolveTimezoneInput,
 } from '../timezone-input.js';
 import {
+  API_KEY_REJECTED_ERROR,
   coverageGapContract,
   frameInvalidVariableMessage,
   frameRequestTooLargeMessage,
   isRequestTooLargeReason,
+  PLAN_QUOTA_EXHAUSTED_ERROR,
+  PLAN_REQUIRED_ERROR,
   RATE_LIMITED_ERROR,
   REQUEST_TOO_LONG_ERROR,
   UPSTREAM_REJECTED_ERROR,
@@ -147,11 +157,12 @@ function payloadNarrowing(modelsLever: string | undefined): string {
  * and "undefined" under another. A name from another endpoint's family is "undefined" on
  * every model (hourly=pm2_5 on ecmwf_ifs025_ensemble and ncep_gefs025 alike), so another
  * model is offered only where this response shows one serving the name — another
- * requested model's columns for it under a real unit — and every other name is sent to
- * the tool that serves its kind. A name sent under the wrong cadence draws HTTP 400 instead.
+ * requested model's columns for it under a real unit, with values the response does not
+ * withhold as wrong — and a name none serves is sent to the tool that serves its kind. A
+ * name sent under the wrong cadence draws HTTP 400 instead.
  */
 function describeUnserved(
-  models: readonly string[],
+  { models = [], withheld }: ModelSelection,
   ...unitMaps: (Record<string, string> | undefined)[]
 ): string | undefined {
   /** Model → the variables its columns carry under the unit "undefined". */
@@ -180,7 +191,9 @@ function describeUnserved(
 
   const names = [...new Set([...unserved.values()].flatMap((set) => [...set]))];
   for (const variable of names) {
-    const servers = [...(served.get(variable) ?? [])];
+    const servers = [...(served.get(variable) ?? [])].filter(
+      (model) => !withheld?.get(variable)?.has(model),
+    );
     if (servers.length === 0) continue;
     const from = servers.length === 1 ? servers[0] : `one of ${servers.join(', ')}`;
     sentences.push(`Read ${variable} from ${from}.`);
@@ -245,6 +258,9 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    API_KEY_REJECTED_ERROR,
+    PLAN_REQUIRED_ERROR,
+    PLAN_QUOTA_EXHAUSTED_ERROR,
     REQUEST_TOO_LONG_ERROR,
   ],
 
@@ -401,7 +417,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" across every member (a name the selected model does not carry); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" across every member (a name the selected model does not carry); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data; evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -471,6 +487,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
 
     const { daily: dailyWithSum, addedSum } = withPrecipitationSumForHours(input.daily_variables);
     const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(dailyWithSum);
+    const upstreamHourly = withFluxForEvapotranspiration(input.hourly_variables);
 
     const service = getOpenMeteoService();
     const response = await service.getEnsemble(
@@ -478,7 +495,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       input.longitude,
       {
         elevation: input.elevation,
-        hourly: input.hourly_variables,
+        hourly: upstreamHourly.variables,
         daily: upstreamDaily,
         models: input.models,
         forecast_days: input.forecast_days,
@@ -524,13 +541,18 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
      * records, and the staged rows all carry the same strings. Member and model columns
      * share the block's one time, so a 51-member fan-out converts one column. Polar dates
      * are read off upstream's own strings first, where the sun event added for that is
-     * dropped. Mask precipitation_hours against precipitation_sum right after, before
-     * inlineBudget, membersByModel, notices, reshaping, or staging read the daily block or
-     * its units.
+     * dropped. Mask precipitation_hours against precipitation_sum and evapotranspiration
+     * against latent_heat_flux right after, before inlineBudget, membersByModel, notices,
+     * reshaping, or staging read the blocks or their units. `covered` still holds the
+     * evapotranspiration withheld for its sign, and only the coverage notice reads it.
      */
     const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
     const { data: offsetData, offsets } = applyInstantOffsets(requestedData);
-    const data = maskPrecipitationHours(offsetData, addedSum);
+    const { covered, data, withheld } = maskEvapotranspiration(
+      maskPrecipitationHours(offsetData, addedSum),
+      input.models,
+      { hourly: upstreamHourly.addedFlux },
+    );
 
     const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
@@ -561,6 +583,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       defaultModel: DEFAULT_ENSEMBLE_MODEL,
       models: input.models,
       variables,
+      withheld: withheldSources(withheld),
       ...(input.models.length === 1 && { unattributed: true }),
     };
     notice.add(describeModelColumns(members, input.models, data.hourly, data.daily));
@@ -573,7 +596,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
      * ncep_gefs025 answers hourly=pm2_5. This is a notice rather than a failure: the name
      * may be valid and simply unavailable from the selected model.
      */
-    notice.add(describeUnserved(input.models, hourlyUnits, dailyUnits));
+    notice.add(describeUnserved(selection, hourlyUnits, dailyUnits));
 
     /*
      * Temporal coverage, the case the check above cannot see: a model whose horizon is
@@ -587,9 +610,9 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     notice.add(
       describeNullValues(
         {
-          daily: data.daily,
+          daily: covered.daily,
           dailyUnits,
-          hourly: data.hourly,
+          hourly: covered.hourly,
           hourlyUnits,
           utcOffsetSeconds: data.utc_offset_seconds,
         },
@@ -597,6 +620,9 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
         byEnsembleVariable,
       ),
     );
+
+    // The nulls that are not missing data: evapotranspiration derived with the wrong sign.
+    notice.add(describeWithheldEvapotranspiration(withheld, input.models));
 
     /*
      * Every member's global_tilted_irradiance is computed for the same plane, so the
@@ -648,7 +674,14 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
          * the preview only has to show the columns and the leading rows.
          */
         const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, CANVAS_PREVIEW_CHARS);
-        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords, daily: dailyRecords }));
+        const withheldStart = describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly);
+        notice.add(withheldStart);
+        notice.add(
+          stagedPreviewSkipNotice({
+            hourly: withheldStart ? undefined : hourlyRecords,
+            daily: dailyRecords,
+          }),
+        );
 
         return {
           latitude: data.latitude,
@@ -683,6 +716,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
        */
       notice.add(noCanvasNotice(payloadNarrowing(modelsLever)));
       const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, rowBudget);
+      notice.add(describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly));
       return {
         latitude: data.latitude,
         longitude: data.longitude,

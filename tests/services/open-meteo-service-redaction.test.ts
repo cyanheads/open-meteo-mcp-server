@@ -1,8 +1,8 @@
 /**
- * @fileoverview Pins the bound that request URLs never leave the Open-Meteo client: no
- * error it throws — nor any error on that error's cause chain — carries the request URL
- * in `data`, and no `ctx.log` record it writes names it. Every base URL is configured
- * with a marker so a leak of the host, a path segment, or embedded credentials shows up
+ * @fileoverview Pins the bound that request URLs and credentials never leave the Open-Meteo
+ * client: no error it throws — nor any error on that error's cause chain — holds the request
+ * URL or a request header in any field, and no `ctx.log` record it writes names either.
+ * Every endpoint is configured with markers so a leak of a path segment or a header shows up
  * in the serialized output.
  * @module tests/services/open-meteo-service-redaction.test
  */
@@ -15,7 +15,8 @@ import {
   getOpenMeteoService,
   initOpenMeteoService,
 } from '@/services/open-meteo/open-meteo-service.js';
-import { MARKER_BASE, URL_MARKERS } from '../helpers/marker-config.js';
+import { causeChain, chainText } from '../helpers/cause-chain.js';
+import { MARKER_BASE, MARKER_INIT, URL_MARKERS } from '../helpers/marker-config.js';
 
 vi.mock('@/config/server-config.js', () => import('../helpers/marker-config.js'));
 
@@ -24,16 +25,6 @@ const fetchMock = vi.fn();
 const respondWith = (body: string, status = 200): void => {
   fetchMock.mockImplementation(() => Promise.resolve(new Response(body, { status })));
 };
-
-/** Every error on the chain, outermost first. */
-function causeChain(error: unknown): unknown[] {
-  const chain: unknown[] = [];
-  for (let current = error; current !== undefined; ) {
-    chain.push(current);
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return chain;
-}
 
 /** The `ctx.log` records a mock context collected. */
 const logCalls = (ctx: Context) => (ctx.log as MockContextLogger).calls;
@@ -122,7 +113,7 @@ describe('OpenMeteoService keeps request URLs out of error data and logs (#59)',
         {
           code: JsonRpcErrorCode.RateLimited,
           message:
-            'Open-Meteo rate limit reached (HTTP 429). Open-Meteo enforces separate per-minute, per-hour, and per-day free-tier limits, so how long the wait is depends on which one was reached. Retrying immediately returns the same response.',
+            "Open-Meteo rate limit reached (HTTP 429). Open-Meteo's free API has per-minute, per-hour, and per-day limits, and how long the wait is depends on which one was reached. Retrying immediately returns the same response.",
           data: { reason: 'rate_limited' },
         },
       ],
@@ -354,6 +345,105 @@ describe('OpenMeteoService keeps request URLs out of error data and logs (#59)',
     },
   );
 
+  /**
+   * What each runtime's `fetch` rejects with, as recorded from it, over the URL it was given.
+   * Bun carries that URL on `path`; Node quotes it in the message for a URL it refuses, and
+   * for a refused `localhost` nests one error per address in an unnamed `AggregateError`.
+   */
+  describe('a transport failure, whose original error can hold the request URL', () => {
+    const coded = (error: Error, fields: Record<string, unknown>) => Object.assign(error, fields);
+    const nodeFailure = (cause: Error) => new TypeError('fetch failed', { cause });
+    const refused = (address: string) =>
+      coded(new Error(`connect ECONNREFUSED ${address}`), { code: 'ECONNREFUSED' });
+
+    it.each<[string, (url: string) => unknown, { name: string; message: string; code?: string }]>([
+      [
+        'Node, a refused connection',
+        () => nodeFailure(refused('10.0.0.7:9')),
+        { name: 'Error', message: 'connect ECONNREFUSED 10.0.0.7:9', code: 'ECONNREFUSED' },
+      ],
+      [
+        'Node, a refused localhost',
+        () =>
+          nodeFailure(
+            coded(new AggregateError([refused('::1:9'), refused('10.0.0.7:9')]), {
+              code: 'ECONNREFUSED',
+            }),
+          ),
+        { name: 'Error', message: 'connect ECONNREFUSED ::1:9', code: 'ECONNREFUSED' },
+      ],
+      [
+        'Node, a failed DNS lookup',
+        () =>
+          nodeFailure(
+            coded(new Error('getaddrinfo ENOTFOUND om.invalid'), {
+              code: 'ENOTFOUND',
+              hostname: 'om.invalid',
+            }),
+          ),
+        { name: 'Error', message: 'getaddrinfo ENOTFOUND om.invalid', code: 'ENOTFOUND' },
+      ],
+      [
+        'Node, a URL it refuses',
+        (url) => new TypeError(`Request cannot be constructed from a URL that includes ${url}`),
+        { name: 'TypeError', message: 'fetch failed' },
+      ],
+      [
+        'Bun, a refused connection',
+        (url) =>
+          coded(new TypeError('ECONNREFUSED: Unable to connect.'), {
+            code: 'ECONNREFUSED',
+            path: url,
+          }),
+        {
+          name: 'TypeError',
+          message: 'ECONNREFUSED: Unable to connect.',
+          code: 'ECONNREFUSED',
+        },
+      ],
+      [
+        'Bun, a reset',
+        (url) =>
+          coded(new TypeError('ECONNRESET: The socket connection was closed unexpectedly.'), {
+            code: 'ECONNRESET',
+            path: url,
+          }),
+        {
+          name: 'TypeError',
+          message: 'ECONNRESET: The socket connection was closed unexpectedly.',
+          code: 'ECONNRESET',
+        },
+      ],
+      [
+        'Bun, a message quoting the URL',
+        (url) =>
+          coded(new Error(`UnexpectedRedirect fetching "${url}"`), { code: 'UnexpectedRedirect' }),
+        { name: 'Error', message: 'fetch failed', code: 'UnexpectedRedirect' },
+      ],
+      [
+        'either, a timeout',
+        () => new DOMException('The operation timed out.', 'TimeoutError'),
+        { name: 'TimeoutError', message: 'The operation timed out.' },
+      ],
+    ])('%s: keeps its name, message, and code, and no URL', async (_label, fail, kept) => {
+      fetchMock.mockImplementation((url: string) => Promise.reject(fail(url)));
+      const ctx = createMockContext();
+
+      const error = await forecast(ctx).catch((e: unknown) => e);
+
+      const root = causeChain(error).at(-1) as Error & { code?: unknown };
+      expect({ name: root.name, message: root.message, code: root.code }).toEqual({
+        code: undefined,
+        ...kept,
+      });
+      const held = chainText(error);
+      for (const leak of [...URL_MARKERS, '/v1/forecast', 'latitude=']) {
+        expect(held).not.toContain(leak);
+        expect(JSON.stringify(logCalls(ctx))).not.toContain(leak);
+      }
+    });
+  });
+
   it('logs each retry as { operation, attempt } and nothing URL-shaped', async () => {
     respondWith('{"error":true,"reason":"upstream down"}', 503);
     const ctx = createMockContext();
@@ -383,13 +473,14 @@ describe('OpenMeteoService keeps request URLs out of error data and logs (#59)',
     expect(JSON.stringify(logCalls(ctx))).not.toMatch(/https?:\/\//);
   });
 
-  it('sends the configured base URL to fetch — the URL is used, only never reported', async () => {
+  it('sends the configured base URL and headers to fetch — both are used, only never reported', async () => {
     respondWith('{"latitude":47.6,"longitude":-122.3,"hourly":{"time":[]}}');
 
     await forecast(createMockContext());
 
     const prefix = `${MARKER_BASE}/v1/forecast?`;
     expect(String(fetchMock.mock.calls[0]?.[0]).slice(0, prefix.length)).toBe(prefix);
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject(MARKER_INIT);
   });
 
   it('tags a forecast coverage gap coverage_gap and nothing else, whichever tool declares it (#77, #80)', async () => {

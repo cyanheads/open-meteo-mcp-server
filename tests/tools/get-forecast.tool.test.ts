@@ -3234,6 +3234,377 @@ describe('openmeteoGetForecastTool precipitation_hours masking (#117)', () => {
   });
 });
 
+describe('openmeteoGetForecastTool evapotranspiration masking (#143)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const KANSAS = {
+    latitude: 39.01056,
+    longitude: -95.006645,
+    generationtime_ms: 0.07,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 241,
+  };
+  const CALL = { latitude: 39, longitude: -95, timezone: 'GMT' } as const;
+
+  /** The variable lists the one upstream request carried. */
+  const sentLists = () => {
+    expect(mockGetForecast).toHaveBeenCalledTimes(1);
+    const [, , params] = mockGetForecast.mock.calls[0] as [
+      number,
+      number,
+      { current?: string[]; hourly?: string[] },
+    ];
+    return { current: params.current, hourly: params.hourly };
+  };
+
+  it('masks best_match hourly and current values against a flux the caller never sees', async () => {
+    // Live captures at 39, -95: best_match hours 1–6 of 2026-12-28, and current on 2026-12-27.
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-27T17:15',
+        interval: 900,
+        evapotranspiration: 0,
+        latent_heat_flux: 83.3,
+      },
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time: hourlyTimes(6, '2026-12-28T01:00Z'),
+        evapotranspiration: [0.01, 0.01, 0, 0, 0, 0],
+        latent_heat_flux: [-6.9, -6.9, 0, 0, 0, 6.9],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      hourly_variables: ['evapotranspiration'],
+      current_variables: ['evapotranspiration'],
+      forecast_days: 1,
+    });
+
+    expect(sentLists()).toEqual({
+      current: ['evapotranspiration', 'latent_heat_flux'],
+      hourly: ['evapotranspiration', 'latent_heat_flux'],
+    });
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.hourly).toEqual([
+      { time: '2026-12-28T01:00+00:00', evapotranspiration: 0.01 },
+      { time: '2026-12-28T02:00+00:00', evapotranspiration: 0.01 },
+      { time: '2026-12-28T03:00+00:00', evapotranspiration: 0 },
+      { time: '2026-12-28T04:00+00:00', evapotranspiration: 0 },
+      { time: '2026-12-28T05:00+00:00', evapotranspiration: 0 },
+      { time: '2026-12-28T06:00+00:00', evapotranspiration: null },
+    ]);
+    expect(structured.hourly_units).toEqual({ time: 'iso8601', evapotranspiration: 'mm' });
+    expect(structured.current).toEqual({
+      time: '2026-12-27T17:15+00:00',
+      interval: 900,
+      evapotranspiration: null,
+    });
+    expect(structured.current_units).toEqual({
+      time: 'iso8601',
+      interval: 'seconds',
+      evapotranspiration: 'mm',
+    });
+    // The whole notice: no sentence puts the nulls on coverage.
+    expect(structured.notice).toBe(
+      '1 of 6 hourly evapotranspiration values and the current one are withheld as null: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models, which best_match mixes in without saying where, send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Values above 0 left in the same columns can be that condensation. Read latent_heat_flux from ncep_gfs_seamless instead (the raw flux, where positive is evaporation and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (about 7 days ahead), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    const text = firstText(result.content);
+    expect(text).toContain(
+      '**2026-12-27T17:15+00:00** (interval: 900s) — evapotranspiration: null',
+    );
+    expect(text).toContain('**2026-12-28T06:00+00:00** — evapotranspiration: null');
+    expect(text).not.toContain('latent_heat_flux');
+  });
+
+  it('keeps a requested flux and sends nothing extra, per list', async () => {
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-27T17:15',
+        interval: 900,
+        evapotranspiration: 0,
+        latent_heat_flux: 83.3,
+      },
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time: hourlyTimes(3, '2026-12-28T02:00Z'),
+        evapotranspiration: [0.01, 0, 0],
+        latent_heat_flux: [-6.9, 0, 48.6],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      models: ['ncep_gfs_seamless'],
+      hourly_variables: ['latent_heat_flux', 'evapotranspiration'],
+      current_variables: ['evapotranspiration'],
+      forecast_days: 1,
+    });
+
+    expect(sentLists()).toEqual({
+      current: ['evapotranspiration', 'latent_heat_flux'],
+      hourly: ['latent_heat_flux', 'evapotranspiration'],
+    });
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.hourly).toEqual([
+      { time: '2026-12-28T02:00+00:00', evapotranspiration: null, latent_heat_flux: -6.9 },
+      { time: '2026-12-28T03:00+00:00', evapotranspiration: 0, latent_heat_flux: 0 },
+      { time: '2026-12-28T04:00+00:00', evapotranspiration: null, latent_heat_flux: 48.6 },
+    ]);
+    expect(structured.hourly_units).toEqual({
+      time: 'iso8601',
+      evapotranspiration: 'mm',
+      latent_heat_flux: 'W/m²',
+    });
+    expect(structured.current).not.toHaveProperty('latent_heat_flux');
+    expect(structured.current_units).not.toHaveProperty('latent_heat_flux');
+    expect(structured.notice).toMatch(
+      /^2 of 3 hourly evapotranspiration values and the current one are withheld as null: /,
+    );
+  });
+
+  it('reads _previous_day0 in inches and keeps the caller’s latent_heat_flux_previous_day1', async () => {
+    // Previous Runs shape at 39, -95: lead day 0 comes back under the plain name.
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration: 'inch',
+        latent_heat_flux_previous_day1: 'W/m²',
+        latent_heat_flux: 'W/m²',
+      },
+      hourly: {
+        time: hourlyTimes(3, '2026-12-27T15:00Z'),
+        evapotranspiration: [0, 0, 0],
+        latent_heat_flux_previous_day1: [null, null, null],
+        latent_heat_flux: [0, 48.6, 83.3],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      hourly_variables: ['evapotranspiration_previous_day0', 'latent_heat_flux_previous_day1'],
+      precipitation_unit: 'inch',
+      forecast_days: 1,
+    });
+
+    expect(sentLists().hourly).toEqual([
+      'evapotranspiration_previous_day0',
+      'latent_heat_flux_previous_day1',
+      'latent_heat_flux',
+    ]);
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.hourly).toEqual([
+      {
+        time: '2026-12-27T15:00+00:00',
+        evapotranspiration: 0,
+        latent_heat_flux_previous_day1: null,
+      },
+      {
+        time: '2026-12-27T16:00+00:00',
+        evapotranspiration: null,
+        latent_heat_flux_previous_day1: null,
+      },
+      {
+        time: '2026-12-27T17:00+00:00',
+        evapotranspiration: null,
+        latent_heat_flux_previous_day1: null,
+      },
+    ]);
+    expect(structured.hourly_units).toEqual({
+      time: 'iso8601',
+      evapotranspiration: 'inch',
+      latent_heat_flux_previous_day1: 'W/m²',
+    });
+    expect(structured.notice).toContain(
+      '2 of 3 hourly evapotranspiration values are withheld as null: ',
+    );
+  });
+
+  it('never sends the caller to a model for values it withholds', async () => {
+    // Past ICON's horizon only GFS has values, and its evapotranspiration has the wrong sign.
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_dwd_icon_seamless: 'mm',
+        temperature_2m_dwd_icon_seamless: '°C',
+        latent_heat_flux_dwd_icon_seamless: 'W/m²',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        temperature_2m_ncep_gfs_seamless: '°C',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time: hourlyTimes(3, '2027-01-05T15:00Z'),
+        evapotranspiration_dwd_icon_seamless: [null, null, null],
+        temperature_2m_dwd_icon_seamless: [null, null, null],
+        latent_heat_flux_dwd_icon_seamless: [null, null, null],
+        evapotranspiration_ncep_gfs_seamless: [0, 0, 0],
+        temperature_2m_ncep_gfs_seamless: [3.1, 4.2, 4.4],
+        latent_heat_flux_ncep_gfs_seamless: [6.9, 48.6, 83.3],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      hourly_variables: ['evapotranspiration', 'temperature_2m'],
+      models: ['dwd_icon_seamless', 'ncep_gfs_seamless'],
+      start_date: '2027-01-05',
+      end_date: '2027-01-05',
+    });
+
+    const { notice } = result.structuredContent as unknown as { notice: string };
+    expect(notice).toContain(
+      'dwd_icon_seamless returned no hourly data for evapotranspiration_dwd_icon_seamless — all 3 values are null, while ncep_gfs_seamless returned values for the same variable. dwd_icon_seamless returned no hourly data for temperature_2m_dwd_icon_seamless — all 3 values are null, while ncep_gfs_seamless returned values for the same variable. Read it from ncep_gfs_seamless. 3 of 3 hourly evapotranspiration values from ncep_gfs_seamless are withheld as null: ',
+    );
+  });
+
+  it('reports a 0 beside a null flux as missing data', async () => {
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-27T17:15',
+        interval: 900,
+        evapotranspiration: 0,
+        latent_heat_flux: null,
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      current_variables: ['evapotranspiration'],
+    });
+
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.current).toHaveProperty('evapotranspiration', null);
+    expect(structured.notice).toBe(
+      'No current value for evapotranspiration — the value is null even though the unit is real, so it has no coverage at this location and time rather than the name being unserved.',
+    );
+  });
+
+  it('stages masked rows without the added flux and says why the preview starts late', async () => {
+    const time = hourlyTimes(2592, '2026-09-25T00:00Z');
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: time.map(() => 0),
+        latent_heat_flux: time.map((_, row) => (row < 30 ? 48.6 : 0)),
+      },
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_forecast_et' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-fc-et' }) };
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...CALL,
+      past_days: 92,
+      forecast_days: 16,
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+      truncated: boolean;
+    };
+    expect(structured.truncated).toBe(true);
+    expect(structured.hourly_units).toEqual({ time: 'iso8601', evapotranspiration: 'mm' });
+    const [{ schema, source }] = mockSpillover.mock.calls[0] as [
+      { schema: { name: string }[]; source: Record<string, unknown>[] },
+    ];
+    expect(schema.map(({ name }) => name)).toEqual(['time', 'evapotranspiration']);
+    expect(source).toHaveLength(2592);
+    expect(source.every((row) => !('latent_heat_flux' in row))).toBe(true);
+    expect(source.filter((row) => row.evapotranspiration === null)).toHaveLength(30);
+
+    expect(structured.hourly[0]).toEqual({
+      time: '2026-09-26T06:00+00:00',
+      evapotranspiration: 0,
+    });
+    expect(structured.notice).toContain(
+      '30 of 2592 hourly evapotranspiration values are withheld as null: ',
+    );
+    expect(structured.notice).toContain(
+      'The hourly preview starts at 2026-09-26T06:00+00:00: the 30 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(structured.notice).not.toContain('model data');
+  });
+
+  it('says why the preview starts late with no canvas too, inside the inline ceiling', async () => {
+    const time = hourlyTimes(2592, '2026-09-25T00:00Z');
+    mockGetForecast.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: time.map(() => 0),
+        latent_heat_flux: time.map((_, row) => (row < 30 ? 48.6 : 0)),
+      },
+    });
+
+    const ctx = createMockContext({ errors: openmeteoGetForecastTool.errors });
+    const result = await openmeteoGetForecastTool.handler(
+      openmeteoGetForecastTool.input.parse({
+        ...CALL,
+        past_days: 92,
+        forecast_days: 16,
+        hourly_variables: ['evapotranspiration'],
+      }),
+      ctx,
+    );
+
+    expect(result.truncated).toBe(true);
+    expect(result.canvas_id).toBeUndefined();
+    expect(result.hourly?.[0]).toEqual({
+      time: '2026-09-26T06:00+00:00',
+      evapotranspiration: 0,
+    });
+    expect(getEnrichment(ctx).notice).toContain(
+      'The hourly preview starts at 2026-09-26T06:00+00:00: the 30 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(structuredSize(result, ctx)).toBeLessThanOrEqual(INLINE_CHARS);
+  });
+
+  it('describes the withheld values on the notice field', () => {
+    expect(openmeteoGetForecastTool.enrichment?.notice.description).toContain(
+      'evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux (best_match’s included) with the wrong sign, with how many and what to read instead',
+    );
+  });
+});
+
 describe('openmeteoGetForecastTool Previous Runs API (#130)', () => {
   beforeEach(() => {
     vi.clearAllMocks();

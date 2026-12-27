@@ -1,29 +1,39 @@
 /**
- * @fileoverview Stand-in for the server-config module with every Open-Meteo base URL set
- * to a marker URL, so a request URL leaking into an error, a log record, or a tool
- * response shows up as a marker substring. Install it with
+ * @fileoverview Stand-in for the server-config module with every Open-Meteo endpoint set to
+ * a marker URL and marker credentials, so a request URL or header leaking into an error, a
+ * log record, or a tool response shows up as a marker substring. Install it with
  * `vi.mock('@/config/server-config.js', () => import('../helpers/marker-config.js'))`.
  * @module tests/helpers/marker-config
  */
 
-/** A base URL carrying embedded credentials and a path token. */
-export const MARKER_BASE = 'http://opuser:oppass@127.0.0.1:9/tok-MARKER';
+/** A base URL carrying a path token. */
+export const MARKER_BASE = 'http://127.0.0.1:9/tok-MARKER';
 
-/** Substrings only a leaked {@link MARKER_BASE} would carry. */
-export const URL_MARKERS = ['oppass', 'tok-MARKER', '127.0.0.1'] as const;
+/** What every request to {@link MARKER_BASE} is sent with. */
+export const MARKER_INIT = {
+  headers: { authorization: 'Basic auth-MARKER', 'x-api-key': 'key-MARKER' },
+  redirect: 'manual',
+} as const;
+
+/** Substrings only a leaked {@link MARKER_BASE} or {@link MARKER_INIT} would carry. */
+export const URL_MARKERS = ['auth-MARKER', 'key-MARKER', 'tok-MARKER', '127.0.0.1'] as const;
+
+const endpoint = { baseUrl: MARKER_BASE, init: MARKER_INIT };
 
 export const getServerConfig = () => ({
-  apiBaseUrl: MARKER_BASE,
-  archiveBaseUrl: MARKER_BASE,
-  marineBaseUrl: MARKER_BASE,
-  airQualityBaseUrl: MARKER_BASE,
-  geocodingBaseUrl: MARKER_BASE,
-  ensembleBaseUrl: MARKER_BASE,
-  floodBaseUrl: MARKER_BASE,
-  climateBaseUrl: MARKER_BASE,
-  previousRunsBaseUrl: MARKER_BASE,
-  seasonalBaseUrl: MARKER_BASE,
+  apiBaseUrl: endpoint,
+  archiveBaseUrl: endpoint,
+  marineBaseUrl: endpoint,
+  airQualityBaseUrl: endpoint,
+  geocodingBaseUrl: endpoint,
+  ensembleBaseUrl: endpoint,
+  floodBaseUrl: endpoint,
+  climateBaseUrl: endpoint,
+  previousRunsBaseUrl: endpoint,
+  seasonalBaseUrl: endpoint,
   dataframeDropEnabled: false,
 });
 
 export const isDataframeDropEnabled = () => false;
+
+export const isOpenMeteoKeyConfigured = () => false;

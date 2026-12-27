@@ -7,8 +7,11 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { isOpenMeteoKeyConfigured } from '@/config/server-config.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
 import {
+  API_KEY_REJECTED_ERROR,
+  PLAN_QUOTA_EXHAUSTED_ERROR,
   RATE_LIMITED_ERROR,
   UPSTREAM_REJECTED_ERROR,
   UPSTREAM_TIMEOUT_ERROR,
@@ -21,8 +24,16 @@ const SAMPLE_SIZE = 100;
 /** Ten requests' worth — a ceiling against absurd input, not a per-call limit. */
 const MAX_PAIRS = 1000;
 
+/**
+ * What a sampled pair costs. The free API counts pairs per minute and per address, so a long
+ * list has to be spaced out; a paid plan has no such limit and counts them against its month.
+ */
+const PAIR_COST = isOpenMeteoKeyConfigured()
+  ? "Open-Meteo counts each sampled pair as one call against the monthly allowance of this server's Open-Meteo plan, which every session shares."
+  : 'Open-Meteo counts each sampled pair as one call against its per-IP limit of 600 a minute, so a seventh full slice inside one minute comes back rate_limited — space later slices about a minute apart.';
+
 export const openmeteoGetElevationTool = tool('openmeteo_get_elevation', {
-  description: `Terrain elevation from the Copernicus Digital Elevation Model (~90m resolution) for one or more coordinate pairs. Accepts up to ${MAX_PAIRS.toLocaleString('en-US')} pairs and samples the first ${SAMPLE_SIZE} in one upstream request; when more were submitted, unprocessed_count says how many remain and next_offset is where to resume — resubmit latitudes.slice(next_offset) and longitudes.slice(next_offset) of the arrays just sent, until next_offset is null. Open-Meteo counts each sampled pair as one call against its per-IP limit of 600 a minute, so a seventh full slice inside one minute comes back rate_limited — space later slices about a minute apart. Useful for geographic context, elevation-adjusted weather interpretation, or route planning. A point the DEM has no value for (latitude 90) returns elevation_m null; the other points in the call are unaffected.`,
+  description: `Terrain elevation from the Copernicus Digital Elevation Model (~90m resolution) for one or more coordinate pairs. Accepts up to ${MAX_PAIRS.toLocaleString('en-US')} pairs and samples the first ${SAMPLE_SIZE} in one upstream request; when more were submitted, unprocessed_count says how many remain and next_offset is where to resume — resubmit latitudes.slice(next_offset) and longitudes.slice(next_offset) of the arrays just sent, until next_offset is null. ${PAIR_COST} Useful for geographic context, elevation-adjusted weather interpretation, or route planning. A point the DEM has no value for (latitude 90) returns elevation_m null; the other points in the call are unaffected.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -46,6 +57,8 @@ export const openmeteoGetElevationTool = tool('openmeteo_get_elevation', {
     UPSTREAM_UNAVAILABLE_ERROR,
     UPSTREAM_TIMEOUT_ERROR,
     UPSTREAM_REJECTED_ERROR,
+    API_KEY_REJECTED_ERROR,
+    PLAN_QUOTA_EXHAUSTED_ERROR,
   ],
 
   input: z.object({

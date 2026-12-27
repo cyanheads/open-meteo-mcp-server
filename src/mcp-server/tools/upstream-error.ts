@@ -4,8 +4,8 @@
  *
  * The entries cover the failures `OpenMeteoService` raises below every handler and tags
  * with `data.reason` — a 429, a coverage gap, a retry ladder that runs out, a 414 for an
- * over-long request, and a 4xx that is not an input rejection — so the handler boundary
- * fills each declaring tool's `recovery` onto the wire.
+ * over-long request, a refused API key or plan, and a redirect or 4xx that is not an input
+ * rejection — so the handler boundary fills each declaring tool's `recovery` onto the wire.
  *
  * The framing covers the rejections a time-series tool has to tell apart: an unknown
  * variable or model name, a request whose sheer volume upstream refuses, and — for the
@@ -36,7 +36,7 @@ import { coverageGapRecovery } from '@/services/open-meteo/coverage-gap.js';
 export const RATE_LIMITED_ERROR = {
   reason: 'rate_limited',
   code: JsonRpcErrorCode.RateLimited,
-  when: 'Open-Meteo answered HTTP 429 because a free-tier request limit was reached.',
+  when: 'Open-Meteo answered HTTP 429: a per-minute, per-hour, or per-day limit of its free API was reached, or too many requests were in flight at once.',
   recovery:
     'Wait before calling again. A per-minute, per-hour, or per-day limit reopens only when its window does (the message names which when Open-Meteo reports it), so an immediate retry gets the same rejection; "Too many concurrent requests" clears within seconds, once the requests already in flight finish.',
   thrownBy: 'service',
@@ -57,17 +57,65 @@ export const UPSTREAM_UNAVAILABLE_ERROR = {
 } as const;
 
 /**
- * The `upstream_rejected` entry every upstream-calling tool declares: a 4xx that is not one
- * of Open-Meteo's input rejections, an over-long request, or a request timeout, so the
- * configured endpoint, not the call, is at fault. Thrown on the first attempt and never
- * retried.
+ * The `upstream_rejected` entry every upstream-calling tool declares: a redirect that was not
+ * followed, or a 4xx that is not one of Open-Meteo's input rejections, an over-long request,
+ * a request timeout, or a refused API key or plan, so the configured endpoint, not the call,
+ * is at fault. Thrown on the first attempt and never retried.
  */
 export const UPSTREAM_REJECTED_ERROR = {
   reason: 'upstream_rejected',
   code: JsonRpcErrorCode.ServiceUnavailable,
-  when: "The configured Open-Meteo endpoint, or a layer in front of it, answered with an HTTP 4xx that is not an input rejection, an over-long request, or a request timeout — an error page, a body without Open-Meteo's error envelope, or an envelope on a status other than 400, such as a 404 for a path it does not serve.",
+  when: "The configured Open-Meteo endpoint, or a layer in front of it, answered with an HTTP redirect that was not followed, or with a 4xx that is not an input rejection, an over-long request, a request timeout, or a refused API key or plan — an error page, a body without Open-Meteo's error envelope, or an envelope on a status other than 400, such as a 404 for a path it does not serve.",
   recovery:
     "Nothing in this call's arguments caused this, and retrying will not clear it: the server's Open-Meteo endpoint, or a proxy or access layer in front of it, refused the request. Report it to whoever operates this server.",
+  retryable: false,
+  thrownBy: 'service',
+} as const;
+
+/**
+ * The `api_key_rejected` entry of the nine tools whose Open-Meteo host checks an API key,
+ * every upstream-calling tool but `openmeteo_search_locations`. The service throws it (see
+ * `key-refusal.ts`) for a key Open-Meteo refused, which this recovery covers, and for a
+ * request that carried none, whose recovery it sends as the error's own hint. The code is
+ * `ConfigurationError` because the server's setting is wrong; `Unauthorized` would read as
+ * the MCP caller's own credentials.
+ */
+export const API_KEY_REJECTED_ERROR = {
+  reason: 'api_key_rejected',
+  code: JsonRpcErrorCode.ConfigurationError,
+  when: 'Open-Meteo refused the API key the request carried as invalid, or requires one and the request carried none.',
+  recovery:
+    "Nothing in this call's arguments caused this, and retrying will not clear it. Report it to whoever operates this server, who has to correct OPEN_METEO_API_KEY, or the key a proxy in front of Open-Meteo adds.",
+  retryable: false,
+  thrownBy: 'service',
+} as const;
+
+/**
+ * The `plan_required` entry of the tools that read an API Open-Meteo's Standard plan leaves
+ * out: historical, climate, ensemble, and seasonal, and `openmeteo_get_forecast` for its
+ * Previous Runs variables, which spreads this with a recovery that names them.
+ */
+export const PLAN_REQUIRED_ERROR = {
+  reason: 'plan_required',
+  code: JsonRpcErrorCode.Forbidden,
+  when: "Open-Meteo accepted the API key and refused the request because the key's plan does not cover the API this call reads.",
+  recovery:
+    "Nothing in this call's arguments caused this, and retrying will not clear it. Report it to whoever operates this server, who has to move its Open-Meteo plan up to one the message names. Tools the current plan covers, such as openmeteo_get_forecast, still work.",
+  retryable: false,
+  thrownBy: 'service',
+} as const;
+
+/**
+ * The `plan_quota_exhausted` entry of the nine tools that declare
+ * {@link API_KEY_REJECTED_ERROR}. Separate from {@link RATE_LIMITED_ERROR}, whose limits
+ * reopen within a day and whose recovery is to wait.
+ */
+export const PLAN_QUOTA_EXHAUSTED_ERROR = {
+  reason: 'plan_quota_exhausted',
+  code: JsonRpcErrorCode.RateLimited,
+  when: "Open-Meteo refused the request because the monthly quota of the API key's plan is used up.",
+  recovery:
+    "Nothing in this call's arguments caused this, and retrying will not clear it: Open-Meteo refuses these calls until the plan's monthly quota resets. Report it to whoever operates this server, who can upgrade the plan sooner.",
   retryable: false,
   thrownBy: 'service',
 } as const;

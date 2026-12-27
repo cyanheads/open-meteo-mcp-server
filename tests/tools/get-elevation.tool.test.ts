@@ -5,7 +5,7 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoGetElevationTool } from '@/mcp-server/tools/definitions/get-elevation.tool.js';
 import { firstText } from '../helpers/content.js';
 
@@ -291,6 +291,40 @@ describe('openmeteoGetElevationTool', () => {
       expect(shape.unprocessed_count.safeParse(undefined).success).toBe(false);
       expect(shape.next_offset.safeParse(undefined).success).toBe(false);
       expect(shape.next_offset.safeParse(null).success).toBe(true);
+    });
+  });
+
+  /** The description is built when the definition loads, so each case reloads it. */
+  describe('what the description says a pair costs (#146)', () => {
+    async function describeWith(key: string | undefined) {
+      vi.stubEnv('OPEN_METEO_API_KEY', key);
+      vi.resetModules();
+      const module = await import('@/mcp-server/tools/definitions/get-elevation.tool.js');
+      return module.openmeteoGetElevationTool.description;
+    }
+
+    const PER_ADDRESS =
+      'until next_offset is null. Open-Meteo counts each sampled pair as one call against its per-IP limit of 600 a minute, so a seventh full slice inside one minute comes back rate_limited — space later slices about a minute apart. Useful for';
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    });
+
+    it.each([
+      ['no key', undefined],
+      ['a key startup refuses', 'two words'],
+    ])('is the per-address limit with %s', async (_label, key) => {
+      expect(await describeWith(key)).toContain(PER_ADDRESS);
+    });
+
+    it('is the monthly allowance every session shares with a key, and no spacing', async () => {
+      const description = await describeWith('fake-key-MARKER');
+
+      expect(description).toContain(
+        "until next_offset is null. Open-Meteo counts each sampled pair as one call against the monthly allowance of this server's Open-Meteo plan, which every session shares. Useful for",
+      );
+      expect(description).not.toMatch(/per-IP|a minute|rate_limited|MARKER/);
     });
   });
 });

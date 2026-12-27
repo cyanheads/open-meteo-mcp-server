@@ -677,7 +677,7 @@ describe('OpenMeteoService HTTP 429 (#49, #56, #75)', () => {
 
   const envelope = (reason: string): string => JSON.stringify({ error: true, reason });
   const RETRY_SAME = 'Retrying immediately returns the same response.';
-  const GENERIC = `Open-Meteo rate limit reached (HTTP 429). Open-Meteo enforces separate per-minute, per-hour, and per-day free-tier limits, so how long the wait is depends on which one was reached. ${RETRY_SAME}`;
+  const GENERIC = `Open-Meteo rate limit reached (HTTP 429). Open-Meteo's free API has per-minute, per-hour, and per-day limits, and how long the wait is depends on which one was reached. ${RETRY_SAME}`;
   const CONCURRENT_MESSAGE =
     'Open-Meteo rate limit reached: Too many concurrent requests. Retry in a few seconds, once the requests already in flight finish.';
 
@@ -1142,15 +1142,28 @@ describe('OpenMeteoService 4xx classification (#99, #105)', () => {
     },
   );
 
-  it('keeps an unfollowed redirect (a 302 without Location) with a JSON body as the unretried ValidationError it was', async () => {
-    // Node's and Bun's fetch both hand back a 3xx that carries no Location header.
-    const error = errorOf(await settleForecast('{"message":"Moved"}', 302));
+  /*
+   * Node's and Bun's fetch both hand back a 3xx they do not follow: one that carries no
+   * Location header, or any on a request sent with `redirect: 'manual'`, as a keyed one is.
+   */
+  it.each([
+    ['a JSON body', 302, '{"message":"Moved"}'],
+    ['an envelope', 303, '{"error":true,"reason":"See Other"}'],
+    ['an HTML page', 301, '<html><head><title>301 Moved Permanently</title></head></html>'],
+    ['a plain-text body', 307, 'Temporary Redirect'],
+    ['an empty body', 308, ''],
+    ['the no-data reason', 302, '{"error":true,"reason":"No data is available for this location"}'],
+  ])(
+    'fails an unfollowed redirect with %s (HTTP %i) once as upstream_rejected',
+    async (_label, status, body) => {
+      const error = errorOf(await settleForecast(body, status));
 
-    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(error.message).toBe('Open-Meteo API returned 302.');
-    expect(error.data).toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe(rejected(status));
+      expect(error.data).toEqual({ reason: 'upstream_rejected', status, retryable: false });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     ['a JSON null', 200, 'null'],
@@ -1384,11 +1397,13 @@ describe('OpenMeteoService body-read failures (#77)', () => {
         res.end(OK_FORECAST_BODY);
         return;
       }
-      res.write('{"latitude":47.6,');
       if (step === 'reset') {
-        res.destroy();
+        // Destroyed once the first bytes are out, so the reset lands in the body. Before them,
+        // Bun resends the request itself when the connection was a pooled one.
+        res.write('{"latitude":47.6,', () => res.destroy());
         return;
       }
+      res.write('{"latitude":47.6,');
       open.add(res);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

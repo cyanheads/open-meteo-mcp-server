@@ -17,15 +17,20 @@ const ENTRY = fileURLToPath(new URL('../../src/index.ts', import.meta.url));
 const BUN = process.versions.bun ? process.execPath : 'bun';
 const RESPONSE_DEADLINE_MS = 20_000;
 
-/** The parts of a `tools/list` or `tools/call` response these tests read. */
+/** The parts of an `initialize`, `tools/list`, or `tools/call` response these tests read. */
 export interface JsonRpcResponse {
   id?: number;
   result?: {
+    instructions?: string;
     isError?: boolean;
     structuredContent?: {
       error?: { code?: number; message?: string; data?: { reason?: string } };
     };
-    tools?: { name: string; inputSchema: { properties?: Record<string, unknown> } }[];
+    tools?: {
+      name: string;
+      description?: string;
+      inputSchema: { properties?: Record<string, unknown> };
+    }[];
   };
 }
 
@@ -33,6 +38,8 @@ export interface JsonRpcResponse {
 export interface StdioServer {
   /** Kills the server by its PID and removes its working directory. */
   close(): Promise<void>;
+  /** The `instructions` its `initialize` answer carried. */
+  instructions: string;
   request(method: string, params: unknown): Promise<JsonRpcResponse>;
   /** Everything the child process has written to stderr so far. */
   stderrText(): string;
@@ -99,8 +106,9 @@ export async function bootStdioServer(
     await rm(cwd, { recursive: true, force: true });
   };
 
+  let initialized: JsonRpcResponse;
   try {
-    await request('initialize', {
+    initialized = await request('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
       clientInfo: { name: 'stdio-boot-test', version: '0.0.0' },
@@ -110,5 +118,10 @@ export async function bootStdioServer(
     throw error;
   }
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-  return { close, request, stderrText: () => stderr.join('') };
+  return {
+    close,
+    instructions: initialized.result?.instructions ?? '',
+    request,
+    stderrText: () => stderr.join(''),
+  };
 }
