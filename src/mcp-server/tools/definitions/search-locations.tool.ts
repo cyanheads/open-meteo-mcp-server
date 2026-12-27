@@ -317,6 +317,10 @@ export const openmeteoSearchLocationsTool = tool('openmeteo_search_locations', {
     },
   ],
 
+  // Names with one meaning here: the usual ones for search text and a result cap, and Open-Meteo's
+  // own countryCode, which also covers the country_code this tool's results carry.
+  inputAliases: { query: 'name', countryCode: 'country', limit: 'count' },
+
   input: z.object({
     name: z
       .string()

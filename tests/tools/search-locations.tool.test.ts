@@ -330,7 +330,7 @@ describe('openmeteoSearchLocationsTool', () => {
     ).toThrow();
   });
 
-  it.each(['USA', 'Netherlands', ''])(
+  it.each(['USA', 'Netherlands', 'N'])(
     'rejects country %j with the alpha-2 rule on every surface (#97)',
     async (country) => {
       const rule =
@@ -1983,5 +1983,96 @@ describe('openmeteoSearchLocationsTool postal codes (#142)', () => {
       );
     }
     expect(openmeteoSearchLocationsTool.enrichment?.notice?.description).toMatch(/postal code/);
+  });
+});
+
+describe('openmeteoSearchLocationsTool argument aliases (#145)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetGeocode.mockResolvedValue({ results: [SEATTLE_RESULT] });
+  });
+
+  /** The name, count, language, and country each geocoder request was sent. */
+  const requests = () => mockGetGeocode.mock.calls.map((call) => call.slice(0, 4));
+
+  it.each([
+    ['query', { query: 'Seattle' }, ['Seattle', 5, 'en', undefined]],
+    ['countryCode', { name: 'Seattle', countryCode: 'us' }, ['Seattle', 5, 'en', 'US']],
+    ['country_code', { name: 'Seattle', country_code: 'US' }, ['Seattle', 5, 'en', 'US']],
+    ['limit', { name: 'Seattle', limit: 3 }, ['Seattle', 3, 'en', undefined]],
+    [
+      'query, countryCode, and limit together',
+      { query: 'Seattle', countryCode: 'US', limit: '3' },
+      ['Seattle', 3, 'en', 'US'],
+    ],
+    [
+      'query, country_code, and limit together',
+      { query: 'Seattle', country_code: 'US', limit: 3, language: 'de' },
+      ['Seattle', 3, 'de', 'US'],
+    ],
+  ])('sends %s as the input it stands for', async (_label, args, request) => {
+    const result = await runToolContract(openmeteoSearchLocationsTool, args as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(requests()).toEqual([request]);
+    expect(result.structuredContent).toMatchObject({ results: [{ id: 5809844 }], count: 1 });
+    expect(firstText(result.content)).toContain('**Seattle** (US)');
+  });
+
+  it('lowers limit 150 to 100 with the notice count 150 gets', async () => {
+    const viaAlias = await runToolContract(openmeteoSearchLocationsTool, {
+      query: 'Seattle',
+      limit: 150,
+    } as never);
+    const viaCount = await runToolContract(openmeteoSearchLocationsTool, {
+      name: 'Seattle',
+      count: 150,
+    });
+
+    expect(requests()).toEqual([
+      ['Seattle', 100, 'en', undefined],
+      ['Seattle', 100, 'en', undefined],
+    ]);
+    expect(viaAlias.structuredContent).toMatchObject({
+      notice: expect.stringMatching(/^count 150 is above the geocoder’s maximum of 100 matches/),
+    });
+    expect(viaAlias.structuredContent).toEqual(viaCount.structuredContent);
+    expect(viaAlias.content).toEqual(viaCount.content);
+  });
+
+  it.each([
+    ['countryCode', { name: 'Utrecht', countryCode: 'USA' }, /country: Must be an ISO 3166-1/],
+    ['limit', { name: 'Utrecht', limit: 0 }, /count: Too small: expected number to be >=1/],
+    ['query', { query: '' }, /name: Too small/],
+  ])('holds %s to the rule of its input', async (_alias, args, problem) => {
+    const error = await wireError(openmeteoSearchLocationsTool, args as never);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.message).toMatch(problem);
+    expect(mockGetGeocode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['query', 'name', { name: 'Seattle', query: 'Tacoma' }],
+    ['countryCode', 'country', { name: 'Seattle', country: 'US', countryCode: 'CA' }],
+    ['country_code', 'country', { name: 'Seattle', country: 'US', country_code: 'CA' }],
+    ['limit', 'count', { name: 'Seattle', count: 5, limit: 10 }],
+  ])('rejects %s sent beside %s', async (alias, input, args) => {
+    const error = await wireError(openmeteoSearchLocationsTool, args as never);
+
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.recovery?.hint).toBe(
+      `${alias} is an alias of ${input}; send one of them, not both.`,
+    );
+    expect(mockGetGeocode).not.toHaveBeenCalled();
+  });
+
+  it('advertises only the declared inputs', () => {
+    const schema = openmeteoSearchLocationsTool.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: Record<string, unknown>; required?: string[] };
+
+    expect(Object.keys(schema.properties)).toEqual(['name', 'country', 'count', 'language']);
+    expect(schema.required).toEqual(['name']);
   });
 });
