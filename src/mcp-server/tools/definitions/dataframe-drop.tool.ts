@@ -43,10 +43,11 @@ const openmeteoDataframeDropDefinition = tool('openmeteo_dataframe_drop', {
     {
       reason: 'canvas_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The canvas_id is unknown, belongs to another tenant, or has expired under its 24 h sliding TTL.',
+      when: 'The canvas_id is unknown or belongs to another tenant, or its canvas is gone: expired under the 24 h sliding TTL, or reclaimed after 10 idle minutes by an HTTP server without authentication that reached its canvas limit.',
       recovery:
         'Check the canvas_id against the one the staging tool returned; an expired canvas has already released its tables, so there is nothing left to drop.',
       retryable: false,
+      thrownBy: 'service',
     },
     {
       reason: 'invalid_table_name',
@@ -91,23 +92,10 @@ const openmeteoDataframeDropDefinition = tool('openmeteo_dataframe_drop', {
       );
     }
 
-    // Rethrow the framework's acquire() NotFound under the tool's own contract —
-    // its generic "omit canvas_id" guidance is wrong here (canvas_id is required
-    // and this tool never creates canvases).
-    const instance = await canvas.acquire(input.canvas_id, ctx).catch((err: unknown) => {
-      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw ctx.fail(
-          'canvas_not_found',
-          `Canvas "${input.canvas_id}" not found or expired (24 h sliding TTL).`,
-          undefined,
-          { cause: err },
-        );
-      }
-      throw err;
-    });
+    const instance = await canvas.acquire(input.canvas_id, ctx);
 
-    // The framework's identifier gate carries a recovery that names its own methods;
-    // rewrap it under this tool's contract so the hint points at this server's tools.
+    // The framework's identifier gate gives each way a name can be wrong its own reason;
+    // the caller corrects them all the same way, so they are one reason here.
     const dropped = await instance.drop(input.table_name).catch((err: unknown) => {
       const reason = err instanceof McpError ? err.data?.reason : undefined;
       if (typeof reason === 'string' && INVALID_TABLE_NAME_REASONS.has(reason)) {

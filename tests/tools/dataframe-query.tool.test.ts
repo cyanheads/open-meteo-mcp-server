@@ -14,7 +14,7 @@ import {
   type IDataCanvasProvider,
 } from '@cyanheads/mcp-ts-core/canvas';
 import { resetConfig } from '@cyanheads/mcp-ts-core/config';
-import { JsonRpcErrorCode, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
   getEnrichment,
@@ -73,35 +73,9 @@ describe('openmeteoDataframeQueryTool', () => {
     });
   });
 
-  it('rethrows the framework acquire() NotFound as canvas_not_found with the tool recovery', async () => {
-    mockCanvasInstance = {
-      acquire: vi.fn().mockRejectedValue(
-        notFound('Canvas not found or expired. Omit canvas_id to start a new canvas.', {
-          canvasId: 'fakeCanvas',
-        }),
-      ),
-    };
-    const input = openmeteoDataframeQueryTool.input.parse({
-      canvas_id: 'fakeCanvas',
-      sql: 'SELECT 1',
-    });
-    await expect(wireError(openmeteoDataframeQueryTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      message: expect.not.stringContaining('Omit canvas_id'),
-      data: {
-        reason: 'canvas_not_found',
-        recovery: {
-          hint: expect.stringContaining(
-            'openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate',
-          ),
-        },
-      },
-    });
-  });
-
   it('maps the real registry NotFound for a never-minted, well-formed id to canvas_not_found', async () => {
-    // The framework's own registry, not a hand-built NotFound: the lookup misses before
-    // any provider call, so an empty stub provider carries the rest.
+    // The framework's own registry: the lookup misses before any provider call, so an
+    // empty stub provider carries the rest.
     const provider = { name: 'stub' } as unknown as IDataCanvasProvider;
     mockCanvasInstance = new DataCanvas(
       provider,
@@ -115,78 +89,13 @@ describe('openmeteoDataframeQueryTool', () => {
       wireError(openmeteoDataframeQueryTool, input, { context: { tenantId: 'tenant-query' } }),
     ).resolves.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
-      message: 'Canvas "neverMint1" not found or expired (24 h sliding TTL).',
+      message: 'Canvas not found or expired.',
       data: {
         reason: 'canvas_not_found',
+        canvasId: 'neverMint1',
         recovery: { hint: expect.stringContaining('Re-run openmeteo_get_forecast') },
       },
     });
-  });
-
-  it('rewraps the framework system_catalog_access error with the declared recovery hint', async () => {
-    // Real framework throw shape (sqlGate.assertNoSystemCatalogs): a ValidationError
-    // with data.reason but NO recovery of its own — the tool's declared recovery is
-    // the only possible source of a hint on this path.
-    const mockInstance = {
-      canvasId: 'testCanv01',
-      query: vi
-        .fn()
-        .mockRejectedValue(
-          validationError(
-            'Canvas query references a system catalog: information_schema. System catalogs are not permitted when denySystemCatalogs is enabled.',
-            { reason: 'system_catalog_access', catalog: 'information_schema' },
-          ),
-        ),
-    };
-    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue(mockInstance) };
-    const input = openmeteoDataframeQueryTool.input.parse({
-      canvas_id: 'testCanv01',
-      sql: 'SELECT * FROM information_schema.tables',
-    });
-    await expect(wireError(openmeteoDataframeQueryTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: {
-        reason: 'system_catalog_access',
-        recovery: { hint: expect.stringContaining('openmeteo_dataframe_describe') },
-      },
-    });
-  });
-
-  it('rewraps the framework missing_table error to name openmeteo_dataframe_describe, not framework methods', async () => {
-    // Real framework throw shape (DuckdbProvider query() prepare-error path): a
-    // NotFound whose default recovery names registerTable()/describe(). The tool must
-    // replace that with caller-facing guidance and preserve the offending table name.
-    const mockInstance = {
-      canvasId: 'testCanv01',
-      query: vi.fn().mockRejectedValue(
-        notFound(
-          'Canvas table "spillover_0" does not exist. The table may have expired or been dropped — re-stage it or call describe() to inspect the canvas.',
-          {
-            reason: 'missing_table',
-            tableName: 'spillover_0',
-            recovery: {
-              hint: 'Re-stage the table via registerTable() or call describe() to see what tables are currently available.',
-            },
-          },
-        ),
-      ),
-    };
-    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue(mockInstance) };
-
-    const input = openmeteoDataframeQueryTool.input.parse({
-      canvas_id: 'testCanv01',
-      sql: 'SELECT COUNT(*) FROM spillover_0',
-    });
-
-    const err = await wireError(openmeteoDataframeQueryTool, input);
-    expect(err.code).toBe(JsonRpcErrorCode.NotFound);
-    expect(err.data?.reason).toBe('missing_table');
-    expect(err.message).toContain('spillover_0');
-    expect(err.data?.recovery?.hint).toContain('openmeteo_dataframe_describe');
-    // The framework leak is gone from both the message and the recovery hint.
-    expect(err.data?.recovery?.hint).not.toContain('registerTable');
-    expect(err.data?.recovery?.hint).not.toContain('describe()');
-    expect(err.message).not.toContain('describe()');
   });
 
   it('passes non-target query errors (invalid_sql) through unchanged', async () => {
@@ -955,7 +864,7 @@ describe('openmeteoDataframeQueryTool content[] cell encoding (#66)', () => {
       ['a lone no-break space', NBSP, '&#160;'],
       ['a no-break space between words', `a${NBSP}b`, `a${NBSP}b`],
       ['a single space', ' ', '&#32;'],
-      ['leading and trailing spaces', '  pad  ', '&#32;&#32;pad&#32;&#32;'],
+      ['leading and trailing spaces', '  pad  ', '&#32; pad &#32;'],
       ['a space inside a value', 'a b', 'a b'],
     ])('renders %s on one row the parser cannot trim', (_label, value, cell) => {
       const text = render([{ v: value, n: null }]);
@@ -1744,24 +1653,20 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
       expect(memberExample.endsWith('ORDER BY CAST(time AS TIMESTAMPTZ)')).toBe(true);
     });
 
-    it("displays a selected TIMESTAMPTZ at the server's offset, not the row's, which is why the description sends the local clock to time", async () => {
+    it("reads a TIMESTAMPTZ in UTC, not at the row's offset, which is why the description sends the local clock to time", async () => {
       expect(description).toContain(
-        "A selected TIMESTAMPTZ value displays at this server's own UTC offset, not the location's, so select time for the local clock.",
+        "A TIMESTAMPTZ value reads in UTC, both when selected and inside a date function, not at the location's offset, so use time or its TIMESTAMP cast for the local clock.",
       );
       const rows = await rowsOf(
-        `SELECT time, CAST(time AS TIMESTAMPTZ) AS instant FROM ${tables.sydney} ORDER BY CAST(time AS TIMESTAMPTZ)`,
+        `SELECT time, CAST(time AS TIMESTAMPTZ) AS instant, strftime(CAST(time AS TIMESTAMPTZ), '%d %H') AS part FROM ${tables.sydney} ORDER BY CAST(time AS TIMESTAMPTZ)`,
       );
-      // e.g. "2024-04-06 08:00:00-08" for 2024-04-07T02:00+10:00 on a Seattle host.
-      const shown = rows.map((row) => {
-        const [, clock, offset = ''] =
-          /^(.{19})([+-]\d\d(?::\d\d)?)$/.exec(String(row.instant)) ?? [];
-        const iso = `${clock?.replace(' ', 'T')}${offset}${offset.length === 3 ? ':00' : ''}`;
-        return { epochMs: Date.parse(iso), offset: offset.length === 3 ? `${offset}:00` : offset };
-      });
-      // The same instant as time on every row, but one offset for all four, where the rows carry two.
-      expect(shown.map((s) => s.epochMs)).toEqual(rows.map((row) => Date.parse(String(row.time))));
-      expect(new Set(shown.map((s) => s.offset)).size).toBe(1);
-      expect(shown.some((s, i) => !String(rows[i]?.time).endsWith(s.offset))).toBe(true);
+      // Sydney's April 7 is still April 6 in UTC, whatever zone this process runs in.
+      expect(rows).toEqual([
+        { time: SYDNEY[0], instant: '2024-04-06 14:00:00+00', part: '06 14' },
+        { time: SYDNEY[1], instant: '2024-04-06 15:00:00+00', part: '06 15' },
+        { time: SYDNEY[2], instant: '2024-04-06 16:00:00+00', part: '06 16' },
+        { time: SYDNEY[3], instant: '2024-04-06 17:00:00+00', part: '06 17' },
+      ]);
     });
 
     it.each([
@@ -1846,6 +1751,42 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
         { time: '2026-11-30', over: 1, reporting: 2 },
       ]);
     });
+  });
+
+  it('stages every value of a two-cadence table whose columns open on nulls and whole numbers', async () => {
+    // Each change of shape falls past the first 100 rows, as it does on a wide hourly window.
+    const hourly = hourlyTimes(400).map((time, i) => ({
+      time,
+      temperature_2m: i < 250 ? null : i / 8,
+      precipitation: i < 300 ? 0 : 0.25,
+      weather_code: i % 4,
+    }));
+    const daily = ['2024-01-01', '2024-01-02'].map((time, i) => ({
+      time,
+      sunrise: `${time}T07:57-08:00`,
+      precipitation_sum: i === 0 ? 3 : 2.5,
+    }));
+    const instance = await canvas.acquire(canvasId, createMockContext({ tenantId: TENANT }));
+
+    const { columns, tableName } = await stageSpill(instance, [...hourly, ...daily]);
+
+    expect(columns).toEqual([
+      'time',
+      'temperature_2m',
+      'precipitation',
+      'weather_code',
+      'sunrise',
+      'precipitation_sum',
+    ]);
+    const { rows } = await instance.query(
+      `SELECT * REPLACE (weather_code::DOUBLE AS weather_code) FROM ${tableName} ORDER BY time LIKE '%T%' DESC, time`,
+    );
+    const absent = { sunrise: null, precipitation_sum: null };
+    const absentHourly = { temperature_2m: null, precipitation: null, weather_code: null };
+    expect(rows).toEqual([
+      ...hourly.map((row) => ({ ...row, ...absent })),
+      ...daily.map((row) => ({ ...absentHourly, ...row })),
+    ]);
   });
 
   describe('exact row_count (#72)', () => {
@@ -1979,6 +1920,49 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
       expect(err.data?.reason).toBe(reason);
       expect(query).toHaveBeenCalledTimes(1);
     });
+
+    it.each([
+      [
+        'a missing table',
+        'SELECT * FROM not_staged',
+        'Canvas table "not_staged" does not exist.',
+        'List the staged tables and columns with openmeteo_dataframe_describe',
+      ],
+      [
+        'a missing table whose name is cut',
+        `SELECT * FROM "${'a'.repeat(5000)}"`,
+        'Canvas table "aaaa',
+        'List the staged tables and columns with openmeteo_dataframe_describe',
+      ],
+      [
+        'a system catalog',
+        'SELECT * FROM information_schema.tables',
+        'references a system catalog: information_schema.',
+        'List tables and columns with openmeteo_dataframe_describe instead',
+      ],
+      [
+        'an unknown column',
+        'SELECT nope FROM u',
+        'Referenced column "nope" not found',
+        'Correct what the message names. openmeteo_dataframe_describe lists',
+      ],
+    ])(
+      "answers %s with this tool's recovery, stated once, in place of the framework's default",
+      async (_case, sql, message, recovery) => {
+        const result = await run(sql);
+        const { error } = result.structuredContent as { error: WireError };
+        expect(error.message).toContain(message);
+        expect(error.data?.recovery?.hint.startsWith(recovery)).toBe(true);
+        expect(firstText(result.content).split('Recovery: ')).toHaveLength(2);
+      },
+    );
+  });
+
+  it("keeps the framework's cast recovery for an invalid_sql that asks for one", async () => {
+    const result = await run('SELECT upper(1.5)');
+    const { error } = result.structuredContent as { error: WireError };
+    expect(error.data?.reason).toBe('invalid_sql');
+    expect(error.data?.recovery?.hint).toContain('Cast the value to the type');
   });
 
   describe('paging (#94)', () => {

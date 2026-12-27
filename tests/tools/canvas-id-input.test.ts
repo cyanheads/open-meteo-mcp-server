@@ -103,8 +103,8 @@ const CASES = [
   },
 ] as const;
 
-/** Values no registry mint can produce: wrong length either side, a disallowed character, blank. */
-const MALFORMED = ['x', 'abc123456', 'abc12345678', 'abc/123456', 'abc 123456', ''];
+/** Values no registry mint can produce: wrong length either side, or a disallowed character. */
+const MALFORMED = ['x', 'abc123456', 'abc12345678', 'abc/123456', 'abc 123456'];
 
 type JsonSchemaObject = { properties: Record<string, { pattern?: string }>; required?: string[] };
 
@@ -144,8 +144,15 @@ describe('malformed canvas_id at argument validation', () => {
     upstream.mockReset();
   });
 
-  const matrix = CASES.flatMap(({ tool, rest }) =>
-    MALFORMED.map((canvasId) => ({ name: tool.name, tool, rest, canvasId })),
+  // A blank is refused only where the id is required; elsewhere it reads as omitted, which
+  // blank-optional-fields.test covers.
+  const matrix = CASES.flatMap(({ tool, rest, required }) =>
+    [...MALFORMED, ...(required ? [''] : [])].map((canvasId) => ({
+      name: tool.name,
+      tool,
+      rest,
+      canvasId,
+    })),
   );
 
   it.each(matrix)(

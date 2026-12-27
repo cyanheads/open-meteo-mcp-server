@@ -4,12 +4,12 @@ description: Tool choice, gates, and workflows for the openmeteo_* weather tools
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1.0"
+  version: "1.1.1"
 ---
 
 ## Scope
 
-Modeled, gridded data from Open-Meteo, keyless: deterministic and ensemble forecasts, weekly and monthly outlooks, the reanalysis archive, marine waves, CAMS air quality, GloFAS river discharge, CMIP6 climate projections, terrain elevation, and a geocoder (populated places, countries, some landmarks, and postal codes in some countries). Not here: official watches and warnings, station observations, and weather for a particular day past the ensemble's 35-day ceiling. Past that ceiling there are only departures from normal: weekly ones to the fifth or sixth week after this one, and monthly ones to the sixth month after this one. Never substitute a climate projection for them.
+Modeled, gridded data from Open-Meteo: deterministic and ensemble forecasts, weekly and monthly outlooks, the reanalysis archive, marine waves, CAMS air quality, GloFAS river discharge, CMIP6 climate projections, terrain elevation, and a geocoder (populated places, countries, some landmarks, and postal codes in some countries). Not here: official watches and warnings, station observations, and weather for a particular day past the ensemble's 35-day ceiling. Past that ceiling there are only departures from normal: weekly ones to the fifth or sixth week after this one, and monthly ones to the sixth month after this one. Never substitute a climate projection for them.
 
 | The question | Tool | Not |
 |:--|:--|:--|
@@ -78,7 +78,7 @@ Geocode the town, then move the coordinate offshore of the break (Gate 5). Read 
 
 ### DataCanvas
 
-Results too large to return inline spill automatically to a DataCanvas table (`truncated: true`), and smaller inline-sized results stage too when you pass `stage: true` or an existing `canvas_id` (`truncated: false`); either way the response carries `canvas_id` and `table_name`. Call `openmeteo_dataframe_describe` with `canvas_id` for the staged table and column names before writing SQL, then `openmeteo_dataframe_query` with a read-only query. It returns the first `limit` rows (default 25, at most 10,000), each whole; `row_count` is the exact total and `truncated` says more rows exist, so set `limit` to the rows you need, or page with `LIMIT` / `OFFSET` under an `ORDER BY`. Pass the same `canvas_id` back to stage further results beside the first (whether they spill or fit inline); the tables expire with the canvas. A `canvas_id` that has expired does not by itself fail a weather call: the result goes to a new canvas, and the notice says so. Take the `canvas_id` from the response each time, and repeat the earlier calls with the new one before a join.
+Results too large to return inline spill automatically to a DataCanvas table (`truncated: true`), and smaller inline-sized results stage too when you pass `stage: true` or an existing `canvas_id` (`truncated: false`); either way the response carries `canvas_id` and `table_name`. Call `openmeteo_dataframe_describe` with `canvas_id` for the staged table and column names before writing SQL, then `openmeteo_dataframe_query` with a read-only query. It returns the first `limit` rows (default 25, at most 10,000), each whole; `row_count` is the exact total and `truncated` says more rows exist, so set `limit` to the rows you need, or page with `LIMIT` / `OFFSET` under an `ORDER BY`. Pass the same `canvas_id` back to stage further results beside the first (whether they spill or fit inline); the tables expire with the canvas. A public server that is full can also reclaim a canvas left idle for 10 minutes, before its `expires_at`, so run the SQL soon after staging. A `canvas_id` that is gone does not by itself fail a weather call: the result goes to a new canvas, and the notice says so. Take the `canvas_id` from the response each time, and repeat the earlier calls with the new one before a join.
 
 For per-model columns, stack two windows and turn the model suffix into a value:
 

@@ -212,9 +212,10 @@ describe('openmeteoDataframeDropTool against a real DuckDB canvas', () => {
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
-        message: 'Canvas "neverMint1" not found or expired (24 h sliding TTL).',
+        message: 'Canvas not found or expired.',
         data: {
           reason: 'canvas_not_found',
+          canvasId: 'neverMint1',
           recovery: { hint: expect.stringContaining('Check the canvas_id') },
         },
       },

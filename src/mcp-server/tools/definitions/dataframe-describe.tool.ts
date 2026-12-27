@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvas } from '@/services/canvas-accessor.js';
 
 export const openmeteoDataframeDescribeTool = tool('openmeteo_dataframe_describe', {
@@ -26,10 +26,11 @@ export const openmeteoDataframeDescribeTool = tool('openmeteo_dataframe_describe
     {
       reason: 'canvas_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The canvas_id is unknown or has expired under its 24 h sliding TTL.',
+      when: 'The canvas_id is unknown, or its canvas is gone: expired under the 24 h sliding TTL, or reclaimed after 10 idle minutes by an HTTP server without authentication that reached its canvas limit.',
       recovery:
         'Re-run openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate to stage a fresh canvas, then retry.',
       retryable: false,
+      thrownBy: 'service',
     },
   ],
 
@@ -63,7 +64,11 @@ export const openmeteoDataframeDescribeTool = tool('openmeteo_dataframe_describe
           .describe('A table or view on the canvas: name, kind, row count, and column schema.'),
       )
       .describe('Tables and views registered on this canvas.'),
-    expires_at: z.string().describe('ISO 8601 expiry after the sliding 24 h TTL.'),
+    expires_at: z
+      .string()
+      .describe(
+        'ISO 8601 time the canvas expires unless it is used again (24 h sliding TTL). An HTTP server without authentication that reaches its canvas limit can reclaim a canvas sooner, once it has been idle for 10 minutes.',
+      ),
   }),
 
   async handler(input, ctx) {
@@ -75,20 +80,7 @@ export const openmeteoDataframeDescribeTool = tool('openmeteo_dataframe_describe
       );
     }
 
-    // Rethrow the framework's acquire() NotFound under the tool's own contract —
-    // its generic "omit canvas_id" guidance is wrong here (canvas_id is required
-    // and this tool never creates canvases).
-    const instance = await canvas.acquire(input.canvas_id, ctx).catch((err: unknown) => {
-      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw ctx.fail(
-          'canvas_not_found',
-          `Canvas "${input.canvas_id}" not found or expired (24 h sliding TTL).`,
-          undefined,
-          { cause: err },
-        );
-      }
-      throw err;
-    });
+    const instance = await canvas.acquire(input.canvas_id, ctx);
     const tableInfos = await instance.describe();
 
     ctx.log.info('Dataframe describe executed', {

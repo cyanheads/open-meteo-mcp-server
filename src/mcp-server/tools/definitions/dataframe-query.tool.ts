@@ -227,10 +227,11 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
     {
       reason: 'canvas_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The canvas_id is unknown or has expired under its 24 h sliding TTL.',
+      when: 'The canvas_id is unknown, or its canvas is gone: expired under the 24 h sliding TTL, or reclaimed after 10 idle minutes by an HTTP server without authentication that reached its canvas limit.',
       recovery:
         'Re-run openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate to stage a fresh canvas, then retry.',
       retryable: false,
+      thrownBy: 'service',
     },
     {
       reason: 'system_catalog_access',
@@ -239,6 +240,7 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
       recovery:
         'List tables and columns with openmeteo_dataframe_describe instead — system catalogs are blocked so callers cannot enumerate other staged canvases. When the name the message reports is one of your own — a column alias, CTE name, subquery column, or table alias — rename it and retry.',
       retryable: false,
+      thrownBy: 'service',
     },
     {
       reason: 'missing_table',
@@ -247,6 +249,16 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
       recovery:
         'List the staged tables and columns with openmeteo_dataframe_describe, then reference an existing name — or re-run openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate to stage a fresh canvas.',
       retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_sql',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The SQL failed to parse or prepare: it names a column or function that does not exist, or an operation does not take the types given.',
+      recovery:
+        'Correct what the message names. openmeteo_dataframe_describe lists the columns of every table staged on this canvas_id.',
+      retryable: false,
+      thrownBy: 'service',
     },
     {
       reason: 'result_too_large',
@@ -265,7 +277,7 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
     sql: z
       .string()
       .describe(
-        "Read-only SELECT statement. Reference table names from openmeteo_dataframe_describe; in the examples below, replace <table_name> with a staged table and <column> with one of its columns. time is ISO 8601 text: YYYY-MM-DDTHH:MM±HH:MM on hourly rows, each with the UTC offset its instant observes (a fall-back night reads 2026-11-01T01:00-07:00, then 2026-11-01T01:00-08:00), and YYYY-MM-DD on daily rows; daily sunrise, sunset, moonrise, and moonset carry an offset like hourly time. Date functions need a cast: CAST(time AS TIMESTAMP) keeps the local wall clock and drops the offset, so a repeated fall-back hour reads as one, and CAST(time AS TIMESTAMPTZ) keeps the instant — order rows by it, since text order can put a repeated hour out of sequence. A selected TIMESTAMPTZ value displays at this server's own UTC offset, not the location's, so select time for the local clock. time itself stays text, so WHERE time LIKE '%T%' selects the hourly rows of a table that holds both cadences. Monthly means, by local month: `SELECT strftime(CAST(time AS TIMESTAMP), '%Y-%m') AS month, AVG(<column>) AS mean FROM <table_name> GROUP BY month ORDER BY month`. An openmeteo_get_ensemble table carries one column per member (precipitation_member01, precipitation_member02, …) beside the unsuffixed control run, as does an openmeteo_get_flood table from a call with ensemble: true (river_discharge_member01 … river_discharge_member50 beside the river_discharge control run, matched by '^river_discharge_member\\d+$'); count members per row with `SELECT time, list_count(list_filter([*COLUMNS('^precipitation_member\\d+$')], lambda x: x > 0.5)) AS members_over, list_count([*COLUMNS('^precipitation_member\\d+$')]) AS members_reporting FROM <table_name> ORDER BY CAST(time AS TIMESTAMPTZ)` — the anchored pattern leaves out the control column, and members_reporting is the per-row denominator, since rows past a model's last forecast hour carry no member values. A table from a call that named several models ends every column in the model's name (precipitation_member01_ncep_gefs025, control run precipitation_ncep_gefs025), where that pattern matches nothing: put the model in it, '^precipitation_member\\d+_ncep_gefs025$', and count each model on its own. Write lambdas with the lambda x: syntax.",
+        "Read-only SELECT statement. Reference table names from openmeteo_dataframe_describe; in the examples below, replace <table_name> with a staged table and <column> with one of its columns. time is ISO 8601 text: YYYY-MM-DDTHH:MM±HH:MM on hourly rows, each with the UTC offset its instant observes (a fall-back night reads 2026-11-01T01:00-07:00, then 2026-11-01T01:00-08:00), and YYYY-MM-DD on daily rows; daily sunrise, sunset, moonrise, and moonset carry an offset like hourly time. Date functions need a cast: CAST(time AS TIMESTAMP) keeps the local wall clock and drops the offset, so a repeated fall-back hour reads as one, and CAST(time AS TIMESTAMPTZ) keeps the instant — order rows by it, since text order can put a repeated hour out of sequence. A TIMESTAMPTZ value reads in UTC, both when selected and inside a date function, not at the location's offset, so use time or its TIMESTAMP cast for the local clock. time itself stays text, so WHERE time LIKE '%T%' selects the hourly rows of a table that holds both cadences. Monthly means, by local month: `SELECT strftime(CAST(time AS TIMESTAMP), '%Y-%m') AS month, AVG(<column>) AS mean FROM <table_name> GROUP BY month ORDER BY month`. An openmeteo_get_ensemble table carries one column per member (precipitation_member01, precipitation_member02, …) beside the unsuffixed control run, as does an openmeteo_get_flood table from a call with ensemble: true (river_discharge_member01 … river_discharge_member50 beside the river_discharge control run, matched by '^river_discharge_member\\d+$'); count members per row with `SELECT time, list_count(list_filter([*COLUMNS('^precipitation_member\\d+$')], lambda x: x > 0.5)) AS members_over, list_count([*COLUMNS('^precipitation_member\\d+$')]) AS members_reporting FROM <table_name> ORDER BY CAST(time AS TIMESTAMPTZ)` — the anchored pattern leaves out the control column, and members_reporting is the per-row denominator, since rows past a model's last forecast hour carry no member values. A table from a call that named several models ends every column in the model's name (precipitation_member01_ncep_gefs025, control run precipitation_ncep_gefs025), where that pattern matches nothing: put the model in it, '^precipitation_member\\d+_ncep_gefs025$', and count each model on its own. Write lambdas with the lambda x: syntax.",
       ),
     /**
      * Both the advertised `maximum` and the description are getters, read each time the
@@ -346,20 +358,7 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
       );
     }
 
-    // Rethrow the framework's acquire() NotFound under the tool's own contract —
-    // its generic "omit canvas_id" guidance is wrong here (canvas_id is required
-    // and this tool never creates canvases).
-    const instance = await canvas.acquire(input.canvas_id, ctx).catch((err: unknown) => {
-      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw ctx.fail(
-          'canvas_not_found',
-          `Canvas "${input.canvas_id}" not found or expired (24 h sliding TTL).`,
-          undefined,
-          { cause: err },
-        );
-      }
-      throw err;
-    });
+    const instance = await canvas.acquire(input.canvas_id, ctx);
 
     /*
      * In strict mode the schema already rejected an over-cap limit; while clamping, one is
@@ -380,34 +379,12 @@ export const openmeteoDataframeQueryTool = tool('openmeteo_dataframe_query', {
     }
 
     const queryOptions = { signal: ctx.signal, denySystemCatalogs: true };
-    // Rewrap the framework's query-level errors under this tool's own contracts so
-    // the declared recovery hints reach the wire. The framework's system_catalog_access
-    // throw carries no recovery of its own, and its missing_table recovery names
-    // framework methods (registerTable()/describe()) instead of this server's tools.
-    // Every other McpError (invalid_sql, sql_read_only, denied_function, a TTL-expired
-    // canvas_not_found, …) passes through with its original code and data.reason.
-    // Every message relayed, and each string data field, is held to 2,000 characters.
+    // The framework's errors keep their own code, reason, and message. Its default recovery
+    // for a reason declared above gives way to the declared one, which names this server's
+    // tools. Every message relayed, and each string data field, is held to 2,000 characters.
     const result = await instance
       .query(input.sql, { ...queryOptions, rowLimit })
       .catch((err: unknown) => {
-        if (err instanceof McpError && err.data?.reason === 'system_catalog_access') {
-          throw ctx.fail('system_catalog_access', cutErrorText(err.message), undefined, {
-            cause: err,
-          });
-        }
-        if (err instanceof McpError && err.data?.reason === 'missing_table') {
-          const tableName = err.data.tableName;
-          const named =
-            typeof tableName === 'string' ? `Table "${tableName}"` : 'The referenced table';
-          throw ctx.fail(
-            'missing_table',
-            cutErrorText(
-              `${named} is not staged on canvas "${input.canvas_id}". Use the exact table_name returned by openmeteo_get_forecast, openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate, or call openmeteo_dataframe_describe to list staged tables. It may also have expired (24 h sliding TTL) or been dropped.`,
-            ),
-            undefined,
-            { cause: err },
-          );
-        }
         throw boundRelayedError(err);
       });
 

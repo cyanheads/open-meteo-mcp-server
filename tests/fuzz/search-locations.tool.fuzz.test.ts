@@ -5,7 +5,7 @@
 
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { fuzzTool } from '@cyanheads/mcp-ts-core/testing/fuzz';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { openmeteoSearchLocationsTool } from '@/mcp-server/tools/definitions/search-locations.tool.js';
 
@@ -67,7 +67,7 @@ it('sends a searchable name cleaned first, then at most once as typed, in each l
   const visible = (text: string) => [...text].filter((ch) => !SEPARATORS.includes(ch)).join('');
 
   await fc.assert(
-    fc.asyncProperty(
+    fc.property(
       fc.array(fc.constantFrom(...WORDS, ',', '-', '?', '🗽', ...SEPARATORS), {
         minLength: 1,
         maxLength: 14,

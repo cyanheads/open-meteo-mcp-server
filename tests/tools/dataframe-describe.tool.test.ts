@@ -9,10 +9,12 @@ import {
   DEFAULT_CANVAS_REGISTRY_OPTIONS,
   type IDataCanvasProvider,
 } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoDataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
+import { openmeteoDataframeDropTool } from '@/mcp-server/tools/definitions/dataframe-drop.tool.js';
+import { openmeteoDataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { firstText } from '../helpers/content.js';
 import { wireError } from '../helpers/wire-error.js';
 
@@ -52,34 +54,7 @@ describe('openmeteoDataframeDescribeTool', () => {
     });
   });
 
-  it('rethrows the framework acquire() NotFound as canvas_not_found with the tool recovery', async () => {
-    // Framework message on unknown/expired id — its "omit canvas_id" guidance is
-    // wrong for this tool (canvas_id is required) and must not leak through.
-    mockCanvasInstance = {
-      acquire: vi.fn().mockRejectedValue(
-        notFound('Canvas not found or expired. Omit canvas_id to start a new canvas.', {
-          canvasId: 'fakeCanvas',
-        }),
-      ),
-    };
-    const input = openmeteoDataframeDescribeTool.input.parse({
-      canvas_id: 'fakeCanvas',
-    });
-    await expect(wireError(openmeteoDataframeDescribeTool, input)).resolves.toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      message: expect.not.stringContaining('Omit canvas_id'),
-      data: {
-        reason: 'canvas_not_found',
-        recovery: {
-          hint: expect.stringContaining(
-            'openmeteo_get_historical, openmeteo_get_marine, openmeteo_get_air_quality, openmeteo_get_ensemble, openmeteo_get_flood, or openmeteo_get_climate',
-          ),
-        },
-      },
-    });
-  });
-
-  it('passes non-NotFound acquire() errors through unchanged', async () => {
+  it('passes acquire() errors through unchanged', async () => {
     const upstream = new McpError(JsonRpcErrorCode.InternalError, 'DuckDB init failed.');
     mockCanvasInstance = { acquire: vi.fn().mockRejectedValue(upstream) };
     const ctx = createMockContext({ errors: openmeteoDataframeDescribeTool.errors });
@@ -166,17 +141,19 @@ describe('openmeteoDataframeDescribeTool', () => {
 });
 
 /**
- * The same acquire() mapping against the framework's real registry rather than a
- * hand-built NotFound, so the throw shape under test is the one the framework emits.
- * A well-formed id that was never minted and one whose sliding TTL lapsed both fail
- * inside the registry lookup — before the provider is reached — so a stub provider
- * carries everything past that point.
+ * A canvas that is not there, against the framework's real registry, whose throw carries a
+ * default recovery the tool's declared one replaces. A well-formed id that was never
+ * minted, one whose sliding TTL lapsed, and one whose canvas was reclaimed all fail inside
+ * the registry lookup — before the provider is reached — so a stub provider carries
+ * everything past that point.
  */
 describe('openmeteoDataframeDescribeTool against the real canvas registry', () => {
   const TENANT = 'tenant-describe';
   let now: number;
 
-  function realCanvas(): DataCanvas {
+  function realCanvas(
+    options: Partial<typeof DEFAULT_CANVAS_REGISTRY_OPTIONS> & { reclaimIdleMs?: number } = {},
+  ): DataCanvas {
     const provider = {
       name: 'stub',
       initCanvas: vi.fn().mockResolvedValue(undefined),
@@ -186,7 +163,7 @@ describe('openmeteoDataframeDescribeTool against the real canvas registry', () =
     } as unknown as IDataCanvasProvider;
     const registry = new CanvasRegistry(
       provider,
-      { ...DEFAULT_CANVAS_REGISTRY_OPTIONS, sweeperIntervalMs: 0 },
+      { ...DEFAULT_CANVAS_REGISTRY_OPTIONS, sweeperIntervalMs: 0, ...options },
       () => now,
     );
     return new DataCanvas(provider, registry);
@@ -207,9 +184,50 @@ describe('openmeteoDataframeDescribeTool against the real canvas registry', () =
       wireError(openmeteoDataframeDescribeTool, input, { context: { tenantId: TENANT } }),
     ).resolves.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
-      message: 'Canvas "neverMint1" not found or expired (24 h sliding TTL).',
+      message: 'Canvas not found or expired.',
+      data: {
+        reason: 'canvas_not_found',
+        canvasId: 'neverMint1',
+        retryable: false,
+        recovery: { hint: toolRecovery },
+      },
+    });
+  });
+
+  it('maps a canvas reclaimed before its expires_at to canvas_not_found', async () => {
+    // How the framework builds the pool over HTTP without authentication.
+    const canvas = realCanvas({ maxCanvasesPerTenant: 1, reclaimIdleMs: 600_000 });
+    mockCanvasInstance = canvas;
+    const ctx = createMockContext({ tenantId: TENANT });
+    const idle = await canvas.acquire(undefined, ctx);
+    now += 600_000;
+    await canvas.acquire(undefined, ctx);
+
+    expect(Date.parse(idle.expiresAt)).toBeGreaterThan(now);
+    await expect(
+      wireError(
+        openmeteoDataframeDescribeTool,
+        { canvas_id: idle.canvasId },
+        { context: { tenantId: TENANT } },
+      ),
+    ).resolves.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
       data: { reason: 'canvas_not_found', recovery: { hint: toolRecovery } },
     });
+  });
+
+  it('puts an early reclaim on an HTTP server without authentication, since stdio never does it', () => {
+    const texts = [
+      openmeteoDataframeDescribeTool,
+      openmeteoDataframeQueryTool,
+      openmeteoDataframeDropTool,
+    ].map((tool) => tool.errors?.find(({ reason }) => reason === 'canvas_not_found')?.when ?? '');
+    for (const text of [
+      ...texts,
+      openmeteoDataframeDescribeTool.output.shape.expires_at.description ?? '',
+    ]) {
+      expect(text).toMatch(/\ban HTTP server without authentication\b/i);
+    }
   });
 
   it('resolves a minted id, then maps it to canvas_not_found once its TTL lapses', async () => {
@@ -250,7 +268,7 @@ describe('openmeteoDataframeDescribeTool against the real canvas registry', () =
       },
     });
     const text = firstText(result.content);
-    expect(text).toContain('Canvas "neverMint1" not found or expired');
+    expect(text).toContain('Canvas not found or expired.');
     expect(text).toContain('Recovery: Re-run openmeteo_get_forecast');
     expect(text).toContain('reason canvas_not_found');
   });
