@@ -98,9 +98,8 @@ describe('openmeteoDataframeQueryTool', () => {
     });
   });
 
-  it('passes non-target query errors (invalid_sql) through unchanged', async () => {
-    // A ValidationError with a different reason must not be reclassified — consumers
-    // key on code + data.reason, and the binder detail must survive.
+  it('passes a framework query error through with its code, reason, and data', async () => {
+    // Consumers key on code + data.reason, and the binder detail must survive.
     const mockInstance = {
       canvasId: 'testCanv01',
       query: vi.fn().mockRejectedValue(

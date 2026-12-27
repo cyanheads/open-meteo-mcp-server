@@ -61,8 +61,9 @@ const RESPONSE_SCAFFOLD_CHARS = 3_500;
 /**
  * Characters of the reserve that a long notice leaves to the rest of it: about 1,800 for
  * the scalar fields and `format()`'s lines on the widest response, a forecast echoing every
- * advertised model, and about 500 for the sentences added once the budget is set, which
- * are the canvas pointer with a lost canvas's, or {@link noCanvasNotice}.
+ * advertised model, and about 700 for the sentences added once the budget is set, which
+ * are the canvas pointer with a lost canvas's, or {@link noCanvasNotice} with the one that
+ * says a preview starts past withheld values.
  */
 const BESIDE_NOTICE_CHARS = 2_500;
 

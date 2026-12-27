@@ -23,9 +23,9 @@ import * as definitions from '@/mcp-server/tools/definitions/index.js';
  * upstream-calling tool but elevation, which cannot build an over-long URL;
  * `input_rejected` on an enveloped 400 from the geocoding and elevation endpoints only;
  * and `coverage_gap` only on the six tools whose endpoint can answer a coordinate with
- * no data. The framework's DataCanvas raises `canvas_not_found`, `missing_table`, and
- * `system_catalog_access` for the dataframe tools. Every other declared reason is thrown
- * by the handler itself.
+ * no data. The framework's DataCanvas raises `canvas_not_found`, `invalid_sql`,
+ * `missing_table`, and `system_catalog_access` for the dataframe tools. Every other declared
+ * reason is thrown by the handler itself.
  */
 const UPSTREAM = [
   'rate_limited',
