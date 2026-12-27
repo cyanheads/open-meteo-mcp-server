@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Paid Open-Meteo plans via OPEN_METEO_API_KEY, wrong evapotranspiration values returned as null, and blank optional fields read as unset on read-only tools.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-22
 
 New openmeteo_get_seasonal tool for monthly and weekly outlooks, plus documented postal-code search, advertised moon variables and new models, and fixes for lost canvas IDs, discontinued models, polar day and night, and messy location names.

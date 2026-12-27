@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.7.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/open-meteo-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/open-meteo-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/open-meteo-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.8.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/open-meteo-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/open-meteo-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/open-meteo-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Global weather from Open-Meteo: forecasts, history back to 1940, marine conditions, air quality, probabilistic ensembles, monthly and weekly outlooks, river discharge, and climate projections. Look up any place by name or postal code, pull hourly and daily variables, and run SQL over large results. No API key required.
+Global weather from Open-Meteo: forecasts, history back to 1940, marine conditions, air quality, probabilistic ensembles, monthly and weekly outlooks, river discharge, and climate projections. Look up any place by name or postal code, pull hourly and daily variables, and run SQL over large results. No API key is needed for non-commercial use, and a paid Open-Meteo plan is supported.
 
 ### Tools
 
@@ -114,7 +114,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 ### `openmeteo_get_elevation` <sub>tool</sub>
 
 - Parallel `latitudes[]` / `longitudes[]` arrays of up to 1,000 pairs; unequal lengths fail as `coordinate_count_mismatch`, compared on the full arrays
-- Samples the first 100 pairs (the Elevation API's per-request limit) in one upstream request; `unprocessed_count` says how many were left and `next_offset` is where to resume — resubmit `latitudes.slice(next_offset)` and `longitudes.slice(next_offset)` until `next_offset` is `null`. A call of 100 or fewer returns `0` / `null`. Each sampled pair counts as one call against Open-Meteo's per-IP limits (600 a minute), so a seventh 100-pair slice inside one minute comes back `rate_limited`
+- Samples the first 100 pairs (the Elevation API's per-request limit) in one upstream request; `unprocessed_count` says how many were left and `next_offset` is where to resume — resubmit `latitudes.slice(next_offset)` and `longitudes.slice(next_offset)` until `next_offset` is `null`. A call of 100 or fewer returns `0` / `null`. On the free API each sampled pair counts as one call against the per-IP limits (600 a minute), so a seventh 100-pair slice inside one minute comes back `rate_limited`
 - `elevations[]` in input order, each `{ latitude, longitude, elevation_m }` from the Copernicus DEM (~90 m); `elevation_m` is `null` where the DEM has no value (latitude 90), without failing the rest of the call
 
 ---
@@ -167,7 +167,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 ### `openmeteo_dataframe_describe` <sub>tool</sub>
 
 - Takes the `canvas_id` a spilled or explicitly staged weather tool returned; lists each table's `name`, `kind`, `row_count`, and columns (name, type, nullability), plus the canvas `expires_at`
-- Fails as `canvas_not_enabled` when canvas is off, or `canvas_not_found` when the ID is unknown or past its 24-hour sliding TTL
+- Fails as `canvas_not_enabled` when canvas is off, or `canvas_not_found` when the ID is unknown, past its 24-hour sliding TTL, or reclaimed after 10 idle minutes by an HTTP server without authentication that reached its canvas limit
 
 ---
 
@@ -176,7 +176,7 @@ The server also publishes an agent skill, `open-meteo-guide` (`skill://open-mete
 - `canvas_id` plus a read-only `SELECT` against the staged `table_name`; `rows` holds the first `limit` rows (default 25, each whole, values never cut). A larger `limit`, however large, returns at most 10,000 rows (or `CANVAS_DEFAULT_ROW_LIMIT` when lower) and a `notice` says so. `row_count` is the exact total and `truncated` is `true` when it exceeds `rows`; page with `OFFSET <rows.length>` under an `ORDER BY`
 - A page's size rests on `limit` and the columns selected, so from a member-suffixed ensemble table select the columns the question needs rather than `SELECT *`. One response carries at most 8,000,000 characters of row data (the rows written as JSON, a character that needs escaping counted at its escaped length); a larger page is refused as `result_too_large`, never cut, and the message says how many leading rows fit
 - If the count fails or runs past 5 seconds, rows still return, `row_count` is a lower bound, and `count_error` names the reason (e.g. `count_timeout`)
-- Fails as `canvas_not_enabled`, `canvas_not_found`, `missing_table`, `system_catalog_access` (system catalogs are blocked, and so is a DuckDB metadata view's name such as `pg_class` used as a column alias, CTE name, or table alias), or `result_too_large`. An error message relayed from the query engine is cut to 2,000 characters, keeping its code and `reason`
+- Fails as `canvas_not_enabled`, `canvas_not_found`, `missing_table`, `invalid_sql`, `system_catalog_access` (system catalogs are blocked, and so is a DuckDB metadata view's name such as `pg_class` used as a column alias, CTE name, or table alias), or `result_too_large`. An error message relayed from the query engine is cut to 2,000 characters, keeping its code and `reason`
 
 ---
 
@@ -192,7 +192,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Open-Meteo-specific:
 
-- No API key for non-commercial use; commercial use requires Open-Meteo's paid API tier
+- No API key for non-commercial use; commercial use requires a paid Open-Meteo plan, which `OPEN_METEO_API_KEY` turns on (see [Paid plans](#paid-plans))
 - Columnar API responses reshaped into per-timestamp records with `*_units` maps, on the same variable names across forecast and archive
 - DataCanvas spillover and explicit staging on every weather tool but `openmeteo_get_seasonal`: with `CANVAS_PROVIDER_TYPE=duckdb` (the default) an over-budget result spills to a DuckDB table (`canvas_id`, `table_name`, `truncated: true`), and passing `stage: true` or an existing `canvas_id` stages inline-sized results too (`canvas_id`, `table_name`, `truncated: false`); an unknown or expired `canvas_id` stages on a fresh canvas with a `notice`; if explicit inline staging cannot run (canvas disabled, a `current_variables`-only call with no hourly/daily rows, or a lost `canvas_id` while the canvas limit leaves no room for a new one), all inline rows still return with a `notice`. With `none`, an over-budget result returns a bounded preview and `truncated: true`
 - `models` on the forecast, historical, marine, ensemble, climate, and flood tools is not an allowlist, so a model Open-Meteo adds later works without a server update
@@ -200,10 +200,11 @@ Open-Meteo-specific:
 Agent-friendly output:
 
 - Location-first workflow: `openmeteo_search_locations` returns the IANA `timezone` alongside coordinates, ready for the `timezone` input of every weather tool that has one (default `auto` on forecast, historical, marine, air quality, and ensemble; `GMT` on flood and climate to preserve original daily model dates)
-- Variable and model lists take an array or one comma-joined string (`"temperature_2m,precipitation"`), and a comma inside an array element splits the same way; the `*_variables` fields also answer to Open-Meteo's own `current`, `hourly`, and `daily` keys where the tool has the field, and `forecast_days` to `days` on the forecast tool
+- Variable and model lists take an array or one comma-joined string (`"temperature_2m,precipitation"`), and a comma inside an array element splits the same way; the `*_variables` fields also answer to Open-Meteo's own `current`, `hourly`, and `daily` keys where the tool has the field, and `forecast_days` to `days` on the forecast tool. `openmeteo_search_locations` takes `query`, `countryCode`, and `limit` for `name`, `country`, and `count`
+- An optional field sent as `""`, as a form client does for one left empty, reads as unset on every read-only tool
 - Offset-suffixed times: hourly `time`, `current.time`, and daily `sunrise`, `sunset`, `moonrise`, and `moonset` are ISO 8601 with the UTC offset their own instant observes in the response `timezone` (`2026-11-01T01:00-08:00`), so a daylight-saving change inside the window reads correctly and a repeated fall-back hour stays two distinct rows. The forecast, historical, marine, air-quality, and ensemble tools return `utc_offset_seconds`, the offset Open-Meteo applied when it answered, at which it bounds every daily row, so the `notice` names the dates whose daily aggregates do not run midnight to midnight local time. Daily `time` stays `YYYY-MM-DD`. A time zone the runtime cannot resolve (`EST5EDT`), or one this server's time-zone data gives another offset than Open-Meteo applied when it answered, renders every time at `utc_offset_seconds`, and the `notice` says so. On a date the sun stays up or down, daily `sunrise` and `sunset` are 00:00 at that offset, not events, and the `notice` names the dates
-- Typed rejections: `variable_wrong_cadence` (names the correct field), `request_too_large` (names the inputs to narrow), `request_too_long` (HTTP 414: the URL built from a call's text inputs is longer than Open-Meteo accepts; the recovery names the inputs to shorten), `input_rejected` (Open-Meteo's HTTP 400 on the geocoding or elevation endpoint, quoting its reason), `coverage_gap` (a coordinate outside the dataset's grid or the model's domain), `date_out_of_range` (a date outside the range the forecast, archive, marine, air-quality, climate, or flood endpoint accepts), and `rate_limited`; only `Too many concurrent requests` is retried first. An outage that outlasts three attempts fails as `upstream_unavailable`, or `upstream_timeout` when the last attempt timed out. `upstream_rejected` is a 4xx from the configured endpoint, or a layer in front of it, that is not an input rejection, an over-long request, or a request timeout; it fails on the first attempt and is not retried. A text input holding a lone UTF-16 surrogate is rejected before any request, naming the field
-- Request URLs never appear in error data or client-visible logs
+- Typed rejections: `variable_wrong_cadence` (names the correct field), `request_too_large` (names the inputs to narrow), `request_too_long` (HTTP 414: the URL built from a call's text inputs is longer than Open-Meteo accepts; the recovery names the inputs to shorten), `input_rejected` (Open-Meteo's HTTP 400 on the geocoding or elevation endpoint, quoting its reason), `coverage_gap` (a coordinate outside the dataset's grid or the model's domain), `date_out_of_range` (a date outside the range the forecast, archive, marine, air-quality, climate, or flood endpoint accepts), and `rate_limited`; only `Too many concurrent requests` is retried first. An outage that outlasts three attempts fails as `upstream_unavailable`, or `upstream_timeout` when the last attempt timed out. `upstream_rejected` is a redirect that was not followed, or a 4xx from the configured endpoint, or a layer in front of it, that is not an input rejection, an over-long request, or a request timeout; it fails on the first attempt and is not retried. With a paid plan, `api_key_rejected`, `plan_required`, and `plan_quota_exhausted` say what Open-Meteo refused about the key (see [Paid plans](#paid-plans)). A text input holding a lone UTF-16 surrogate is rejected before any request, naming the field
+- The server adds no request URL, API key, or base-URL credentials to an error or a log
 - One `notice` per response for what the data alone won't show: unserved variable names, nulls outside a dataset's coverage, and where spilled rows went
 
 ## Getting started
@@ -233,14 +234,15 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-No API key is required for non-commercial use; commercial use requires [Open-Meteo's paid API tier](https://open-meteo.com/en/pricing). For Docker or a source build, see [Running the server](#running-the-server).
+No API key is required for non-commercial use; commercial use requires a [paid Open-Meteo plan](#paid-plans). For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
-Every variable is optional. A `*_BASE_URL` must be an `http://` or `https://` URL, and an invalid value in any variable stops startup with a message naming it.
+Every variable is optional. A `*_BASE_URL` must be an `http://` or `https://` URL without a `#fragment`, and an invalid value in any variable stops startup with a message naming it. A base URL can carry percent-encoded credentials (`https://user:password@host`), which are sent to that base URL as HTTP Basic auth.
 
 | Variable | Description | Default |
 |:---|:---|:---|
+| `OPEN_METEO_API_KEY` | API key of a paid Open-Meteo plan. See [Paid plans](#paid-plans). | unset (free API) |
 | `OPEN_METEO_API_BASE_URL` | Forecast and elevation API base URL. | `https://api.open-meteo.com` |
 | `OPEN_METEO_ARCHIVE_BASE_URL` | Historical archive API base URL. | `https://archive-api.open-meteo.com` |
 | `OPEN_METEO_MARINE_BASE_URL` | Marine API base URL. | `https://marine-api.open-meteo.com` |
@@ -266,6 +268,14 @@ Every variable is optional. A `*_BASE_URL` must be an `http://` or `https://` UR
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
 
+### Paid plans
+
+The free API is the default and covers non-commercial use. Commercial use requires a [paid Open-Meteo plan](https://open-meteo.com/en/pricing): set `OPEN_METEO_API_KEY` to its key, and every request goes to Open-Meteo's `customer-` hosts with the key in a header.
+
+- `openmeteo_get_historical`, `openmeteo_get_climate`, `openmeteo_get_ensemble`, `openmeteo_get_seasonal`, and `_previous_dayN` variables on `openmeteo_get_forecast` need the Professional plan or higher. On a smaller plan they fail as `plan_required`
+- Every caller of a shared deployment spends the operator's monthly allowance, so put [authentication](#configuration) in front of a public one
+- The key is sent only to hosts under `open-meteo.com`. A base URL on any other host, such as a proxy or a self-hosted Open-Meteo, is used as written and never receives it
+
 ### Usage reports
 
 Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
@@ -276,7 +286,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 

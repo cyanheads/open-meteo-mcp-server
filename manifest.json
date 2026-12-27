@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "open-meteo-mcp-server",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "license": "Apache-2.0",
   "description": "Geocode places, fetch global weather forecasts, historical climate, marine conditions, air quality, and terrain elevation via MCP. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },
@@ -15,8 +15,19 @@
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
-        "CANVAS_PROVIDER_TYPE": "none"
+        "CANVAS_PROVIDER_TYPE": "none",
+        "OPEN_METEO_API_KEY": "${user_config.open_meteo_api_key}"
       }
+    }
+  },
+  "user_config": {
+    "open_meteo_api_key": {
+      "type": "string",
+      "title": "Open-Meteo API Key",
+      "description": "Optional. API key of a paid Open-Meteo plan, which commercial use requires. Leave blank to use the free API. Plans: https://open-meteo.com/en/pricing",
+      "required": false,
+      "sensitive": true,
+      "default": ""
     }
   },
   "compatibility": {

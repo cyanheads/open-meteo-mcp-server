@@ -1,6 +1,6 @@
 # open-meteo-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 06:03:50
+Generated on: 2026-12-27 19:31:49
 
 ```text
 open-meteo-mcp-server/
@@ -31,6 +31,7 @@ open-meteo-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -139,7 +140,6 @@ open-meteo-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -177,6 +177,7 @@ open-meteo-mcp-server/
 │   │       ├── date-runs.ts
 │   │       ├── discontinued-models.ts
 │   │       ├── elevation-input.ts
+│   │       ├── evapotranspiration.ts
 │   │       ├── instant-offsets.ts
 │   │       ├── integer-check.ts
 │   │       ├── member-columns.ts
@@ -198,6 +199,7 @@ open-meteo-mcp-server/
 │   ├── services/
 │   │   ├── open-meteo/
 │   │   │   ├── coverage-gap.ts
+│   │   │   ├── key-refusal.ts
 │   │   │   ├── open-meteo-service.ts
 │   │   │   ├── previous-runs.ts
 │   │   │   └── types.ts
@@ -209,6 +211,7 @@ open-meteo-mcp-server/
 │   ├── fuzz/
 │   │   └── search-locations.tool.fuzz.test.ts
 │   ├── helpers/
+│   │   ├── cause-chain.ts
 │   │   ├── commonmark.ts
 │   │   ├── content.ts
 │   │   ├── cpu-time.ts
@@ -234,11 +237,14 @@ open-meteo-mcp-server/
 │   │   └── packaging-entry-regex-sync.test.ts
 │   ├── services/
 │   │   ├── coverage-gap.test.ts
+│   │   ├── key-refusal.test.ts
+│   │   ├── open-meteo-service-credentials.test.ts
 │   │   ├── open-meteo-service-redaction.test.ts
 │   │   └── open-meteo-service.test.ts
 │   ├── smoke/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
+│       ├── blank-optional-fields.test.ts
 │       ├── canvas-id-input.test.ts
 │       ├── canvas-preview.test.ts
 │       ├── cell-selection.test.ts
@@ -252,6 +258,7 @@ open-meteo-mcp-server/
 │       ├── discontinued-models.test.ts
 │       ├── elevation-input.test.ts
 │       ├── error-contract.test.ts
+│       ├── evapotranspiration.test.ts
 │       ├── get-air-quality.tool.test.ts
 │       ├── get-climate.tool.test.ts
 │       ├── get-elevation.tool.test.ts

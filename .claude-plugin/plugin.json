@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "open-meteo-mcp-server",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Geocode places, fetch global weather forecasts, historical climate, marine conditions, air quality, and terrain elevation via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
@@ -29,12 +29,22 @@
     "geocoding",
     "elevation"
   ],
+  "userConfig": {
+    "open_meteo_api_key": {
+      "type": "string",
+      "title": "Open-Meteo API key",
+      "description": "Optional. API key of a paid Open-Meteo plan, which commercial use requires. Leave blank to use the free API. Plans: https://open-meteo.com/en/pricing",
+      "sensitive": true,
+      "default": ""
+    }
+  },
   "mcpServers": {
     "open-meteo-mcp-server": {
       "command": "npx",
       "args": ["-y", "@cyanheads/open-meteo-mcp-server"],
       "env": {
-        "MCP_TRANSPORT_TYPE": "stdio"
+        "MCP_TRANSPORT_TYPE": "stdio",
+        "OPEN_METEO_API_KEY": "${user_config.open_meteo_api_key}"
       }
     }
   }
