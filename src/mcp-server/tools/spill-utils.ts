@@ -138,6 +138,12 @@ export interface CarriedWhole {
    */
   readonly current?: Record<string, unknown> | undefined;
   /**
+   * Any other whole payload carried inline beside the rows (such as `nearby_cells` on
+   * `openmeteo_get_flood`), charged at its serialized JSON length against
+   * {@link INLINE_CHARS} alongside `current` and the unit maps.
+   */
+  readonly extra?: unknown;
+  /**
    * `NoticeComposer.chars` once every sentence but the staging ones is in it. A call
    * comparing several models can draw more than 6,000 characters.
    */
@@ -161,15 +167,16 @@ const unitsCost = (units: UnitsMap | undefined): number =>
  * fan-outs still spill reliably.
  */
 export function inlineBudget<T extends readonly (UnitsMap | undefined)[]>(
-  { current, noticeChars = 0 }: CarriedWhole,
+  { current, extra, noticeChars = 0 }: CarriedWhole,
   ...unitMaps: T
 ): InlineBudget<{ [K in keyof T]: UnitsMap | undefined }> {
   const reserve = Math.max(RESPONSE_SCAFFOLD_CHARS, BESIDE_NOTICE_CHARS + noticeChars);
   const currentCost = current ? JSON.stringify(current).length : 0;
+  const extraCost = extra !== undefined ? (JSON.stringify(extra)?.length ?? 0) : 0;
   const total = unitMaps.reduce<number>((chars, units) => chars + unitsCost(units), 0);
   return {
     units: unitMaps as unknown as { [K in keyof T]: UnitsMap | undefined },
-    rowBudget: Math.max(MIN_ROW_CHARS, INLINE_CHARS - reserve - currentCost - total),
+    rowBudget: Math.max(MIN_ROW_CHARS, INLINE_CHARS - reserve - currentCost - extraCost - total),
   };
 }
 
@@ -416,7 +423,7 @@ export function canvasPointerLine(canvasId: string, tableName: string, truncated
  * rows without model data, or `undefined` when the first row carries some or no row does.
  */
 function cadencePreviewSkipSentence(
-  cadence: 'hourly' | 'daily',
+  cadence: 'hourly' | 'minutely_15' | 'daily',
   records: readonly TimeRecord[] | undefined,
 ): string | undefined {
   if (!records || records.length === 0) return undefined;
@@ -427,14 +434,16 @@ function cadencePreviewSkipSentence(
     skipped === 1
       ? '1 row before it has none and is'
       : `${skipped} rows before it have none and are`;
-  return `The ${cadence} preview starts at ${firstTime}, the first row with model data; the ${skippedText} on the canvas.`;
+  const label = cadence === 'minutely_15' ? '15-minute' : cadence;
+  return `The ${label} preview starts at ${firstTime}, the first row with model data; the ${skippedText} on the canvas.`;
 }
 
 /**
  * Disclosure for a **truncated** staged preview (`truncated: true`) when
  * {@link boundedPreview} / {@link boundedPreviewByCadence} skipped one or more leading rows
- * without model data. Emits one sentence per affected cadence (hourly then daily), or
- * `undefined` when every requested cadence either opens with model data or holds none.
+ * without model data. Emits one sentence per affected cadence (hourly / 15-minute then
+ * daily), or `undefined` when every requested cadence either opens with model data or holds
+ * none.
  *
  * Call ONLY on the truncated canvas-staged branch — never on an inline-staged response
  * (`truncated: false`, where all rows are returned whole) and never on the canvas-less
@@ -444,9 +453,11 @@ function cadencePreviewSkipSentence(
 export function stagedPreviewSkipNotice(cadences: {
   readonly daily?: readonly TimeRecord[] | undefined;
   readonly hourly?: readonly TimeRecord[] | undefined;
+  readonly minutely_15?: readonly TimeRecord[] | undefined;
 }): string | undefined {
   const parts = [
     cadencePreviewSkipSentence('hourly', cadences.hourly),
+    cadencePreviewSkipSentence('minutely_15', cadences.minutely_15),
     cadencePreviewSkipSentence('daily', cadences.daily),
   ].filter((part) => part !== undefined);
   return parts.length > 0 ? parts.join(' ') : undefined;

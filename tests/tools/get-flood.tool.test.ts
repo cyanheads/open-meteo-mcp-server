@@ -26,10 +26,11 @@ import { expectNoCanvasDisclosureOnce } from '../helpers/no-canvas.js';
 import { wireError } from '../helpers/wire-error.js';
 
 const mockGetFlood = vi.fn();
+const mockGetFloodCells = vi.fn();
 const mockSpillover = vi.fn();
 
 vi.mock('@/services/open-meteo/open-meteo-service.js', () => ({
-  getOpenMeteoService: () => ({ getFlood: mockGetFlood }),
+  getOpenMeteoService: () => ({ getFlood: mockGetFlood, getFloodCells: mockGetFloodCells }),
 }));
 
 // Mock the canvas spillover helper — allows per-test control over spill behaviour.
@@ -1211,10 +1212,16 @@ describe('openmeteoGetFloodTool river-selection wording (#43)', () => {
     expect(text).toMatch(/confluence/i);
   });
 
-  it('the tool description tells a caller to step the coordinate 0.05° across the channel', () => {
-    const text = openmeteoGetFloodTool.description;
-    expect(text).toMatch(/step the coordinate 0\.05° across the channel/i);
-    expect(text).not.toMatch(/0\.1°/);
+  it('the tool description and latitude/compare_cells descriptions point callers to compare_cells: true with quota weight (#43, #154)', () => {
+    const toolText = openmeteoGetFloodTool.description;
+    const latText = openmeteoGetFloodTool.input.shape.latitude.description ?? '';
+    const compareText = openmeteoGetFloodTool.input.shape.compare_cells?.description ?? '';
+    expect(toolText).toMatch(/compare_cells:\s*true/i);
+    expect(toolText).toMatch(/8× or 9×/i);
+    expect(toolText).not.toMatch(/0\.1°/);
+    expect(latText).toMatch(/compare_cells:\s*true/i);
+    expect(compareText).toMatch(/8× or 9×/i);
+    expect(compareText).toMatch(/3×3/i);
   });
 
   it.each([
@@ -2192,5 +2199,1428 @@ describe('openmeteoGetFloodTool ensemble members (#111)', () => {
         { time: '2027-06-05', members_over: '0', members_reporting: '0' },
       ]);
     });
+  });
+});
+
+describe('openmeteoGetFloodTool nearby cell comparison (#154)', () => {
+  const ST_LOUIS_DATES = [
+    '2024-05-01',
+    '2024-05-02',
+    '2024-05-03',
+    '2024-05-04',
+    '2024-05-05',
+    '2024-05-06',
+    '2024-05-07',
+    '2024-05-08',
+    '2024-05-09',
+    '2024-05-10',
+    '2024-05-11',
+    '2024-05-12',
+    '2024-05-13',
+    '2024-05-14',
+  ];
+
+  /** Live St. Louis single-coordinate response (`38.627, -90.199`, 2024-05-01..14). */
+  const ST_LOUIS_SINGLE = {
+    latitude: 38.625,
+    longitude: -90.174995,
+    generationtime_ms: 0.06,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 145.0,
+    daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+    daily: {
+      time: ST_LOUIS_DATES,
+      river_discharge: [
+        0.69, 1.44, 1.06, 0.85, 0.7, 0.58, 0.95, 1.06, 0.72, 0.47, 0.39, 0.31, 0.25, 0.28,
+      ],
+    },
+  };
+
+  /** Live St. Louis 3×3 capture (9 cells, index 4 is center). */
+  const ST_LOUIS_3X3 = [
+    {
+      latitude: 38.575005,
+      longitude: -90.22499,
+      generationtime_ms: 0.09,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 118.0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          1.36, 2.91, 2.14, 1.65, 1.38, 1.17, 1.99, 2.08, 1.47, 1.05, 0.8, 0.67, 0.55, 0.53,
+        ],
+      },
+    },
+    {
+      latitude: 38.575005,
+      longitude: -90.174995,
+      generationtime_ms: 0.04,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 128.0,
+      location_id: 1,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          1.97, 4.41, 3.29, 2.56, 2.14, 1.84, 2.86, 3.06, 2.22, 1.64, 1.26, 1.06, 0.89, 0.81,
+        ],
+      },
+    },
+    {
+      latitude: 38.575005,
+      longitude: -90.12499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 126.0,
+      location_id: 2,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          3.35, 9.14, 6.82, 5.15, 4.3, 3.66, 4.13, 5.03, 3.83, 3.12, 2.4, 2.05, 1.72, 1.5,
+        ],
+      },
+    },
+    {
+      latitude: 38.625,
+      longitude: -90.22499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 142.0,
+      location_id: 3,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          12077.13, 14654.48, 15416.01, 14961.36, 14553.6, 14156.94, 13488.63, 13457.61, 13613.44,
+          14386.99, 15274.66, 15558.65, 15309.87, 14961.36,
+        ],
+      },
+    },
+    { ...ST_LOUIS_SINGLE, elevation: 128.0, location_id: 4 },
+    {
+      latitude: 38.625,
+      longitude: -90.12499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 126.0,
+      location_id: 5,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          2.89, 6.59, 4.87, 3.75, 3.17, 2.69, 3.75, 4.31, 3.07, 2.36, 1.75, 1.47, 1.23, 1.12,
+        ],
+      },
+    },
+    {
+      latitude: 38.675003,
+      longitude: -90.22499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 159.0,
+      location_id: 6,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          12132.89, 14654.48, 15380.54, 14926.94, 14520.12, 14156.94, 13457.61, 13426.64, 13613.44,
+          14420.15, 15274.66, 15558.65, 15309.87, 14961.36,
+        ],
+      },
+    },
+    {
+      latitude: 38.675003,
+      longitude: -90.174995,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 128.0,
+      location_id: 7,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          15.41, 21.65, 13.03, 8.57, 6.64, 5.15, 16.46, 19.14, 8.51, 4.5, 3.73, 1.77, 1.42, 1.42,
+        ],
+      },
+    },
+    {
+      latitude: 38.675003,
+      longitude: -90.12499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 123.0,
+      location_id: 8,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          13.93, 19.46, 11.79, 7.79, 6.21, 4.86, 15.94, 17.75, 7.71, 4.46, 3.58, 1.75, 1.44, 1.36,
+        ],
+      },
+    },
+  ];
+
+  const ST_LOUIS_NEIGHBORS = ST_LOUIS_3X3.filter((_, idx) => idx !== 4);
+
+  /** Live Portland 3×3 capture (9 cells, index 4 is center). */
+  const PORTLAND_3X3 = [
+    {
+      latitude: 45.475006,
+      longitude: -122.72499,
+      generationtime_ms: 0.11,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 101.0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          1290.22, 1373.04, 1414.79, 1495.24, 1831.31, 2545.83, 2916.43, 2869.78, 2575.32, 2268.86,
+          1975.97, 1740.81, 1565.75, 1424.61,
+        ],
+      },
+    },
+    {
+      latitude: 45.475006,
+      longitude: -122.67499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 23.0,
+      location_id: 1,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          12.43, 9.28, 10.59, 7.89, 18.68, 17.32, 18.1, 14.7, 10.64, 8.68, 7.18, 6.13, 5.3, 4.62,
+        ],
+      },
+    },
+    {
+      latitude: 45.475006,
+      longitude: -122.62499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 57.0,
+      location_id: 2,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          10.48, 7.87, 9.0, 6.71, 15.67, 14.52, 15.11, 12.52, 9.33, 7.67, 6.38, 5.43, 4.68, 4.08,
+        ],
+      },
+    },
+    {
+      latitude: 45.525,
+      longitude: -122.72499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 259.0,
+      location_id: 3,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          1290.22, 1373.04, 1418.06, 1495.24, 1822.9, 2534.13, 2923.15, 2883.03, 2587.21, 2279.34,
+          1985.1, 1744.82, 1572.98, 1427.89,
+        ],
+      },
+    },
+    {
+      latitude: 45.525,
+      longitude: -122.67499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 16.0,
+      location_id: 4,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          2.34, 1.39, 2.09, 1.25, 4.52, 3.07, 3.47, 1.88, 1.2, 1.06, 0.94, 0.86, 0.8, 0.75,
+        ],
+      },
+    },
+    {
+      latitude: 45.525,
+      longitude: -122.62499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 67.0,
+      location_id: 5,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          2.5, 1.44, 2.0, 1.25, 4.36, 2.97, 3.06, 1.8, 1.2, 1.08, 0.99, 0.94, 0.91, 0.89,
+        ],
+      },
+    },
+    {
+      latitude: 45.575005,
+      longitude: -122.72499,
+      generationtime_ms: 0.06,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 49.0,
+      location_id: 6,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          1.94, 1.34, 1.74, 1.08, 3.8, 2.64, 2.67, 1.65, 1.11, 0.95, 0.85, 0.77, 0.73, 0.7,
+        ],
+      },
+    },
+    {
+      latitude: 45.575005,
+      longitude: -122.67499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 40.0,
+      location_id: 7,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          3.69, 2.5, 3.12, 2.01, 6.98, 4.97, 5.01, 3.27, 2.16, 1.84, 1.61, 1.48, 1.4, 1.34,
+        ],
+      },
+    },
+    {
+      latitude: 45.575005,
+      longitude: -122.62499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 5.0,
+      location_id: 8,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge: [
+          5941.92, 6207.69, 6279.59, 6308.57, 6455.54, 6323.12, 6759.83, 6728.77, 6869.68, 7480.7,
+          7567.33, 7127.53, 6949.24, 6791.04,
+        ],
+      },
+    },
+  ];
+
+  /** Live Oregon coast 3×3 capture (mixed land + ocean cells with all-null discharge). */
+  const COASTAL_3X3 = [
+    {
+      latitude: 45.575005,
+      longitude: -124.024994,
+      generationtime_ms: 0.02,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [203.64, 173.98, 189.11],
+      },
+    },
+    {
+      latitude: 45.575005,
+      longitude: -123.97499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 1,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [3.48, 3.52, 3.52],
+      },
+    },
+    {
+      latitude: 45.575005,
+      longitude: -123.92499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 349,
+      location_id: 2,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [11.74, 12.4, 13.03],
+      },
+    },
+    {
+      latitude: 45.625,
+      longitude: -124.024994,
+      generationtime_ms: 0.02,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 3,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [null, null, null],
+      },
+    },
+    {
+      latitude: 45.625,
+      longitude: -123.97499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 4,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [3.4, 3.47, 3.49],
+      },
+    },
+    {
+      latitude: 45.625,
+      longitude: -123.92499,
+      generationtime_ms: 0.02,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 111,
+      location_id: 5,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [5.82, 6.4, 6.55],
+      },
+    },
+    {
+      latitude: 45.675003,
+      longitude: -124.024994,
+      generationtime_ms: 0.04,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 6,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [null, null, null],
+      },
+    },
+    {
+      latitude: 45.675003,
+      longitude: -123.97499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 7,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [233.42, 215.77, 230.21],
+      },
+    },
+    {
+      latitude: 45.675003,
+      longitude: -123.92499,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      location_id: 8,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: {
+        time: ['2026-12-29', '2026-12-30', '2026-12-31'],
+        river_discharge: [217.27, 212.3, 223.91],
+      },
+    },
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  it('defaults compare_cells to false: makes 1 upstream call and omits nearby_cells on both surfaces', async () => {
+    mockGetFlood.mockResolvedValue(ST_LOUIS_SINGLE);
+    const args = {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+    };
+
+    const omitted = await runToolContract(openmeteoGetFloodTool, args);
+    const off = await runToolContract(openmeteoGetFloodTool, { ...args, compare_cells: false });
+
+    expect(omitted.isError).toBeFalsy();
+    expect(off).toEqual(omitted);
+    expect(mockGetFlood).toHaveBeenCalledTimes(2);
+    expect(mockGetFloodCells).not.toHaveBeenCalled();
+    expect(JSON.stringify(omitted.structuredContent)).not.toContain('nearby_cells');
+    expect(firstText(omitted.content)).not.toContain('Nearby cells');
+  });
+
+  it('reuses the answering cell (8 neighbors) when river_discharge was fetched, ranks largest mean first, and renders full format() parity', async () => {
+    mockGetFlood.mockResolvedValue(ST_LOUIS_SINGLE);
+    // Reverse order so sorting is genuinely tested rather than passing by input order.
+    mockGetFloodCells.mockResolvedValue([...ST_LOUIS_NEIGHBORS].reverse());
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      compare_cells: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetFlood).toHaveBeenCalledTimes(1);
+    expect(mockGetFloodCells).toHaveBeenCalledTimes(1);
+
+    const [lats, lons, cellParams] = mockGetFloodCells.mock.calls[0] as [
+      number[],
+      number[],
+      Record<string, unknown>,
+    ];
+    expect(lats).toHaveLength(8);
+    expect(lons).toHaveLength(8);
+    // Built around the main response's snapped (38.625, -90.174995), excluding center.
+    const sentPairs = lats.map((lat, i) => `${lat},${lons[i]}`);
+    expect(sentPairs).not.toContain('38.625,-90.174995');
+    expect(sentPairs).toContain('38.575,-90.224995');
+    expect(sentPairs).toContain('38.675,-90.124995');
+    expect(cellParams).toEqual({
+      daily: ['river_discharge'],
+      models: undefined,
+      forecast_days: undefined,
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as {
+      daily: Record<string, unknown>[];
+      nearby_cells?: {
+        latitude: number;
+        longitude: number;
+        river_discharge_mean: number | null;
+        river_discharge_max: number | null;
+        max_date: string | null;
+      }[];
+      record_count: number;
+    };
+    // daily stays strictly the answering cell's series.
+    expect(structured.record_count).toBe(14);
+    expect(structured.daily[0]).toEqual({ time: '2024-05-01', river_discharge: 0.69 });
+
+    expect(structured.nearby_cells).toHaveLength(9);
+    expect(structured.nearby_cells?.[0]).toEqual({
+      latitude: 38.625,
+      longitude: -90.22499,
+      river_discharge_mean: 14419.34,
+      river_discharge_max: 15558.65,
+      max_date: '2024-05-12',
+    });
+    expect(structured.nearby_cells?.[1]).toEqual({
+      latitude: 38.675003,
+      longitude: -90.22499,
+      river_discharge_mean: 14413.88,
+      river_discharge_max: 15558.65,
+      max_date: '2024-05-12',
+    });
+    // Answering cell (mean 0.70, max 1.44 on 2024-05-02) ranks last among the 9 St. Louis cells.
+    expect(structured.nearby_cells?.[8]).toEqual({
+      latitude: 38.625,
+      longitude: -90.174995,
+      river_discharge_mean: 0.7,
+      river_discharge_max: 1.44,
+      max_date: '2024-05-02',
+    });
+
+    const text = firstText(result.content);
+    expect(text).toContain('### Nearby cells (9)');
+    expect(text).toContain('| 38.625 | -90.22499 | 14419.34 | 15558.65 | 2024-05-12 |');
+    expect(text).toContain('| 38.625 | -90.174995 | 0.7 | 1.44 | 2024-05-02 |');
+  });
+
+  it('fetches all 9 cells when river_discharge was not requested in the main call', async () => {
+    mockGetFlood.mockResolvedValue({
+      ...ST_LOUIS_SINGLE,
+      daily_units: { time: 'iso8601', river_discharge_mean: 'm³/s' },
+      daily: {
+        time: ST_LOUIS_DATES,
+        river_discharge_mean: ST_LOUIS_DATES.map(() => 0.75),
+      },
+    });
+    mockGetFloodCells.mockResolvedValue(ST_LOUIS_3X3);
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge_mean'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      compare_cells: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const [lats, lons, cellParams] = mockGetFloodCells.mock.calls[0] as [
+      number[],
+      number[],
+      Record<string, unknown>,
+    ];
+    expect(lats).toHaveLength(9);
+    expect(lons).toHaveLength(9);
+    expect(lats.map((lat, i) => `${lat},${lons[i]}`)).toContain('38.625,-90.174995');
+    expect(cellParams.daily).toEqual(['river_discharge']);
+
+    const structured = result.structuredContent as { nearby_cells?: unknown[] };
+    expect(structured.nearby_cells).toHaveLength(9);
+    expect(structured.nearby_cells?.[0]).toMatchObject({
+      latitude: 38.625,
+      longitude: -90.22499,
+      river_discharge_mean: 14419.34,
+    });
+  });
+
+  it('reuses the answering cell (8 neighbors) when ensemble: true adds river_discharge, and omits ensemble on the secondary call', async () => {
+    const time = ['2026-12-29', '2026-12-30', '2026-12-31'];
+    mockGetFlood.mockResolvedValue({
+      ...PORTLAND_3X3[4],
+      daily_units: {
+        time: 'iso8601',
+        river_discharge_p75: 'm³/s',
+        river_discharge: 'm³/s',
+        river_discharge_member01: 'm³/s',
+      },
+      daily: {
+        time,
+        river_discharge_p75: [3.0, 2.0, 2.5],
+        river_discharge: [2.34, 1.39, 2.09],
+        river_discharge_member01: [2.5, 1.5, 2.1],
+      },
+    });
+    mockGetFloodCells.mockResolvedValue(PORTLAND_3X3.filter((_, idx) => idx !== 4));
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 45.515,
+      longitude: -122.678,
+      daily_variables: ['river_discharge_p75'],
+      forecast_days: 3,
+      ensemble: true,
+      compare_cells: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const [lats, , cellParams] = mockGetFloodCells.mock.calls[0] as [
+      number[],
+      number[],
+      Record<string, unknown>,
+    ];
+    expect(lats).toHaveLength(8);
+    expect(cellParams).toEqual({
+      daily: ['river_discharge'],
+      models: undefined,
+      forecast_days: 3,
+      start_date: undefined,
+      end_date: undefined,
+      timezone: 'GMT',
+    });
+    expect('ensemble' in cellParams).toBe(false);
+
+    const structured = result.structuredContent as {
+      member_count?: number;
+      nearby_cells?: {
+        latitude: number;
+        longitude: number;
+        river_discharge_mean: number | null;
+        river_discharge_max: number | null;
+        max_date: string | null;
+      }[];
+    };
+    expect(structured.member_count).toBe(1);
+    expect(structured.nearby_cells?.[0]).toEqual({
+      latitude: 45.575005,
+      longitude: -122.62499,
+      river_discharge_mean: 6699.32,
+      river_discharge_max: 7567.33,
+      max_date: '2024-05-11',
+    });
+  });
+
+  it('uses the first model for multi-model calls, reusing river_discharge_<model0> for 8 neighbors', async () => {
+    const time = ['2026-12-29', '2026-12-30', '2026-12-31'];
+    mockGetFlood.mockResolvedValue({
+      latitude: 38.625,
+      longitude: -90.174995,
+      generationtime_ms: 0.05,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 128.0,
+      daily_units: {
+        time: 'iso8601',
+        river_discharge_consolidated_v4: 'm³/s',
+        river_discharge_forecast_v4: 'm³/s',
+      },
+      daily: {
+        time,
+        river_discharge_consolidated_v4: [null, null, null],
+        river_discharge_forecast_v4: [0.17, 0.16, 0.15],
+      },
+    });
+    mockGetFloodCells.mockResolvedValue(
+      ST_LOUIS_NEIGHBORS.map((cell) => ({
+        ...cell,
+        daily: { time, river_discharge: [null, null, null] },
+      })),
+    );
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 38.625,
+      longitude: -90.175,
+      daily_variables: ['river_discharge'],
+      models: ['consolidated_v4', 'forecast_v4'],
+      forecast_days: 3,
+      compare_cells: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const [lats, , cellParams] = mockGetFloodCells.mock.calls[0] as [
+      number[],
+      number[],
+      Record<string, unknown>,
+    ];
+    expect(lats).toHaveLength(8);
+    expect(cellParams.models).toEqual(['consolidated_v4']);
+    const structured = result.structuredContent as {
+      nearby_cells?: {
+        river_discharge_mean: number | null;
+        river_discharge_max: number | null;
+        max_date: string | null;
+      }[];
+    };
+    expect(structured.nearby_cells).toHaveLength(9);
+    // All 9 cells have null figures because consolidated_v4 serves no forecast days.
+    expect(
+      structured.nearby_cells?.every(
+        (c) =>
+          c.river_discharge_mean === null && c.river_discharge_max === null && c.max_date === null,
+      ),
+    ).toBe(true);
+    // Multi-model format() labels which model nearby_cells summarized.
+    expect(firstText(result.content)).toContain('### Nearby cells (9, consolidated_v4)');
+  });
+
+  it('forwards the main response resolved timezone (not "auto") to keep Date Line cells date-aligned', async () => {
+    mockGetFlood.mockResolvedValue({
+      latitude: 65.775,
+      longitude: -169.025,
+      generationtime_ms: 0.12,
+      utc_offset_seconds: 43200,
+      timezone: 'Asia/Anadyr',
+      timezone_abbreviation: 'GMT+12',
+      elevation: 0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time: ['2024-05-01'], river_discharge: [null] },
+    });
+    mockGetFloodCells.mockResolvedValue([
+      {
+        latitude: 65.775,
+        longitude: -168.97499,
+        generationtime_ms: 0.02,
+        utc_offset_seconds: 43200,
+        timezone: 'Asia/Anadyr',
+        timezone_abbreviation: 'GMT+12',
+        elevation: 0,
+        daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+        daily: { time: ['2024-05-01'], river_discharge: [12.5] },
+      },
+    ]);
+
+    await runToolContract(openmeteoGetFloodTool, {
+      latitude: 65.775,
+      longitude: -169.025,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-01',
+      timezone: 'auto',
+      compare_cells: true,
+    });
+
+    const [, , cellParams] = mockGetFloodCells.mock.calls[0] as [
+      number[],
+      number[],
+      Record<string, unknown>,
+    ];
+    expect(cellParams.timezone).toBe('Asia/Anadyr');
+  });
+
+  it('clamps latitudes to [-60, 90] at +90° and -59.975° (5 neighbors with reuse, 6 without) and still drops null-coordinate entries defensively', async () => {
+    const northPoleMain = {
+      latitude: 89.975,
+      longitude: 0.025009155,
+      generationtime_ms: 0.03,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time: ['2026-12-29'], river_discharge: [null] },
+    };
+    mockGetFlood.mockResolvedValue(northPoleMain);
+    mockGetFloodCells.mockResolvedValue([
+      {
+        latitude: 89.92501,
+        longitude: 0.025009155,
+        generationtime_ms: 0.02,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time: ['2026-12-29'], river_discharge: [null] },
+      },
+    ]);
+
+    await runToolContract(openmeteoGetFloodTool, {
+      latitude: 89.975,
+      longitude: 0.025,
+      daily_variables: ['river_discharge'],
+      forecast_days: 1,
+      compare_cells: true,
+    });
+
+    let [lats] = mockGetFloodCells.mock.calls[0] as [number[]];
+    expect(lats).toHaveLength(5);
+    expect(lats.every((lat) => lat >= -90 && lat <= 90)).toBe(true);
+
+    // Without river_discharge in the main call: 6 cells at +90°.
+    mockGetFlood.mockResolvedValueOnce({
+      ...northPoleMain,
+      daily_units: { time: 'iso8601', river_discharge_mean: 'm³/s' },
+      daily: { time: ['2026-12-29'], river_discharge_mean: [null] },
+    });
+    await runToolContract(openmeteoGetFloodTool, {
+      latitude: 89.975,
+      longitude: 0.025,
+      daily_variables: ['river_discharge_mean'],
+      forecast_days: 1,
+      compare_cells: true,
+    });
+    [lats] = mockGetFloodCells.mock.calls[1] as [number[]];
+    expect(lats).toHaveLength(6);
+
+    // Southern grid boundary (-59.975): buildNeighborhoodCoords omits lat < -60 (sending 5
+    // neighbors with reuse, 6 without) and assembleNearbyCells still drops any null-coord entry.
+    mockGetFlood.mockResolvedValueOnce({
+      latitude: -59.975,
+      longitude: -68.024994,
+      generationtime_ms: 0.02,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time: ['2026-12-29'], river_discharge: [null] },
+    });
+    mockGetFloodCells.mockResolvedValueOnce([
+      {
+        latitude: -59.925,
+        longitude: -68.024994,
+        generationtime_ms: 0.02,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time: ['2026-12-29'], river_discharge: [null] },
+      },
+      {
+        latitude: null,
+        longitude: null,
+        generationtime_ms: 0.001,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        location_id: 1,
+      },
+    ]);
+
+    const south = await runToolContract(openmeteoGetFloodTool, {
+      latitude: -59.975,
+      longitude: -68.025,
+      daily_variables: ['river_discharge'],
+      forecast_days: 1,
+      compare_cells: true,
+    });
+    const [southLatsWithReuse] = mockGetFloodCells.mock.calls[2] as [number[]];
+    expect(southLatsWithReuse).toHaveLength(5);
+    expect(southLatsWithReuse.every((lat) => lat >= -60 && lat <= 90)).toBe(true);
+    const southCells = (south.structuredContent as { nearby_cells?: { latitude: number }[] })
+      .nearby_cells;
+    expect(southCells).toEqual([
+      {
+        latitude: -59.925,
+        longitude: -68.024994,
+        river_discharge_mean: null,
+        river_discharge_max: null,
+        max_date: null,
+      },
+      {
+        latitude: -59.975,
+        longitude: -68.024994,
+        river_discharge_mean: null,
+        river_discharge_max: null,
+        max_date: null,
+      },
+    ]);
+
+    // Without river_discharge in the main call: 6 cells at -59.975° (none below -60°).
+    mockGetFlood.mockResolvedValueOnce({
+      latitude: -59.975,
+      longitude: -68.024994,
+      generationtime_ms: 0.02,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 0,
+      daily_units: { time: 'iso8601', river_discharge_mean: 'm³/s' },
+      daily: { time: ['2026-12-29'], river_discharge_mean: [null] },
+    });
+    mockGetFloodCells.mockResolvedValueOnce([]);
+    await runToolContract(openmeteoGetFloodTool, {
+      latitude: -59.975,
+      longitude: -68.025,
+      daily_variables: ['river_discharge_mean'],
+      forecast_days: 1,
+      compare_cells: true,
+    });
+    const [southLatsNoReuse] = mockGetFloodCells.mock.calls[3] as [number[]];
+    expect(southLatsNoReuse).toHaveLength(6);
+    expect(southLatsNoReuse.every((lat) => lat >= -60 && lat <= 90)).toBe(true);
+  });
+
+  it('wraps antimeridian longitudes (stepping east from >= 179.90° to -179.975°) and deduplicates identical snapped cells', async () => {
+    const eastEdgeMain = {
+      latitude: 66.025,
+      longitude: 179.92502,
+      generationtime_ms: 0.01,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 347,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time: ['2024-05-01', '2024-05-02'], river_discharge: [0.25, 0.25] },
+    };
+    mockGetFlood.mockResolvedValue(eastEdgeMain);
+    // Live antimeridian-3x3 duplication shape: two entries share (65.975006, 179.92502) and one duplicates center.
+    mockGetFloodCells.mockResolvedValue([
+      {
+        latitude: 65.975006,
+        longitude: 179.92502,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time: ['2024-05-01', '2024-05-02'], river_discharge: [0.08, 0.08] },
+      },
+      {
+        latitude: 65.975006,
+        longitude: 179.92502,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        location_id: 1,
+        daily: { time: ['2024-05-01', '2024-05-02'], river_discharge: [0.08, 0.08] },
+      },
+      {
+        latitude: 66.025,
+        longitude: 179.92502,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        location_id: 2,
+        daily: { time: ['2024-05-01', '2024-05-02'], river_discharge: [0.25, 0.25] },
+      },
+      {
+        latitude: 66.025,
+        longitude: -179.97499,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        location_id: 3,
+        daily: { time: ['2024-05-01', '2024-05-02'], river_discharge: [0.41, 0.41] },
+      },
+    ]);
+
+    const eastResult = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 66.025,
+      longitude: 179.95,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-02',
+      compare_cells: true,
+    });
+
+    const [, eastLons] = mockGetFloodCells.mock.calls[0] as [number[], number[]];
+    expect(eastLons).toContain(-179.975);
+    expect(eastLons).toContain(179.87502);
+    expect(eastLons.every((lon) => lon >= -180 && lon <= 180)).toBe(true);
+
+    const eastCells = (
+      eastResult.structuredContent as { nearby_cells?: { latitude: number; longitude: number }[] }
+    ).nearby_cells;
+    expect(eastCells).toHaveLength(3);
+    expect(eastCells?.map((c) => `${c.latitude},${c.longitude}`)).toEqual([
+      '66.025,-179.97499',
+      '66.025,179.92502',
+      '65.975006,179.92502',
+    ]);
+
+    // Westernmost column (-179.97499): stepping west wraps -180.02499 -> 179.97501.
+    mockGetFlood.mockResolvedValueOnce({
+      ...eastEdgeMain,
+      longitude: -179.97499,
+    });
+    mockGetFloodCells.mockResolvedValueOnce([]);
+    await runToolContract(openmeteoGetFloodTool, {
+      latitude: 66.025,
+      longitude: -179.975,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-02',
+      compare_cells: true,
+    });
+    const [, westLons] = mockGetFloodCells.mock.calls[1] as [number[], number[]];
+    expect(westLons).toContain(179.97501);
+    expect(westLons).toContain(-179.92499);
+  });
+
+  it('keeps ocean/no-data cells with null stats ranked last and breaks ties by max desc, lat desc, lon asc, earliest max_date', async () => {
+    const time = ['2024-05-01', '2024-05-02', '2024-05-03', '2024-05-04'];
+    mockGetFlood.mockResolvedValue({
+      ...COASTAL_3X3[4],
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time, river_discharge: [0, 0, 0, 0] },
+    });
+    // Deliberately unsorted cells testing every tie-breaker:
+    // - Same mean 10.0, higher max (20 vs 15) wins
+    // - Same mean 10.0, same max 15 (tied on May 2 & May 3 -> earliest '2024-05-02'): lat desc, then lon asc
+    // - Partial nulls [null, 10, 20, null] -> mean 15 over non-null days
+    // - Zero [0, 0, 0, 0] ranks above null ocean cells
+    // - Two ocean null cells ordered by lat desc, lon asc
+    mockGetFloodCells.mockResolvedValue([
+      {
+        latitude: 45.575,
+        longitude: -124.025,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [null, null, null, null] },
+      },
+      {
+        latitude: 45.675,
+        longitude: -124.025,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [null, null, null, null] },
+      },
+      {
+        latitude: 45.625,
+        longitude: -123.925,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [5, 15, 15, 5] },
+      },
+      {
+        latitude: 45.625,
+        longitude: -124.025,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [5, 15, 15, 5] },
+      },
+      {
+        latitude: 45.675,
+        longitude: -123.925,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [5, 15, 15, 5] },
+      },
+      {
+        latitude: 45.575,
+        longitude: -123.925,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [0, 20, 20, 0] },
+      },
+      {
+        latitude: 45.575,
+        longitude: -123.975,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        daily: { time, river_discharge: [null, 10, 20, null] },
+      },
+    ]);
+
+    const result = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 45.625,
+      longitude: -123.975,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-04',
+      compare_cells: true,
+    });
+
+    const cells = (result.structuredContent as { nearby_cells?: unknown[] }).nearby_cells;
+    expect(cells).toEqual([
+      // Partial nulls -> mean 15 over 2 non-null days
+      {
+        latitude: 45.575,
+        longitude: -123.975,
+        river_discharge_mean: 15,
+        river_discharge_max: 20,
+        max_date: '2024-05-03',
+      },
+      // Mean 10, max 20 (earliest tie: 2024-05-02) beats mean 10, max 15
+      {
+        latitude: 45.575,
+        longitude: -123.925,
+        river_discharge_mean: 10,
+        river_discharge_max: 20,
+        max_date: '2024-05-02',
+      },
+      // Mean 10, max 15: higher lat (45.675) before 45.625
+      {
+        latitude: 45.675,
+        longitude: -123.925,
+        river_discharge_mean: 10,
+        river_discharge_max: 15,
+        max_date: '2024-05-02',
+      },
+      // Mean 10, max 15, lat 45.625: lower lon (-124.025) before -123.925
+      {
+        latitude: 45.625,
+        longitude: -124.025,
+        river_discharge_mean: 10,
+        river_discharge_max: 15,
+        max_date: '2024-05-02',
+      },
+      {
+        latitude: 45.625,
+        longitude: -123.925,
+        river_discharge_mean: 10,
+        river_discharge_max: 15,
+        max_date: '2024-05-02',
+      },
+      // Zero discharge ranks BEFORE null ocean cells
+      {
+        latitude: 45.625,
+        longitude: -123.97499,
+        river_discharge_mean: 0,
+        river_discharge_max: 0,
+        max_date: '2024-05-01',
+      },
+      // Null ocean cells sorted by lat desc
+      {
+        latitude: 45.675,
+        longitude: -124.025,
+        river_discharge_mean: null,
+        river_discharge_max: null,
+        max_date: null,
+      },
+      {
+        latitude: 45.575,
+        longitude: -124.025,
+        river_discharge_mean: null,
+        river_discharge_max: null,
+        max_date: null,
+      },
+    ]);
+
+    const text = firstText(result.content);
+    expect(text).toContain('| 45.675 | -124.025 | null | null | null |');
+    expect(text).toContain('| 45.625 | -123.97499 | 0 | 0 | 2024-05-01 |');
+  });
+
+  it('charges nearby_cells in inlineBudget(), keeps it whole on spilled & stage: true responses, and never stages nearby_cells to DataCanvas', async () => {
+    // Choose a daily row count that fits inline without compare_cells, but crosses the
+    // ceiling once the ~1.1 KB nearby_cells payload is charged in inlineBudget().
+    const time = dailyDates(1_550, '2020-01-01');
+    const borderlineMain = {
+      ...ST_LOUIS_SINGLE,
+      daily: { time, river_discharge: time.map((_, i) => 100.25 + (i % 50)) },
+    };
+    mockGetFlood.mockResolvedValue(borderlineMain);
+    mockGetFloodCells.mockResolvedValue(ST_LOUIS_NEIGHBORS);
+
+    const ctxWithout = createMockContext({ errors: openmeteoGetFloodTool.errors });
+    const inlineWithout = await openmeteoGetFloodTool.handler(
+      openmeteoGetFloodTool.input.parse({
+        latitude: 38.627,
+        longitude: -90.199,
+        daily_variables: ['river_discharge'],
+        start_date: '2020-01-01',
+        end_date: '2024-01-09',
+        compare_cells: false,
+      }),
+      ctxWithout,
+    );
+    expect(inlineWithout.truncated).toBe(false);
+
+    // Same payload with compare_cells: true and DataCanvas disabled -> bounded preview under INLINE_CHARS.
+    const ctxWith = createMockContext({ errors: openmeteoGetFloodTool.errors });
+    const spilledNoCanvas = await openmeteoGetFloodTool.handler(
+      openmeteoGetFloodTool.input.parse({
+        latitude: 38.627,
+        longitude: -90.199,
+        daily_variables: ['river_discharge'],
+        start_date: '2020-01-01',
+        end_date: '2024-01-09',
+        compare_cells: true,
+      }),
+      ctxWith,
+    );
+    expect(spilledNoCanvas.truncated).toBe(true);
+    expect(spilledNoCanvas.nearby_cells).toHaveLength(9);
+    expect(structuredSize(spilledNoCanvas, ctxWith)).toBeLessThanOrEqual(INLINE_CHARS);
+    expect(firstText(openmeteoGetFloodTool.format!(spilledNoCanvas)).length).toBeLessThanOrEqual(
+      INLINE_CHARS,
+    );
+
+    // With DataCanvas enabled: spills daily records ONLY; nearby_cells returned whole and rendered in format().
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_flood_cells' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-cells' }) };
+
+    const spilledCanvas = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2020-01-01',
+      end_date: '2024-01-09',
+      compare_cells: true,
+    });
+    const [spillOpts] = mockSpillover.mock.calls[0] as [{ source: Record<string, unknown>[] }];
+    expect(spillOpts.source).toHaveLength(time.length);
+    expect('river_discharge_mean' in (spillOpts.source[0] ?? {})).toBe(false);
+    expect(
+      (spilledCanvas.structuredContent as { nearby_cells?: unknown[]; truncated: boolean })
+        .truncated,
+    ).toBe(true);
+    expect(
+      (spilledCanvas.structuredContent as { nearby_cells?: unknown[] }).nearby_cells,
+    ).toHaveLength(9);
+    expect(firstText(spilledCanvas.content)).toContain('### Nearby cells (9)');
+
+    // Inline with stage: true: stages daily records ONLY; nearby_cells stays whole.
+    mockSpillover.mockClear();
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    mockSpillover.mockResolvedValueOnce({
+      spilled: true,
+      handle: { rowCount: 14, tableName: 'spilled_inline_cells' },
+      previewRows: [],
+    });
+    const inlineStaged = await runToolContract(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      stage: true,
+      compare_cells: true,
+    });
+    expect(inlineStaged.structuredContent).toMatchObject({
+      canvas_id: 'canvas-cells',
+      table_name: 'spilled_inline_cells',
+      truncated: false,
+    });
+    expect(
+      (inlineStaged.structuredContent as { nearby_cells?: unknown[] }).nearby_cells,
+    ).toHaveLength(9);
+    expect(firstText(inlineStaged.content)).toContain('### Nearby cells (9)');
+  });
+
+  it('propagates secondary-call failures without swallowing and names compare_cells: false on request_too_large', async () => {
+    const tooLargeReason =
+      'Your API call requests too much data. Please reduce the number of variables, locations and/or weather models.';
+
+    // 1. Secondary enveloped 400 request_too_large names compare_cells: false
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    mockGetFloodCells.mockResolvedValueOnce({ error: true, reason: tooLargeReason });
+
+    const secondaryTooLarge = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '1997-01-01',
+      end_date: '2026-11-28',
+      compare_cells: true,
+    });
+    expect(secondaryTooLarge.data?.reason).toBe('request_too_large');
+    expect(secondaryTooLarge.message).toContain('compare_cells: false');
+    expect(secondaryTooLarge.data?.recovery?.hint).toContain('compare_cells: false');
+
+    // 2. Main call enveloped 400 request_too_large when compare_cells: true does NOT advise
+    // compare_cells: false, because the secondary neighborhood call never ran
+    mockGetFlood.mockResolvedValueOnce({ ...ST_LOUIS_SINGLE, error: true, reason: tooLargeReason });
+    const mainTooLarge = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '1997-01-01',
+      end_date: '2026-11-28',
+      compare_cells: true,
+    });
+    expect(mainTooLarge.data?.reason).toBe('request_too_large');
+    expect(mainTooLarge.message).not.toContain('compare_cells: false');
+    expect(mainTooLarge.data?.recovery?.hint).not.toContain('compare_cells: false');
+    expect(mainTooLarge.message).toContain('fewer daily_variables');
+
+    // 3. Secondary enveloped 400 date_out_of_range
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    mockGetFloodCells.mockResolvedValueOnce({
+      error: true,
+      reason: "Parameter 'end_date' is out of allowed range from 1984-01-01 to 2027-06-30",
+    });
+    const dateErr = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2028-01-01',
+      compare_cells: true,
+    });
+    expect(dateErr.data?.reason).toBe('date_out_of_range');
+
+    // 4. Secondary service error (e.g. rate_limited) propagates untouched
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    const { rateLimited } = await import('@cyanheads/mcp-ts-core/errors');
+    mockGetFloodCells.mockRejectedValueOnce(
+      rateLimited('Open-Meteo rate limit reached (HTTP 429).', { reason: 'rate_limited' }),
+    );
+    const rateErr = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      compare_cells: true,
+    });
+    expect(rateErr.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(rateErr.data?.reason).toBe('rate_limited');
+
+    // 5. Secondary enveloped 400 invalid_timezone & invalid_variable
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    mockGetFloodCells.mockResolvedValueOnce({
+      error: true,
+      reason: 'Invalid timezone',
+    });
+    const tzErr = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      compare_cells: true,
+    });
+    expect(tzErr.data?.reason).toBe('invalid_timezone');
+
+    mockGetFlood.mockResolvedValueOnce(ST_LOUIS_SINGLE);
+    mockGetFloodCells.mockResolvedValueOnce({
+      error: true,
+      reason: 'Invalid value: Cannot initialize MultiDomains from invalid String value bogus_model',
+    });
+    const varErr = await wireError(openmeteoGetFloodTool, {
+      latitude: 38.627,
+      longitude: -90.199,
+      daily_variables: ['river_discharge'],
+      models: ['bogus_model'],
+      start_date: '2024-05-01',
+      end_date: '2024-05-14',
+      compare_cells: true,
+    });
+    expect(varErr.data?.reason).toBe('invalid_variable');
+  });
+
+  it('formats an empty nearby_cells array cleanly without throwing', () => {
+    const text = firstText(
+      openmeteoGetFloodTool.format!({
+        latitude: -59.975,
+        longitude: -68.025,
+        timezone: 'GMT',
+        record_count: 1,
+        daily: [{ time: '2026-12-29', river_discharge: null }],
+        daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+        nearby_cells: [],
+        canvas_id: undefined,
+        table_name: undefined,
+        truncated: false,
+      }),
+    );
+    expect(text).toContain('### Nearby cells (0)');
+    expect(text).toContain('No nearby cells within the GloFAS grid');
   });
 });

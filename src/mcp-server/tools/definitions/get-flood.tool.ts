@@ -5,10 +5,12 @@
  * `seamless_v4`, which stitches `consolidated_v4` reanalysis to `forecast_v4` run data at
  * a fixed switch date, so a date range is reanalysis only up to that date; a `models`
  * selection pins the source. Coordinate-based — discharge comes from the GloFAS 0.05° grid
- * cell nearest the point, which is not reliably the cell on the river intended. `ensemble`
- * adds the 50 GloFAS members of river_discharge per model, counted into `member_count` by
- * the reader `openmeteo_get_ensemble` uses. Wide ranges spill to DataCanvas when canvas is
- * enabled, and return a bounded preview with truncated: true when it is not.
+ * cell nearest the point, which is not reliably the cell on the river intended;
+ * `compare_cells: true` ranks the 3×3 neighborhood of 0.05° cells around the answering cell
+ * in one extra multi-location call and returns `nearby_cells` whole. `ensemble` adds the 50
+ * GloFAS members of river_discharge per model, counted into `member_count` by the reader
+ * `openmeteo_get_ensemble` uses. Wide ranges spill to DataCanvas when canvas is enabled,
+ * and return a bounded preview with truncated: true when it is not.
  * @module mcp-server/tools/definitions/get-flood
  */
 
@@ -17,7 +19,7 @@ import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
-import { toUnitsMap } from '@/services/open-meteo/types.js';
+import { type FloodCellEnvelope, toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
 import { countMembers, describeModelColumns, membersByModel } from '../member-columns.js';
@@ -96,6 +98,182 @@ function payloadNarrowing(models: readonly string[] | undefined, members: boolea
   return `fewer forecast_days or a shorter start_date–end_date range, ${fewerModels}or ensemble: false`;
 }
 
+/** Narrowing levers for a secondary `getFloodCells` `request_too_large` failure. */
+const COMPARE_CELLS_NARROWING =
+  'fewer forecast_days or a shorter start_date–end_date range, or compare_cells: false';
+
+const GRID_STEP = 0.05;
+const GRID_OFFSETS = [-1, 0, 1] as const;
+
+/** GloFAS 0.05° grid latitude bounds (`-59.975°` to `+89.975°`); latitudes outside return `latitude: null`. */
+const GLOFAS_MIN_LAT = -60;
+const GLOFAS_MAX_LAT = 90;
+
+/**
+ * Upstream snaps 179.925°–180° back to 179.92502° (the easternmost GloFAS column), so
+ * stepping +0.05° east from `>= 179.90°` lands on the same column instead of crossing the
+ * antimeridian. Targeting `-179.975°` hits the adjacent western-hemisphere column directly.
+ */
+const EAST_WRAP_THRESHOLD = 179.9;
+const EAST_WRAP_TARGET = -179.975;
+
+const NearbyCellSchema = z
+  .object({
+    latitude: z.number().describe('Snapped latitude of the GloFAS 0.05° grid cell'),
+    longitude: z.number().describe('Snapped longitude of the GloFAS 0.05° grid cell'),
+    river_discharge_mean: z
+      .number()
+      .nullable()
+      .describe(
+        'Mean of daily river_discharge (m³/s) across non-null days in the requested window, rounded to 2 decimal places — a window summary of daily river_discharge, not the daily ensemble-statistic variable river_discharge_mean. Null when every day in the window is null (e.g., ocean or no-data cell).',
+      ),
+    river_discharge_max: z
+      .number()
+      .nullable()
+      .describe(
+        'Maximum daily river_discharge (m³/s) observed in the requested window — a window summary of daily river_discharge, not the daily ensemble-statistic variable river_discharge_max. Null when every day in the window is null.',
+      ),
+    max_date: z
+      .string()
+      .nullable()
+      .describe(
+        'Date (YYYY-MM-DD, in the response timezone) on which river_discharge_max first occurred (earliest date on ties). Null when every day in the window is null.',
+      ),
+  })
+  .describe('Window summary of daily river_discharge for one GloFAS 0.05° grid cell');
+
+type NearbyCell = z.infer<typeof NearbyCellSchema>;
+
+/** Round a stepped coordinate to 6 decimal places (~0.1 m) to avoid IEEE-754 noise. */
+function roundCoord(value: number): number {
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return rounded === 0 ? 0 : rounded;
+}
+
+/** Step a snapped longitude by -0.05°, 0°, or +0.05°, wrapping cleanly across ±180°. */
+function stepLongitude(centerLon: number, step: -1 | 0 | 1): number {
+  if (step === 0) return centerLon;
+  if (step === 1 && centerLon >= EAST_WRAP_THRESHOLD) return EAST_WRAP_TARGET;
+  let lon = roundCoord(centerLon + step * GRID_STEP);
+  if (lon > 180) lon = roundCoord(lon - 360);
+  else if (lon < -180) lon = roundCoord(lon + 360);
+  return lon;
+}
+
+/**
+ * Build the 3×3 neighborhood coordinates around the main response's snapped grid cell.
+ * Drops latitudes outside GloFAS's `[-60°, 90°]` grid and wraps longitudes into `[-180, 180]`.
+ * When `includeCenter` is false, omits `(0, 0)` because the answering cell's series is reused
+ * from the main call.
+ */
+function buildNeighborhoodCoords(
+  centerLat: number,
+  centerLon: number,
+  includeCenter: boolean,
+): { latitudes: number[]; longitudes: number[] } {
+  const latitudes: number[] = [];
+  const longitudes: number[] = [];
+  for (const dLat of GRID_OFFSETS) {
+    const lat = dLat === 0 ? centerLat : roundCoord(centerLat + dLat * GRID_STEP);
+    if (lat < GLOFAS_MIN_LAT || lat > GLOFAS_MAX_LAT) continue;
+    for (const dLon of GRID_OFFSETS) {
+      if (!includeCenter && dLat === 0 && dLon === 0) continue;
+      latitudes.push(lat);
+      longitudes.push(stepLongitude(centerLon, dLon));
+    }
+  }
+  return { latitudes, longitudes };
+}
+
+/** Summarize one cell's daily `river_discharge` series over the requested window. */
+function summarizeFloodCell(
+  latitude: number,
+  longitude: number,
+  time: readonly string[] | undefined,
+  values: readonly (number | string | null)[] | undefined,
+): NearbyCell {
+  let sum = 0;
+  let count = 0;
+  let max: number | null = null;
+  let maxDate: string | null = null;
+  if (time && values) {
+    const len = Math.min(time.length, values.length);
+    for (let i = 0; i < len; i++) {
+      const v = values[i];
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+      sum += v;
+      count += 1;
+      if (max === null || v > max) {
+        max = v;
+        maxDate = time[i] ?? null;
+      }
+    }
+  }
+  if (count === 0) {
+    return {
+      latitude,
+      longitude,
+      river_discharge_mean: null,
+      river_discharge_max: null,
+      max_date: null,
+    };
+  }
+  const rawMean = Math.round((sum / count) * 100) / 100;
+  return {
+    latitude,
+    longitude,
+    river_discharge_mean: rawMean === 0 ? 0 : rawMean,
+    river_discharge_max: max,
+    max_date: maxDate,
+  };
+}
+
+function compareNullableDesc(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
+}
+
+/** Rank cells by mean desc (nulls last), max desc (nulls last), latitude desc, longitude asc. */
+function compareNearbyCells(a: NearbyCell, b: NearbyCell): number {
+  return (
+    compareNullableDesc(a.river_discharge_mean, b.river_discharge_mean) ||
+    compareNullableDesc(a.river_discharge_max, b.river_discharge_max) ||
+    b.latitude - a.latitude ||
+    a.longitude - b.longitude
+  );
+}
+
+/**
+ * Filter out-of-grid elements (`latitude == null || longitude == null`), deduplicate by
+ * snapped `(latitude, longitude)`, merge any reused center cell, and sort by discharge.
+ */
+function assembleNearbyCells(
+  cells: readonly FloodCellEnvelope[],
+  reusedCenter?: NearbyCell,
+): NearbyCell[] {
+  const byCoord = new Map<string, NearbyCell>();
+  if (reusedCenter) {
+    byCoord.set(`${reusedCenter.latitude},${reusedCenter.longitude}`, reusedCenter);
+  }
+  for (const cell of cells) {
+    if (cell.latitude == null || cell.longitude == null) continue;
+    const key = `${cell.latitude},${cell.longitude}`;
+    if (byCoord.has(key)) continue;
+    byCoord.set(
+      key,
+      summarizeFloodCell(
+        cell.latitude,
+        cell.longitude,
+        cell.daily?.time,
+        cell.daily?.river_discharge,
+      ),
+    );
+  }
+  return [...byCoord.values()].sort(compareNearbyCells);
+}
+
 /** The variable half of the `invalid_variable` recovery; see {@link variableOrModelRecovery}. */
 const VARIABLE_RECOVERY =
   'Valid variables: river_discharge, river_discharge_mean, river_discharge_min, river_discharge_max, river_discharge_median, river_discharge_p25, river_discharge_p75. A member column such as river_discharge_member01 is not requested by name: set ensemble: true to get river_discharge_member01 … river_discharge_member50 beside river_discharge.';
@@ -123,7 +301,7 @@ const MEMBER_VARIABLE_ADDED = `${MEMBER_VARIABLE} was added to daily_variables: 
 const RANGE_MEMBERS_NOTICE = `A date range with ensemble: true carries outlook spread only on the days of the current GloFAS run, the days forecast_days returns. On earlier days the members carry none: they are null on reanalysis days (seamless_v4 before ${FLOOD_SEAMLESS_SWITCH_DATE}, consolidated_v4 through ${FLOOD_CONSOLIDATED_END_DATE}) and track river_discharge closely on past forecast-run days, so they give no exceedance odds there.`;
 
 export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
-  description: `GloFAS (Global Flood Awareness System) daily river discharge (m³/s) from the GloFAS 0.05° grid cell nearest the given coordinates — no river ID needed. The response's latitude and longitude name that cell. It is not reliably on the river intended: a point near a confluence, a pair of parallel channels, or a bank can resolve to a cell with little flow. When the value is far below what the named river carries, step the coordinate 0.05° across the channel and compare the values. One mode per call: forecast_days for the outlook, or start_date and end_date together for a date range. A date range accepts dates from 1984-01-01, but GloFAS discharge begins ${FLOOD_DISCHARGE_START_DATE} — every model returns null before it. The two modes are mutually exclusive, and a date range needs both ends — a lone start_date or end_date is rejected. forecast_days accepts up to 210, but the current GloFAS run sets how far the data reaches (about six months ahead); later days come back null and the notice names where the data ends. What a date range holds depends on the model. Omitting models reads seamless_v4: consolidated_v4 reanalysis before ${FLOOD_SEAMLESS_SWITCH_DATE}, then forecast-run discharge from ${FLOOD_SEAMLESS_SWITCH_DATE} on, so a range crossing that date changes source mid-series. Set models to pin a source: ${FLOOD_MODEL_LIST}. consolidated_v4 is the only way to read reanalysis for ${FLOOD_SEAMLESS_SWITCH_DATE} through ${FLOOD_CONSOLIDATED_END_DATE}. With 2+ models every daily column is suffixed with the model name (river_discharge_consolidated_v4). Available daily variables: "river_discharge" (the daily discharge value; the mean across ensemble members is "river_discharge_mean"), and the ensemble statistics "river_discharge_mean", "river_discharge_median", "river_discharge_min", "river_discharge_max", "river_discharge_p25" (25th percentile), and "river_discharge_p75" (75th percentile). The statistics carry spread across ensemble members ${STATISTICS_SPANS}. For the odds of crossing a threshold the fixed statistics cannot answer, set ensemble: true: every model then also returns its 50 members as river_discharge_member01 … river_discharge_member50 beside river_discharge, their control run, and member_count gives the total. Members carry outlook spread only on the days of the current GloFAS run, so read them with forecast_days. Returns null for coordinates far from any river or in areas without GloFAS coverage. A wide date range produces thousands of daily records and spills to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead.`,
+  description: `GloFAS (Global Flood Awareness System) daily river discharge (m³/s) from the GloFAS 0.05° grid cell nearest the given coordinates — no river ID needed. The response's latitude and longitude name that cell. It is not reliably on the river intended: a point near a confluence, a pair of parallel channels, or a bank can resolve to a cell with little flow. When the value is far below what the named river carries, set compare_cells: true to rank the 3×3 neighborhood of 0.05° cells around the answering cell by daily river_discharge in one extra multi-location call (carrying 8× or 9× a single-cell call's quota weight, scaling with window length), then re-query the river cell's coordinates for its full series. One mode per call: forecast_days for the outlook, or start_date and end_date together for a date range. A date range accepts dates from 1984-01-01, but GloFAS discharge begins ${FLOOD_DISCHARGE_START_DATE} — every model returns null before it. The two modes are mutually exclusive, and a date range needs both ends — a lone start_date or end_date is rejected. forecast_days accepts up to 210, but the current GloFAS run sets how far the data reaches (about six months ahead); later days come back null and the notice names where the data ends. What a date range holds depends on the model. Omitting models reads seamless_v4: consolidated_v4 reanalysis before ${FLOOD_SEAMLESS_SWITCH_DATE}, then forecast-run discharge from ${FLOOD_SEAMLESS_SWITCH_DATE} on, so a range crossing that date changes source mid-series. Set models to pin a source: ${FLOOD_MODEL_LIST}. consolidated_v4 is the only way to read reanalysis for ${FLOOD_SEAMLESS_SWITCH_DATE} through ${FLOOD_CONSOLIDATED_END_DATE}. With 2+ models every daily column is suffixed with the model name (river_discharge_consolidated_v4). Available daily variables: "river_discharge" (the daily discharge value; the mean across ensemble members is "river_discharge_mean"), and the ensemble statistics "river_discharge_mean", "river_discharge_median", "river_discharge_min", "river_discharge_max", "river_discharge_p25" (25th percentile), and "river_discharge_p75" (75th percentile). The statistics carry spread across ensemble members ${STATISTICS_SPANS}. For the odds of crossing a threshold the fixed statistics cannot answer, set ensemble: true: every model then also returns its 50 members as river_discharge_member01 … river_discharge_member50 beside river_discharge, their control run, and member_count gives the total. Members carry outlook spread only on the days of the current GloFAS run, so read them with forecast_days. Returns null for coordinates far from any river or in areas without GloFAS coverage. A wide date range produces thousands of daily records and spills to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -184,7 +362,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       reason: 'request_too_large',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Open-Meteo refused the request as asking for too much data in one call.',
-      recovery: `Narrow the request and retry: ${PAYLOAD_NARROWING}, or fewer models when several were requested; with ensemble: true, fewer forecast_days or ensemble: false. Every requested name is valid and the dates are in range — the size of the request is what was rejected.`,
+      recovery: `Narrow the request and retry: ${PAYLOAD_NARROWING}, or fewer models when several were requested; with ensemble: true, fewer forecast_days or ensemble: false; when the compare_cells neighborhood request fails, set compare_cells: false. Every requested name is valid and the dates are in range — the size of the request is what was rejected.`,
       retryable: false,
     },
     coverageGapContract('flood'),
@@ -206,7 +384,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .min(-90)
       .max(90)
       .describe(
-        'Latitude in decimal degrees. Discharge is returned for the GloFAS 0.05° grid cell nearest this point — no river ID required, and that cell is not reliably on the river intended. When the value is far below what the named river carries, step the coordinate 0.05° across the channel and compare. Use openmeteo_search_locations to resolve a place name.',
+        'Latitude in decimal degrees. Discharge is returned for the GloFAS 0.05° grid cell nearest this point — no river ID required, and that cell is not reliably on the river intended. When the value is far below what the named river carries, set compare_cells: true to rank the 3×3 surrounding 0.05° cells in one extra call (8× or 9× a single-cell call’s quota weight). Use openmeteo_search_locations to resolve a place name.',
       ),
     longitude: z
       .number()
@@ -242,6 +420,12 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .default(false)
       .describe(
         `Also return the GloFAS ensemble members: 50 per model, as ${MEMBER_VARIABLE}_member01 … ${MEMBER_VARIABLE}_member50 (river_discharge_member01_forecast_v4 with 2+ models) beside ${MEMBER_VARIABLE}, their control run — river_discharge_mean averages the control run and the members. Use them for the odds of an arbitrary discharge threshold, which the fixed statistics cannot answer: count the members above it per day. Only ${MEMBER_VARIABLE} fans out, so it is added to daily_variables when missing, and the notice says so. Members carry outlook spread only on the days of the current GloFAS run (the forecast_days outlook); on earlier days of a date range they are null on reanalysis days and track ${MEMBER_VARIABLE} closely on past forecast-run days. Wide member pulls spill to a DataCanvas, where openmeteo_dataframe_query counts members per row. Default false.`,
+      ),
+    compare_cells: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Also compare daily river_discharge across the 3×3 GloFAS 0.05° neighborhood centered on the answering grid cell and return nearby_cells ranked largest mean first, while keeping daily from the answering cell only. Useful when the answering cell sits off a river channel and returns far less flow than expected. Sends one extra multi-location Flood API request for the surrounding cells (8 cells when river_discharge is already in this call — including via ensemble: true — or 9 cells otherwise; 5 or 6 at the north pole or -60° south grid edge), carrying 8× or 9× a single-cell call’s quota weight (scaling with window length). Uses the same window, the first requested model (or seamless_v4 when omitted), and the answering cell’s resolved timezone. Default false.',
       ),
     timezone: z
       .string()
@@ -295,6 +479,12 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       .optional()
       .describe(
         'Variable → unit string for daily data (e.g., {"river_discharge": "m³/s"}), model-suffixed like the records when 2+ models were requested.',
+      ),
+    nearby_cells: z
+      .array(NearbyCellSchema)
+      .optional()
+      .describe(
+        'Present only when compare_cells is true. Summary of daily river_discharge (m³/s) across the answering GloFAS 0.05° cell and its surrounding 3×3 grid neighbors for the requested window and primary model (the first entry of models, or seamless_v4 when omitted), in the answering cell’s resolved timezone. Ranked by river_discharge_mean descending (nulls last), then river_discharge_max descending, latitude descending, longitude ascending. Out-of-grid neighbors (south of -60° or at ±90°) are omitted; deduplicated by snapped coordinates; ocean and no-data cells inside the grid remain with null figures. Always returned whole (not staged to DataCanvas).',
       ),
     canvas_id: z
       .string()
@@ -422,12 +612,16 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       ctx,
     );
 
-    if (response.error) {
-      const reason = response.reason ?? '';
-      if (isInvalidTimezoneReason(response.reason)) {
+    function throwFloodEnvelopeError(
+      rawReason: string | undefined,
+      narrowing: string,
+      tailoredRecovery = false,
+    ): never {
+      const reason = rawReason ?? '';
+      if (isInvalidTimezoneReason(rawReason)) {
         throw ctx.fail(
           'invalid_timezone',
-          frameInvalidTimezoneMessage(response.reason, DEFAULT_TIMEZONE),
+          frameInvalidTimezoneMessage(rawReason, DEFAULT_TIMEZONE),
         );
       }
       /*
@@ -439,7 +633,14 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       if (isRequestTooLargeReason(reason)) {
         throw ctx.fail(
           'request_too_large',
-          frameRequestTooLargeMessage(reason, payloadNarrowing(models, input.ensemble)),
+          frameRequestTooLargeMessage(reason, narrowing),
+          tailoredRecovery
+            ? {
+                recovery: {
+                  hint: `Narrow the request and retry: ${narrowing}. Every requested name is valid and the dates are in range — the size of the request is what was rejected.`,
+                },
+              }
+            : undefined,
         );
       }
       if (isDateOutOfRangeReason(reason)) {
@@ -456,10 +657,18 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       throw ctx.fail(
         'invalid_variable',
         frameInvalidVariableMessage(
-          response.reason,
+          rawReason,
           models ? 'discharge variable or model' : 'discharge variable',
         ),
         models ? undefined : { recovery: { hint: VARIABLE_RECOVERY } },
+      );
+    }
+
+    if (response.error) {
+      throwFloodEnvelopeError(
+        response.reason,
+        payloadNarrowing(models, input.ensemble),
+        input.compare_cells,
       );
     }
 
@@ -471,6 +680,40 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
      */
     const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
     const { data, offsets } = applyInstantOffsets(requestedData, 'model-day');
+
+    let nearbyCells: NearbyCell[] | undefined;
+    if (input.compare_cells) {
+      const centerColumn =
+        models && models.length > 1 ? `river_discharge_${models[0]}` : 'river_discharge';
+      const centerTime = data.daily?.time;
+      const centerValues = data.daily?.[centerColumn];
+      const reusedCenter =
+        Array.isArray(centerTime) && Array.isArray(centerValues)
+          ? summarizeFloodCell(data.latitude, data.longitude, centerTime, centerValues)
+          : undefined;
+      const { latitudes, longitudes } = buildNeighborhoodCoords(
+        data.latitude,
+        data.longitude,
+        reusedCenter === undefined,
+      );
+      const cellsResponse = await service.getFloodCells(
+        latitudes,
+        longitudes,
+        {
+          daily: ['river_discharge'],
+          models: models?.[0] ? [models[0]] : undefined,
+          forecast_days: input.forecast_days,
+          start_date: input.start_date,
+          end_date: input.end_date,
+          timezone: data.timezone,
+        },
+        ctx,
+      );
+      if (!Array.isArray(cellsResponse)) {
+        throwFloodEnvelopeError(cellsResponse.reason, COMPARE_CELLS_NARROWING, true);
+      }
+      nearbyCells = assembleNearbyCells(cellsResponse, reusedCenter);
+    }
 
     const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
 
@@ -544,8 +787,11 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
 
     const dailyRecords = data.daily ? reshapeColumnar(data.daily) : [];
 
-    // What the rows can take once the unit map and the notice are charged, so after the notice is composed.
-    const { rowBudget } = inlineBudget({ noticeChars: notice.chars }, dailyUnits);
+    // What the rows can take once the unit map, nearby_cells, and notice are charged, so after the notice is composed.
+    const { rowBudget } = inlineBudget(
+      { extra: nearbyCells, noticeChars: notice.chars },
+      dailyUnits,
+    );
 
     // DataCanvas spillover for payloads too large to return inline
     if (exceedsInlineBudget(dailyRecords, rowBudget)) {
@@ -574,6 +820,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
            */
           daily: boundedPreview(dailyRecords, CANVAS_PREVIEW_CHARS),
           daily_units: dailyUnits,
+          ...(nearbyCells !== undefined && { nearby_cells: nearbyCells }),
           canvas_id: staged.canvasId,
           table_name: staged.tableName,
           truncated: true,
@@ -601,6 +848,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
         record_count: dailyRecords.length,
         daily: boundedPreview(dailyRecords, rowBudget),
         daily_units: dailyUnits,
+        ...(nearbyCells !== undefined && { nearby_cells: nearbyCells }),
         canvas_id: undefined,
         table_name: undefined,
         truncated: true,
@@ -626,6 +874,7 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
       record_count: staged?.rowCount ?? dailyRecords.length,
       daily: dailyRecords,
       daily_units: dailyUnits,
+      ...(nearbyCells !== undefined && { nearby_cells: nearbyCells }),
       canvas_id: staged?.canvasId,
       table_name: staged?.tableName,
       truncated: false,
@@ -658,6 +907,25 @@ export const openmeteoGetFloodTool = tool('openmeteo_get_flood', {
     }
 
     if (result.daily_units) lines.push('', `**Daily units:** ${formatUnits(result.daily_units)}`);
+
+    if (result.nearby_cells !== undefined) {
+      const nearbyHeading =
+        result.models && result.models.length > 1
+          ? `### Nearby cells (${result.nearby_cells.length}, ${result.models[0]})`
+          : `### Nearby cells (${result.nearby_cells.length})`;
+      lines.push('', nearbyHeading);
+      if (result.nearby_cells.length > 0) {
+        lines.push('| Latitude | Longitude | Mean (m³/s) | Max (m³/s) | Max date |');
+        lines.push('| --- | --- | --- | --- | --- |');
+        for (const cell of result.nearby_cells) {
+          lines.push(
+            `| ${cell.latitude} | ${cell.longitude} | ${cell.river_discharge_mean ?? 'null'} | ${cell.river_discharge_max ?? 'null'} | ${cell.max_date ?? 'null'} |`,
+          );
+        }
+      } else {
+        lines.push('_No nearby cells within the GloFAS grid._');
+      }
+    }
 
     if (result.daily.length > 0) {
       // When truncated, result.daily is the preview array — render all of it so

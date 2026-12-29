@@ -241,6 +241,43 @@ describe('inlineBudget', () => {
     expect(withFixed.rowBudget).toBe(CANVAS_PREVIEW_CHARS);
     expect(withFixed.rowBudget).toBe(bare.rowBudget);
   });
+
+  it('charges an extra whole payload (e.g. nearby_cells) against the ceiling (#154)', () => {
+    const nearbyCells = Array.from({ length: 9 }, (_, i) => ({
+      latitude: 38.575 + i * 0.05,
+      longitude: -90.22499,
+      river_discharge_mean: 14419.34 - i,
+      river_discharge_max: 15558.65 - i,
+      max_date: '2024-05-12',
+    }));
+    const daily = { time: 'iso8601', river_discharge: 'm³/s' };
+
+    const withoutExtra = inlineBudget({}, daily);
+    const withExtra = inlineBudget({ extra: nearbyCells }, daily);
+
+    expect(withExtra.rowBudget).toBe(withoutExtra.rowBudget - JSON.stringify(nearbyCells).length);
+    expect(inlineBudget({ extra: undefined }, daily).rowBudget).toBe(withoutExtra.rowBudget);
+  });
+
+  it('charges extra alongside current, noticeChars, and unit maps, and floors at CANVAS_PREVIEW_CHARS (#154)', () => {
+    const hourly = { time: 'iso8601', temperature_2m: '°C' }; // 40 chars
+    const current = { time: '2026-05-30T14:15', temperature_2m: 16.3 }; // 49 chars
+    const extra = [{ latitude: 38.625, longitude: -90.22499, river_discharge_mean: 14419.34 }];
+    const extraChars = JSON.stringify(extra).length;
+
+    expect(inlineBudget({ current, extra, noticeChars: 6_500 }, hourly).rowBudget).toBe(
+      70_911 - extraChars,
+    );
+
+    const hugeExtra = Array.from({ length: 1_000 }, (_, i) => ({
+      latitude: 38.625,
+      longitude: -90.22499,
+      river_discharge_mean: i,
+      river_discharge_max: i + 1,
+      max_date: '2024-05-12',
+    }));
+    expect(inlineBudget({ extra: hugeExtra }, hourly).rowBudget).toBe(CANVAS_PREVIEW_CHARS);
+  });
 });
 
 describe('exceedsInlineBudget', () => {
@@ -908,6 +945,56 @@ describe('stagedPreviewSkipNotice (#132)', () => {
     ).toBeUndefined();
   });
 
+  it('charges minutely_15_units in inlineBudget and bounds minutely_15 + daily previews (#155)', () => {
+    const m15Units: UnitsMap = {
+      time: 'iso8601',
+      precipitation: 'mm',
+      shortwave_radiation: 'W/m²',
+    };
+    const dailyUnits: UnitsMap = { time: 'iso8601', precipitation_sum: 'mm' };
+    const withoutM15 = inlineBudget({}, dailyUnits).rowBudget;
+    const withM15 = inlineBudget({}, m15Units, dailyUnits).rowBudget;
+    expect(withoutM15 - withM15).toBe(JSON.stringify(m15Units).length);
+
+    const m15Rows: TimeRecord[] = Array.from({ length: 2000 }, (_, i) => ({
+      time: `2026-12-27T${String(Math.floor(i / 4) % 24).padStart(2, '0')}:${String((i % 4) * 15).padStart(2, '0')}+00:00`,
+      precipitation: i < 2 ? null : 0.1,
+    }));
+    const dailyRows: TimeRecord[] = [
+      { time: '2026-12-27', precipitation_sum: 0.4 },
+      { time: '2026-12-28', precipitation_sum: 1.2 },
+    ];
+    const preview = boundedPreviewByCadence(m15Rows, dailyRows, CANVAS_PREVIEW_CHARS);
+    expect(preview.daily).toEqual(dailyRows);
+    expect(preview.hourly?.[0]?.time).toBe('2026-12-27T00:30+00:00');
+    expect((preview.hourly ?? []).length).toBeGreaterThan(0);
+    expect((preview.hourly ?? []).length).toBeLessThan(m15Rows.length);
+  });
+
+  it('emits 15-minute singular and plural skip sentences, including beside daily (#155)', () => {
+    const oneSkipped: TimeRecord[] = [
+      { time: '2026-12-29T00:00+00:00', precipitation: null },
+      { time: '2026-12-29T00:15+00:00', precipitation: 0.2 },
+    ];
+    expect(stagedPreviewSkipNotice({ minutely_15: oneSkipped })).toBe(
+      'The 15-minute preview starts at 2026-12-29T00:15+00:00, the first row with model data; the 1 row before it has none and is on the canvas.',
+    );
+
+    const manySkipped: TimeRecord[] = [
+      { time: '2026-12-29T00:00+00:00', precipitation: null },
+      { time: '2026-12-29T00:15+00:00', precipitation: null },
+      { time: '2026-12-29T00:30+00:00', precipitation: 0.5 },
+    ];
+    const daily: TimeRecord[] = [
+      { time: '2026-12-28', precipitation_sum: null },
+      { time: '2026-12-29', precipitation_sum: 1.4 },
+    ];
+    expect(stagedPreviewSkipNotice({ minutely_15: manySkipped, daily })).toBe(
+      'The 15-minute preview starts at 2026-12-29T00:30+00:00, the first row with model data; the 2 rows before it have none and are on the canvas. ' +
+        'The daily preview starts at 2026-12-29, the first row with model data; the 1 row before it has none and is on the canvas.',
+    );
+  });
+
   it('returns undefined when row 0 has data, when all rows are null, or when empty', () => {
     expect(
       stagedPreviewSkipNotice({
@@ -968,6 +1055,28 @@ describe('stageInlineIfRequested (#114)', () => {
     expect(handle).toBeUndefined();
     expect(acquire).not.toHaveBeenCalled();
     expect(getEnrichment(ctx).notice).toContain('no hourly or daily rows');
+  });
+
+  it('adds a custom cadenceLabel no-rows notice for forecast (hourly, 15-minute, or daily) (#155)', async () => {
+    const ctx = createMockContext();
+    const notice = composeNotice(ctx);
+    const acquire = vi.fn();
+
+    const handle = await stageInlineIfRequested({
+      cadenceLabel: 'hourly, 15-minute, or daily',
+      canvas: { acquire } as never,
+      canvasId: undefined,
+      ctx,
+      notice,
+      records: [],
+      stage: true,
+    });
+
+    expect(handle).toBeUndefined();
+    expect(acquire).not.toHaveBeenCalled();
+    expect(getEnrichment(ctx).notice).toBe(
+      'Nothing was staged on the canvas because this response has no hourly, 15-minute, or daily rows.',
+    );
   });
 
   it('adds a disabled-canvas notice when canvas is undefined', async () => {
