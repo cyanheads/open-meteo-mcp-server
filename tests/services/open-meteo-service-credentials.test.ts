@@ -32,6 +32,7 @@ const ENV_VARS = [
   'OPEN_METEO_CLIMATE_BASE_URL',
   'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
   'OPEN_METEO_SEASONAL_BASE_URL',
+  'OPEN_METEO_SATELLITE_BASE_URL',
 ] as const;
 
 type Call = (service: OpenMeteoService, ctx: Context) => Promise<unknown>;
@@ -60,6 +61,17 @@ const OPERATIONS: [name: string, address: string, call: Call][] = [
     'archive-api.open-meteo.com/v1/archive',
     (s, ctx) =>
       s.getHistorical(LAT, LON, { start_date: '2024-07-01', end_date: '2024-07-02' }, ctx),
+  ],
+  [
+    'satellite radiation',
+    'satellite-api.open-meteo.com/v1/archive',
+    (s, ctx) =>
+      s.getHistorical(
+        LAT,
+        LON,
+        { start_date: '2025-06-10', end_date: '2025-06-10', models: ['noaa_goes19'] },
+        ctx,
+      ),
   ],
   ['marine', 'marine-api.open-meteo.com/v1/marine', (s, ctx) => s.getMarine(LAT, LON, {}, ctx)],
   [

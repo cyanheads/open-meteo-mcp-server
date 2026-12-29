@@ -118,6 +118,10 @@ const EndpointsSchema = z.object({
     'https://seasonal-api.open-meteo.com',
     'Base URL for the Open-Meteo Seasonal Forecast API (ECMWF SEAS5 monthly and EC46 weekly outlooks)',
   ),
+  satelliteBaseUrl: baseUrl(
+    'https://satellite-api.open-meteo.com',
+    'Base URL for the Open-Meteo Satellite Radiation API',
+  ),
 });
 
 const ServerConfigSchema = EndpointsSchema.extend({
@@ -157,6 +161,7 @@ const ENV_VARS = {
   climateBaseUrl: 'OPEN_METEO_CLIMATE_BASE_URL',
   previousRunsBaseUrl: 'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
   seasonalBaseUrl: 'OPEN_METEO_SEASONAL_BASE_URL',
+  satelliteBaseUrl: 'OPEN_METEO_SATELLITE_BASE_URL',
   apiKey: 'OPEN_METEO_API_KEY',
   dataframeDropEnabled: 'OPENMETEO_DATAFRAME_DROP_ENABLED',
   clampLimits: 'OPENMETEO_CLAMP_LIMITS',

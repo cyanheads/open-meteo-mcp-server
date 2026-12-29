@@ -1,8 +1,9 @@
 /**
- * @fileoverview Open-Meteo API client. Wraps all ten endpoints (forecast, archive,
- * marine, air quality, geocoding, elevation, ensemble, flood, climate, seasonal) with
- * retry logic, timeout, and error envelope detection. Returns raw API responses —
- * reshaping to per-timestamp records is the tool handler's responsibility.
+ * @fileoverview Open-Meteo API client. Wraps all eleven Open-Meteo hosts (forecast,
+ * previous runs, archive, satellite radiation, marine, air quality, geocoding, elevation,
+ * ensemble, flood, climate, seasonal) with retry logic, timeout, and error envelope
+ * detection. Returns raw API responses — reshaping to per-timestamp records is the tool
+ * handler's responsibility.
  * @module services/open-meteo/open-meteo-service
  */
 
@@ -20,11 +21,14 @@ import { getServerConfig, type OpenMeteoEndpoint } from '@/config/server-config.
 import { coverageGapRecovery, isModelCapable, type OpenMeteoOperation } from './coverage-gap.js';
 import { keyRefusalError } from './key-refusal.js';
 import { hasPreviousRunVariables } from './previous-runs.js';
+import { usesSatelliteRadiationHost } from './satellite-radiation.js';
 import type {
   Answered,
   ElevationResponse,
   EnsembleEnvelope,
+  FloodCellEnvelope,
   FloodEnvelope,
+  FloodErrorEnvelope,
   GeocodingResponse,
   SeasonalEnvelope,
   WeatherEnvelope,
@@ -372,6 +376,13 @@ function answered<E extends object>({ answeredAt, body }: Fetched<E>): Answered<
   return answeredAt === undefined ? body : { ...body, answeredAt };
 }
 
+/** True when a non-array `/v1/flood` response is an enveloped HTTP 400 error. */
+function isFloodErrorEnvelope(
+  body: FloodCellEnvelope | FloodErrorEnvelope,
+): body is FloodErrorEnvelope {
+  return 'error' in body && body.error === true;
+}
+
 /** A built request: its URL, and the `fetch` options its endpoint sends every request with. */
 interface OpenMeteoRequest {
   readonly init: OpenMeteoEndpoint['init'];
@@ -586,6 +597,8 @@ export interface ForecastParams {
   end_date?: string | undefined;
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
+  /** 15-minute variables to fetch, forwarded as the upstream `minutely_15`. */
+  minutely_15?: string[] | undefined;
   /**
    * Deterministic models to read from. Omitted selects Open-Meteo's `best_match`; with 2+
    * names every hourly and daily column comes back suffixed with the model, while
@@ -817,6 +830,9 @@ export class OpenMeteoService {
   /**
    * Historical archive endpoint — date range required. Omitting `models` selects
    * Open-Meteo's Best Match blend (IFS HRES + ERA5 + ERA5-Land), not pure ERA5.
+   * Routes to `satelliteBaseUrl` when `models` names at least one satellite radiation
+   * model and every entry is a satellite radiation model or `era5`, keeping one upstream
+   * request per call.
    */
   async getHistorical(
     lat: number,
@@ -824,14 +840,17 @@ export class OpenMeteoService {
     params: HistoricalParams,
     ctx: Context,
   ): Promise<Answered<WeatherEnvelope>> {
-    const { archiveBaseUrl } = getServerConfig();
-    const request = buildWeatherUrl(archiveBaseUrl, '/v1/archive', lat, lon, params);
+    const { archiveBaseUrl, satelliteBaseUrl } = getServerConfig();
+    const satellite = usesSatelliteRadiationHost(params.models);
+    const endpoint = satellite ? satelliteBaseUrl : archiveBaseUrl;
+    const request = buildWeatherUrl(endpoint, '/v1/archive', lat, lon, params);
     ctx.log.info('Fetching historical', {
       lat,
       lon,
       start: params.start_date,
       end: params.end_date,
       models: params.models,
+      ...(satellite && { satellite_radiation: true }),
     });
     return answered(
       await withOpenMeteoRetry<WeatherEnvelope>(request, ctx, {
@@ -972,6 +991,45 @@ export class OpenMeteoService {
         coordinate: { latitude: lat, longitude: lon },
       }),
     );
+  }
+
+  /**
+   * GloFAS Flood multi-coordinate endpoint — daily river discharge for multiple grid
+   * cells in one comma-joined request. Normalizes a single-coordinate success body into
+   * a one-element array, and returns enveloped HTTP 400 errors untouched so the tool
+   * handler classifies them through its error contract.
+   */
+  async getFloodCells(
+    latitudes: number[],
+    longitudes: number[],
+    params: Omit<FloodParams, 'ensemble'>,
+    ctx: Context,
+  ): Promise<FloodCellEnvelope[] | FloodErrorEnvelope> {
+    const { floodBaseUrl } = getServerConfig();
+    const request = openMeteoUrl(floodBaseUrl, '/v1/flood', {
+      latitude: latitudes.map(String),
+      longitude: longitudes.map(String),
+      daily: params.daily,
+      models: params.models,
+      forecast_days: params.forecast_days,
+      start_date: params.start_date,
+      end_date: params.end_date,
+      timezone: params.timezone ?? 'GMT',
+    });
+
+    ctx.log.info('Fetching flood cells', {
+      count: latitudes.length,
+      models: params.models,
+      forecast_days: params.forecast_days,
+      start_date: params.start_date,
+      end_date: params.end_date,
+    });
+    const { body } = await withOpenMeteoRetry<
+      FloodCellEnvelope[] | FloodCellEnvelope | FloodErrorEnvelope
+    >(request, ctx, { operation: 'flood' });
+    if (Array.isArray(body)) return body;
+    if (isFloodErrorEnvelope(body)) return body;
+    return [body];
   }
 
   /**
@@ -1152,6 +1210,7 @@ const INPUT_FIELD: Readonly<Record<string, string>> = {
   current: 'current_variables',
   daily: 'daily_variables',
   hourly: 'hourly_variables',
+  minutely_15: 'minutely_15_variables',
   monthly: 'monthly_variables',
   weekly: 'weekly_variables',
 };
@@ -1184,6 +1243,7 @@ interface WeatherQueryParams {
   forecast_days?: number | undefined;
   hourly?: string[] | undefined;
   length_unit?: string | undefined;
+  minutely_15?: string[] | undefined;
   models?: string[] | undefined;
   past_days?: number | undefined;
   precipitation_unit?: string | undefined;
@@ -1207,6 +1267,7 @@ function buildWeatherUrl(
     elevation: params.elevation,
     current: params.current,
     hourly: params.hourly,
+    minutely_15: params.minutely_15,
     daily: params.daily,
     models: params.models,
     domains: params.domains,

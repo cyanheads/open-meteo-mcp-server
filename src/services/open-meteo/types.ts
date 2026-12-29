@@ -57,6 +57,9 @@ export interface WeatherEnvelope {
   hourly_units?: UnitsMap;
   latitude: number;
   longitude: number;
+  /** Present only when the request asked for `minutely_15` variables. */
+  minutely_15?: ColumnarBlock;
+  minutely_15_units?: UnitsMap;
   reason?: string;
   timezone: string;
   timezone_abbreviation: string;
@@ -144,10 +147,11 @@ export interface SeasonalEnvelope {
   weekly_units?: UnitsMap;
 }
 
-/** GloFAS Flood API response envelope. Daily-only; no elevation field. */
+/** GloFAS Flood API response envelope. Daily-only; live responses also include `elevation`. */
 export interface FloodEnvelope {
   daily?: ColumnarBlock;
   daily_units?: UnitsMap;
+  elevation?: number;
   /** Present when the API returned an error. */
   error?: boolean;
   generationtime_ms: number;
@@ -157,4 +161,28 @@ export interface FloodEnvelope {
   timezone: string;
   timezone_abbreviation: string;
   utc_offset_seconds: number;
+}
+
+/**
+ * One element of a multi-coordinate GloFAS Flood API response array. Cells outside the
+ * GloFAS grid (south of -60° or at 90°) arrive with `latitude: null`, `longitude: null`,
+ * and no `daily` block.
+ */
+export interface FloodCellEnvelope {
+  daily?: ColumnarBlock;
+  daily_units?: UnitsMap;
+  elevation?: number;
+  generationtime_ms: number;
+  latitude: number | null;
+  location_id?: number;
+  longitude: number | null;
+  timezone: string;
+  timezone_abbreviation: string;
+  utc_offset_seconds: number;
+}
+
+/** Enveloped HTTP 400 error body returned by Open-Meteo's flood endpoint. */
+export interface FloodErrorEnvelope {
+  error: true;
+  reason?: string;
 }

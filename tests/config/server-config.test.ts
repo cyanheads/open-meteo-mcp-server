@@ -23,6 +23,7 @@ const ENV_VARS = [
   'OPEN_METEO_CLIMATE_BASE_URL',
   'OPEN_METEO_PREVIOUS_RUNS_BASE_URL',
   'OPEN_METEO_SEASONAL_BASE_URL',
+  'OPEN_METEO_SATELLITE_BASE_URL',
   'OPEN_METEO_API_KEY',
   'OPENMETEO_DATAFRAME_DROP_ENABLED',
   'OPENMETEO_CLAMP_LIMITS',
@@ -73,6 +74,7 @@ describe('getServerConfig', () => {
       climateBaseUrl: plain('https://climate-api.open-meteo.com'),
       previousRunsBaseUrl: plain('https://previous-runs-api.open-meteo.com'),
       seasonalBaseUrl: plain('https://seasonal-api.open-meteo.com'),
+      satelliteBaseUrl: plain('https://satellite-api.open-meteo.com'),
       dataframeDropEnabled: false,
       clampLimits: true,
     });
@@ -197,6 +199,7 @@ describe('getServerConfig', () => {
         climateBaseUrl: keyed('https://customer-climate-api.open-meteo.com'),
         previousRunsBaseUrl: keyed('https://customer-previous-runs-api.open-meteo.com'),
         seasonalBaseUrl: keyed('https://customer-seasonal-api.open-meteo.com'),
+        satelliteBaseUrl: keyed('https://customer-satellite-api.open-meteo.com'),
         dataframeDropEnabled: false,
         clampLimits: true,
       });
@@ -244,7 +247,7 @@ describe('getServerConfig', () => {
       const config = await loadConfig();
 
       expect(config.apiBaseUrl).toEqual(plain(value));
-      // The other nine still take it.
+      // The other ten still take it.
       expect(config.archiveBaseUrl).toEqual(keyed('https://customer-archive-api.open-meteo.com'));
     });
 
@@ -352,6 +355,24 @@ describe('getServerConfig', () => {
     await expect(loadConfig()).rejects.toMatchObject({
       code: JsonRpcErrorCode.ConfigurationError,
       message: expect.stringContaining('OPEN_METEO_SEASONAL_BASE_URL (seasonalBaseUrl)'),
+    });
+  });
+
+  it('reads OPEN_METEO_SATELLITE_BASE_URL override, treats blank as unset, and rejects non-http(s) URLs naming the var (#157)', async () => {
+    vi.stubEnv('OPEN_METEO_SATELLITE_BASE_URL', 'http://127.0.0.1:9996');
+    expect((await loadConfig()).satelliteBaseUrl).toEqual(plain('http://127.0.0.1:9996'));
+
+    vi.stubEnv('OPEN_METEO_SATELLITE_BASE_URL', '');
+    expect((await loadConfig()).satelliteBaseUrl).toEqual(
+      plain('https://satellite-api.open-meteo.com'),
+    );
+
+    vi.stubEnv('OPEN_METEO_SATELLITE_BASE_URL', 'ftp://satellite-api.open-meteo.com');
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining(
+        'OPEN_METEO_SATELLITE_BASE_URL (satelliteBaseUrl): Expected an http:// or https:// URL',
+      ),
     });
   });
 

@@ -31,6 +31,7 @@ export const getServerConfig = () => ({
   climateBaseUrl: endpoint,
   previousRunsBaseUrl: endpoint,
   seasonalBaseUrl: endpoint,
+  satelliteBaseUrl: endpoint,
   dataframeDropEnabled: false,
 });
 

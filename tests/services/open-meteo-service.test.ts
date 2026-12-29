@@ -17,6 +17,7 @@ import { formatRecord, formatUnits, reshapeColumnar } from '@/mcp-server/tools/r
 import {
   type ForecastParams,
   getOpenMeteoService,
+  type HistoricalParams,
   initOpenMeteoService,
 } from '@/services/open-meteo/open-meteo-service.js';
 import { cpuMicrosPerCall } from '../helpers/cpu-time.js';
@@ -2023,6 +2024,226 @@ describe('OpenMeteoService request encoding', () => {
     );
   });
 
+  describe('Satellite Radiation API routing (#157)', () => {
+    const BASE_HISTORICAL: HistoricalParams = {
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily: ['shortwave_radiation_sum'],
+    };
+
+    it.each<[string, HistoricalParams]>([
+      ['eumetsat_sarah3 alone', { ...BASE_HISTORICAL, models: ['eumetsat_sarah3'] }],
+      ['eumetsat_lsa_saf_msg alone', { ...BASE_HISTORICAL, models: ['eumetsat_lsa_saf_msg'] }],
+      ['noaa_goes19 alone', { ...BASE_HISTORICAL, models: ['noaa_goes19'] }],
+      ['unlisted jma_jaxa_himawari', { ...BASE_HISTORICAL, models: ['jma_jaxa_himawari'] }],
+      ['unlisted jma_jaxa_mtg_fci', { ...BASE_HISTORICAL, models: ['jma_jaxa_mtg_fci'] }],
+      [
+        'unlisted satellite_radiation_seamless',
+        { ...BASE_HISTORICAL, models: ['satellite_radiation_seamless'] },
+      ],
+      [
+        'multiple satellite models',
+        { ...BASE_HISTORICAL, models: ['eumetsat_sarah3', 'eumetsat_lsa_saf_msg'] },
+      ],
+      ['satellite + era5', { ...BASE_HISTORICAL, models: ['noaa_goes19', 'era5'] }],
+      ['era5 + satellite', { ...BASE_HISTORICAL, models: ['era5', 'eumetsat_sarah3'] }],
+      [
+        'satellite with tilt, azimuth, elevation, hourly, and daily',
+        {
+          start_date: '2025-06-10',
+          end_date: '2025-06-10',
+          hourly: ['shortwave_radiation', 'global_tilted_irradiance'],
+          daily: ['shortwave_radiation_sum'],
+          models: ['eumetsat_sarah3'],
+          tilt: 35,
+          azimuth: 10,
+          elevation: 100,
+          timezone: 'GMT',
+        },
+      ],
+    ])(
+      'routes getHistorical to satellite-api.open-meteo.com for %s in 1 request',
+      async (_label, params) => {
+        const ctx = createMockContext();
+        const logInfo = vi.spyOn(ctx.log, 'info');
+        await getOpenMeteoService().getHistorical(48.85, 2.35, params, ctx);
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const url = new URL(requestedUrls()[0] ?? '');
+        expect(url.origin).toBe('https://satellite-api.open-meteo.com');
+        expect(url.pathname).toBe('/v1/archive');
+        expect(url.searchParams.get('models')).toBe(params.models?.join(','));
+        if (params.tilt !== undefined) expect(url.searchParams.get('tilt')).toBe('35');
+        if (params.azimuth !== undefined) expect(url.searchParams.get('azimuth')).toBe('10');
+        if (params.elevation !== undefined) expect(url.searchParams.get('elevation')).toBe('100');
+        expect(logInfo).toHaveBeenCalledWith(
+          'Fetching historical',
+          expect.objectContaining({ satellite_radiation: true }),
+        );
+      },
+    );
+
+    it.each<[string, HistoricalParams]>([
+      ['omitted models (Best Match)', BASE_HISTORICAL],
+      ['era5 alone', { ...BASE_HISTORICAL, models: ['era5'] }],
+      ['era5 + era5_land', { ...BASE_HISTORICAL, models: ['era5', 'era5_land'] }],
+      ['archived forecast model', { ...BASE_HISTORICAL, models: ['ncep_gfs_seamless'] }],
+      ['noaa_goes19 + ecmwf_ifs', { ...BASE_HISTORICAL, models: ['noaa_goes19', 'ecmwf_ifs'] }],
+      ['noaa_goes19 + era5_land', { ...BASE_HISTORICAL, models: ['noaa_goes19', 'era5_land'] }],
+      [
+        'noaa_goes19 + era5_seamless',
+        { ...BASE_HISTORICAL, models: ['noaa_goes19', 'era5_seamless'] },
+      ],
+      ['noaa_goes19 + best_match', { ...BASE_HISTORICAL, models: ['noaa_goes19', 'best_match'] }],
+      [
+        'noaa_goes19 + ncep_gfs_seamless',
+        { ...BASE_HISTORICAL, models: ['noaa_goes19', 'ncep_gfs_seamless'] },
+      ],
+      [
+        'noaa_goes19 + era5 + ecmwf_ifs',
+        { ...BASE_HISTORICAL, models: ['noaa_goes19', 'era5', 'ecmwf_ifs'] },
+      ],
+      [
+        'unlisted jma_jaxa_himawari + ecmwf_ifs',
+        { ...BASE_HISTORICAL, models: ['jma_jaxa_himawari', 'ecmwf_ifs'] },
+      ],
+    ])('keeps getHistorical on archive-api.open-meteo.com for %s', async (_label, params) => {
+      const ctx = createMockContext();
+      const logInfo = vi.spyOn(ctx.log, 'info');
+      await getOpenMeteoService().getHistorical(39.74, -104.99, params, ctx);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const url = new URL(requestedUrls()[0] ?? '');
+      expect(url.origin).toBe('https://archive-api.open-meteo.com');
+      expect(url.pathname).toBe('/v1/archive');
+      expect(logInfo.mock.calls[0]?.[1]).not.toHaveProperty('satellite_radiation');
+    });
+
+    it('honors OPEN_METEO_SATELLITE_BASE_URL override when routing satellite calls', async () => {
+      vi.stubEnv('OPEN_METEO_SATELLITE_BASE_URL', 'http://127.0.0.1:19877');
+      try {
+        vi.resetModules();
+        const { getOpenMeteoService: getSvc, initOpenMeteoService: initSvc } = await import(
+          '@/services/open-meteo/open-meteo-service.js'
+        );
+        initSvc();
+
+        const ctx = createMockContext();
+        await getSvc().getHistorical(
+          39.74,
+          -104.99,
+          {
+            start_date: '2025-06-10',
+            end_date: '2025-06-10',
+            daily: ['shortwave_radiation_sum'],
+            models: ['noaa_goes19', 'era5'],
+          },
+          ctx,
+        );
+
+        expect(requestedUrls()).toEqual([
+          'http://127.0.0.1:19877/v1/archive?latitude=39.74&longitude=-104.99&daily=shortwave_radiation_sum&models=noaa_goes19,era5&start_date=2025-06-10&end_date=2025-06-10&timezone=auto',
+        ]);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    });
+
+    it('maps out-of-region satellite No data envelope to non-retryable coverage_gap without retries', async () => {
+      // Live capture sat-denver-sarah3-oor.json: HTTP 400 from satellite-api.open-meteo.com.
+      respondWith('{"error":true,"reason":"No data is available for this location"}', 400);
+      const ctx = createMockContext();
+      const error = await getOpenMeteoService()
+        .getHistorical(39.74, -104.99, { ...BASE_HISTORICAL, models: ['eumetsat_sarah3'] }, ctx)
+        .catch((e: unknown) => e);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(new URL(requestedUrls()[0] ?? '').origin).toBe('https://satellite-api.open-meteo.com');
+      expect(error).toBeInstanceOf(McpError);
+      expect((error as McpError).code).toBe(JsonRpcErrorCode.ValidationError);
+      expect((error as McpError).data).toEqual({ reason: 'coverage_gap' });
+      expect((error as McpError).message).toContain('Retrying returns the same response.');
+    });
+
+    it('evaluates satellite-radiation predicates across all six models and edge cases', async () => {
+      const { hasSatelliteRadiationModel, isSatelliteRadiationModel, usesSatelliteRadiationHost } =
+        await import('@/services/open-meteo/satellite-radiation.js');
+
+      for (const model of [
+        'eumetsat_sarah3',
+        'eumetsat_lsa_saf_msg',
+        'noaa_goes19',
+        'jma_jaxa_himawari',
+        'jma_jaxa_mtg_fci',
+        'satellite_radiation_seamless',
+      ]) {
+        expect(isSatelliteRadiationModel(model), model).toBe(true);
+      }
+      for (const nonSat of ['era5', 'best_match', 'ecmwf_ifs', 'toString', '__proto__', '']) {
+        expect(isSatelliteRadiationModel(nonSat), nonSat).toBe(false);
+      }
+
+      expect(hasSatelliteRadiationModel(undefined)).toBe(false);
+      expect(hasSatelliteRadiationModel([])).toBe(false);
+      expect(hasSatelliteRadiationModel(['era5', 'ecmwf_ifs'])).toBe(false);
+      expect(hasSatelliteRadiationModel(['ecmwf_ifs', 'noaa_goes19'])).toBe(true);
+
+      expect(usesSatelliteRadiationHost(undefined)).toBe(false);
+      expect(usesSatelliteRadiationHost([])).toBe(false);
+      expect(usesSatelliteRadiationHost(['era5'])).toBe(false);
+      expect(usesSatelliteRadiationHost(['era5', 'era5'])).toBe(false);
+      expect(usesSatelliteRadiationHost(['noaa_goes19', 'noaa_goes19'])).toBe(true);
+      expect(usesSatelliteRadiationHost(['noaa_goes19', 'era5', 'era5'])).toBe(true);
+      expect(usesSatelliteRadiationHost(['noaa_goes19', 'era5', 'era5_land'])).toBe(false);
+    });
+
+    it.each<[string, number, string]>([
+      [
+        'missing key (401)',
+        401,
+        '{"reason":"API key required. Please add &apikey= to the URL.","error":true}',
+      ],
+      ['invalid key (400)', 400, '{"error":true,"reason":"The supplied API key is invalid."}'],
+    ])(
+      'maps customer-satellite-api %s refusal to non-retryable api_key_rejected',
+      async (_label, status, body) => {
+        vi.stubEnv('OPEN_METEO_API_KEY', 'test-only');
+        try {
+          vi.resetModules();
+          const { getOpenMeteoService: getSvc, initOpenMeteoService: initSvc } = await import(
+            '@/services/open-meteo/open-meteo-service.js'
+          );
+          initSvc();
+          respondWith(body, status);
+
+          const error = await getSvc()
+            .getHistorical(
+              48.85,
+              2.35,
+              { ...BASE_HISTORICAL, models: ['eumetsat_sarah3'] },
+              createMockContext(),
+            )
+            .catch((e: unknown) => e);
+
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+          expect(new URL(requestedUrls()[0] ?? '').origin).toBe(
+            'https://customer-satellite-api.open-meteo.com',
+          );
+          expect(error).toBeInstanceOf(McpError);
+          expect((error as McpError).code).toBe(JsonRpcErrorCode.ConfigurationError);
+          expect((error as McpError).data).toMatchObject({
+            reason: 'api_key_rejected',
+            retryable: false,
+          });
+        } finally {
+          vi.unstubAllEnvs();
+          vi.resetModules();
+        }
+      },
+    );
+  });
+
   it('sends the climate models list with a literal comma so upstream isolates the offender (#34)', async () => {
     /*
      * Percent-encoding the comma makes upstream reject the list as one value:
@@ -2246,6 +2467,16 @@ describe('OpenMeteoService request encoding', () => {
         getOpenMeteoService().getForecast(47.6, -122.3, { hourly: ['temperature_2m', raw] }, ctx),
     ],
     [
+      'minutely_15_variables',
+      (raw: string, ctx: Ctx) =>
+        getOpenMeteoService().getForecast(
+          47.6,
+          -122.3,
+          { minutely_15: ['precipitation', raw] },
+          ctx,
+        ),
+    ],
+    [
       'daily_variables',
       (raw: string, ctx: Ctx) =>
         getOpenMeteoService().getFlood(47.6, -122.3, { daily: [raw] }, ctx),
@@ -2273,6 +2504,28 @@ describe('OpenMeteoService request encoding', () => {
       expect((error as McpError).data).toBeUndefined();
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('serializes minutely_15 with literal commas and omits it when empty or absent (#155)', async () => {
+    const ctx = createMockContext();
+    await getOpenMeteoService().getForecast(
+      53.55,
+      10.0,
+      { minutely_15: ['precipitation', 'temperature_2m'], current: ['temperature_2m'] },
+      ctx,
+    );
+    await getOpenMeteoService().getForecast(
+      53.55,
+      10.0,
+      { minutely_15: [], daily: ['precipitation_sum'] },
+      ctx,
+    );
+
+    const [withM15, emptyM15] = requestedUrls();
+    expect(withM15).toContain('minutely_15=precipitation,temperature_2m');
+    expect(withM15).not.toContain('precipitation%2Ctemperature_2m');
+    expect(withM15).toContain('current=temperature_2m');
+    expect(emptyM15).not.toContain('minutely_15=');
   });
 
   it('still sends a well-formed surrogate pair, encoded as its four UTF-8 bytes', async () => {
@@ -2537,6 +2790,203 @@ describe('OpenMeteoService elevation (#61)', () => {
       .catch((e: Error) => e);
 
     expect(error).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('OpenMeteoService flood cells (#154)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', fetchMock);
+    initOpenMeteoService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends comma-joined latitude and longitude with literal commas, forwards window/model/timezone, and omits ensemble', async () => {
+    const liveTwoCells = [
+      {
+        latitude: 38.575005,
+        longitude: -90.22499,
+        generationtime_ms: 0.09,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        elevation: 118.0,
+        daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+        daily: { time: ['2024-05-01'], river_discharge: [1.36] },
+      },
+      {
+        latitude: 38.625,
+        longitude: -90.22499,
+        generationtime_ms: 0.01,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        elevation: 142.0,
+        location_id: 1,
+        daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+        daily: { time: ['2024-05-01'], river_discharge: [12077.13] },
+      },
+    ];
+    respondWith(JSON.stringify(liveTwoCells));
+
+    const ctx = createMockContext();
+    const result = await getOpenMeteoService().getFloodCells(
+      [38.575, 38.625],
+      [-90.224995, -90.224995],
+      {
+        daily: ['river_discharge'],
+        models: ['consolidated_v4'],
+        start_date: '2024-05-01',
+        end_date: '2024-05-14',
+        timezone: 'Asia/Tokyo',
+      },
+      ctx,
+    );
+
+    expect(result).toEqual(liveTwoCells);
+    const [url] = requestedUrls();
+    const parsed = new URL(url ?? '');
+    expect(parsed.origin).toBe('https://flood-api.open-meteo.com');
+    expect(parsed.pathname).toBe('/v1/flood');
+    // Literal commas on the wire (never %2C).
+    expect(url).toContain('latitude=38.575,38.625');
+    expect(url).toContain('longitude=-90.224995,-90.224995');
+    expect(parsed.searchParams.get('daily')).toBe('river_discharge');
+    expect(parsed.searchParams.get('models')).toBe('consolidated_v4');
+    expect(parsed.searchParams.get('start_date')).toBe('2024-05-01');
+    expect(parsed.searchParams.get('end_date')).toBe('2024-05-14');
+    expect(parsed.searchParams.get('timezone')).toBe('Asia/Tokyo');
+    expect(parsed.searchParams.has('ensemble')).toBe(false);
+    expect(parsed.searchParams.has('forecast_days')).toBe(false);
+  });
+
+  it('defaults timezone to GMT and forwards forecast_days when provided', async () => {
+    respondWith(
+      JSON.stringify([
+        {
+          latitude: -59.975,
+          longitude: -68.024994,
+          generationtime_ms: 0.02,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          timezone_abbreviation: 'GMT',
+          elevation: 0,
+          daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+          daily: { time: ['2026-12-29'], river_discharge: [null] },
+        },
+        {
+          latitude: null,
+          longitude: null,
+          generationtime_ms: 0.001,
+          utc_offset_seconds: 0,
+          timezone: 'GMT',
+          timezone_abbreviation: 'GMT',
+          location_id: 1,
+        },
+      ]),
+    );
+
+    const result = await getOpenMeteoService().getFloodCells(
+      [-59.975, -60.025],
+      [-68.024994, -68.024994],
+      { daily: ['river_discharge'], forecast_days: 7 },
+      createMockContext(),
+    );
+
+    expect(Array.isArray(result)).toBe(true);
+    if (!Array.isArray(result)) throw new Error('Expected array');
+    expect(result).toHaveLength(2);
+    expect(result[1]?.latitude).toBeNull();
+    expect(result[1]?.daily).toBeUndefined();
+    const parsed = new URL(requestedUrls()[0] ?? '');
+    expect(parsed.searchParams.get('timezone')).toBe('GMT');
+    expect(parsed.searchParams.get('forecast_days')).toBe('7');
+    expect(parsed.searchParams.has('models')).toBe(false);
+  });
+
+  it('normalizes a single-object success response into a one-element array', async () => {
+    const single = {
+      latitude: 38.625,
+      longitude: -90.174995,
+      generationtime_ms: 0.06,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 145.0,
+      daily_units: { time: 'iso8601', river_discharge: 'm³/s' },
+      daily: { time: ['2024-05-01'], river_discharge: [0.69] },
+    };
+    respondWith(JSON.stringify(single));
+
+    const result = await getOpenMeteoService().getFloodCells(
+      [38.625],
+      [-90.174995],
+      { daily: ['river_discharge'], start_date: '2024-05-01', end_date: '2024-05-01' },
+      createMockContext(),
+    );
+
+    expect(result).toEqual([single]);
+  });
+
+  it('preserves an enveloped HTTP 400 error without retrying so the tool can classify it', async () => {
+    const reason =
+      'Your API call requests too much data. Please reduce the number of variables, locations and/or weather models.';
+    respondWith(JSON.stringify({ error: true, reason }), 400);
+
+    const result = await getOpenMeteoService().getFloodCells(
+      [38.575, 38.625],
+      [-90.225, -90.175],
+      { daily: ['river_discharge'], start_date: '1997-01-01', end_date: '2026-12-01' },
+      createMockContext(),
+    );
+
+    expect(Array.isArray(result)).toBe(false);
+    expect(result).toEqual({ error: true, reason });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards ctx.signal cancellation without retrying and keeps URLs out of errors and logs', async () => {
+    const controller = new AbortController();
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      const sig = init?.signal;
+      return new Promise((_resolve, reject) => {
+        sig?.addEventListener('abort', () =>
+          reject(sig.reason ?? new DOMException('Aborted', 'AbortError')),
+        );
+        controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+      });
+    });
+
+    const ctx = createMockContext({ signal: controller.signal });
+    await expect(
+      getOpenMeteoService().getFloodCells(
+        [38.575, 38.625],
+        [-90.225, -90.175],
+        { daily: ['river_discharge'], forecast_days: 7 },
+        ctx,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Transient 503 retries and never leaks the request URL in errors or logs.
+    fetchMock.mockClear();
+    respondWith('{"error":true,"reason":"upstream busy"}', 503);
+    const logCtx = createMockContext();
+    const err = await getOpenMeteoService()
+      .getFloodCells(
+        [38.575, 38.625],
+        [-90.225, -90.175],
+        { daily: ['river_discharge'], forecast_days: 7 },
+        logCtx,
+      )
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(McpError);
+    expect(JSON.stringify(err)).not.toContain('flood-api.open-meteo.com');
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });
