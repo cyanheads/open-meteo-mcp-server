@@ -739,18 +739,20 @@ describe('applyInstantOffsets lookup bound (#109)', () => {
   };
 
   /** The same rendering, one fresh Intl lookup per instant — the oracle the bound is held against. */
-  const perRow = (timezone: string, fixed: number, wallClock: string): string => {
+  const perRow = (timezone: string, fixed: number): ((wallClock: string) => string) => {
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone: timezone,
       timeZoneName: 'longOffset',
     });
-    const instant = Date.parse(`${wallClock}:00Z`) - fixed * 1000;
-    const name = formatter.formatToParts(instant).find((p) => p.type === 'timeZoneName')!.value;
-    const match = /^GMT(?:([+-])(\d\d):(\d\d))?/.exec(name)!;
-    const [, sign, hh = '00', mm = '00'] = match;
-    const minutes = (sign === '-' ? -1 : 1) * (Number(hh) * 60 + Number(mm));
-    const local = new Date(instant + minutes * 60_000).toISOString().slice(0, 16);
-    return `${local}${minutes < 0 ? '-' : '+'}${hh}:${mm}`;
+    return (wallClock: string): string => {
+      const instant = Date.parse(`${wallClock}:00Z`) - fixed * 1000;
+      const name = formatter.formatToParts(instant).find((p) => p.type === 'timeZoneName')!.value;
+      const match = /^GMT(?:([+-])(\d\d):(\d\d))?/.exec(name)!;
+      const [, sign, hh = '00', mm = '00'] = match;
+      const minutes = (sign === '-' ? -1 : 1) * (Number(hh) * 60 + Number(mm));
+      const local = new Date(instant + minutes * 60_000).toISOString().slice(0, 16);
+      return `${local}${minutes < 0 ? '-' : '+'}${hh}:${mm}`;
+    };
   };
 
   /** A leap year of hourly rows and a daily aggregate, as upstream answers it at `fixed`. */
@@ -780,9 +782,7 @@ describe('applyInstantOffsets lookup bound (#109)', () => {
     // Per-row lookups would be 8,784 hourly rows plus two boundary reads per daily row.
     expect(calls * 20).toBeLessThan(8784 + 2 * 366);
 
-    const oracle = (envelope.hourly?.time ?? []).map((t) =>
-      perRow('America/Los_Angeles', -28800, t),
-    );
+    const oracle = (envelope.hourly?.time ?? []).map(perRow('America/Los_Angeles', -28800));
     expect(hourlyOf(result.data)).toEqual(oracle);
   });
 
@@ -794,7 +794,7 @@ describe('applyInstantOffsets lookup bound (#109)', () => {
   ])('matches a per-instant lookup on every row of a year in %s', (timezone, fixed, from) => {
     const envelope = year(timezone, fixed, from);
     const { result } = lookupsFor(envelope);
-    const oracle = (envelope.hourly?.time ?? []).map((t) => perRow(timezone, fixed, t));
+    const oracle = (envelope.hourly?.time ?? []).map(perRow(timezone, fixed));
     expect(hourlyOf(result.data)).toEqual(oracle);
   });
 
@@ -885,6 +885,63 @@ describe('applyInstantOffsets input handling (#109)', () => {
     expect(() =>
       applyInstantOffsets({ timezone: 'GMT', utc_offset_seconds: 0, ...blocks } as TimedEnvelope),
     ).toThrow(new Error(message));
+  });
+
+  it('renders minutely_15 timestamps at per-instant offsets, preserving repeated DST fall-back quarter-hours (#155)', () => {
+    // Live capture slice: issue-155/captures/m10-seattle-dst-fallback-m15.json (2026-11-01 PST/PDT)
+    const envelope: TimedEnvelope = {
+      timezone: 'America/Los_Angeles',
+      utc_offset_seconds: -28800,
+      minutely_15: {
+        time: [
+          '2026-11-01T00:00',
+          '2026-11-01T00:15',
+          '2026-11-01T00:30',
+          '2026-11-01T00:45',
+          '2026-11-01T01:00',
+          '2026-11-01T01:15',
+          '2026-11-01T01:30',
+          '2026-11-01T01:45',
+        ],
+        temperature_2m: [4.7, 5.1, 5.3, 5.3, 5.7, 6.0, 6.1, 6.0],
+      },
+    };
+    const before = structuredClone(envelope);
+
+    const { data, offsets } = applyInstantOffsets(envelope);
+
+    expect(envelope).toEqual(before);
+    expect(offsets).toEqual({
+      kind: 'per-instant',
+      timezone: 'America/Los_Angeles',
+      unalignedDailyDates: [],
+      utcOffsetSeconds: -28800,
+    });
+    expect(data.minutely_15?.time).toEqual([
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:15-07:00',
+      '2026-11-01T01:30-07:00',
+      '2026-11-01T01:45-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T01:15-08:00',
+      '2026-11-01T01:30-08:00',
+      '2026-11-01T01:45-08:00',
+    ]);
+    expect(new Set(data.minutely_15?.time).size).toBe(8);
+  });
+
+  it('throws naming minutely_15.time when a 15-minute timestamp is outside YYYY-MM-DDTHH:MM (#155)', () => {
+    expect(() =>
+      applyInstantOffsets({
+        timezone: 'GMT',
+        utc_offset_seconds: 0,
+        minutely_15: { time: ['2026-11-01T00:15:00'] },
+      } as TimedEnvelope),
+    ).toThrow(
+      new Error(
+        'Open-Meteo returned a value in minutely_15.time outside the YYYY-MM-DDTHH:MM shape its UTC offset is read from.',
+      ),
+    );
   });
 
   it.each([

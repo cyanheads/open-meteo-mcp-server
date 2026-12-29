@@ -26,6 +26,7 @@ import {
   describeUnservedColumns,
   findCoverageGaps,
   findCurrentGaps,
+  isEnsembleOnlyMeanModel,
   type ModelSelection,
   type NullValueBlocks,
   renderNotice,
@@ -3034,4 +3035,319 @@ describe('Previous Runs lead-column all-null notices (#130)', () => {
     },
     0,
   );
+});
+
+describe('forecast ensemble-mean redirect (#156)', () => {
+  const day = hourlyTimes(24, '2026-12-29T00:00');
+  const allNull = day.map(() => null);
+  const values = day.map((_, i) => 9.6 - i * 0.1);
+
+  const forecastSelection = (models: string[], variables = ['temperature_2m']): ModelSelection => ({
+    defaultModel: 'best_match',
+    ensembleMeanRedirect: true,
+    models,
+    variables,
+  });
+
+  it.each([
+    ['google_weathernext3_ensemble_mean', true],
+    ['ecmwf_ifs025_ensemble_mean', true],
+    ['ecmwf_aifs025_ensemble_mean', true],
+    ['ncep_gefs025_ensemble_mean', true],
+    ['dwd_icon_eps_ensemble_mean_seamless', true],
+    ['ncep_gefs05_ensemble_mean', true],
+    ['dwd_icon_eu_eps_ensemble_mean', true],
+    ['dwd_icon_d2_eps_ensemble_mean', true],
+    ['google_weathernext2_ensemble_mean', true],
+    ['ncep_hgefs025_ensemble_mean', false],
+    ['ncep_aigefs025_ensemble_mean', false],
+    ['ecmwf_ifs025', false],
+    ['ecmwf_ifs025_ensemble', false],
+    ['best_match', false],
+    ['_ensemble_mean', false],
+    ['_ensemble_mean_seamless', false],
+  ])('classifies %s as ensemble-only mean = %s', (model, expected) => {
+    expect(isEnsembleOnlyMeanModel(model)).toBe(expected);
+  });
+
+  it.each([
+    'google_weathernext3_ensemble_mean',
+    'ecmwf_ifs025_ensemble_mean',
+    'ecmwf_aifs025_ensemble_mean',
+    'ncep_gefs025_ensemble_mean',
+    'dwd_icon_eps_ensemble_mean_seamless',
+    'ncep_gefs05_ensemble_mean',
+    'dwd_icon_eu_eps_ensemble_mean',
+    'dwd_icon_d2_eps_ensemble_mean',
+    'google_weathernext2_ensemble_mean',
+  ])('redirects single-model all-null %s on forecast to openmeteo_get_ensemble', (model) => {
+    const notice = describeNullValues(
+      {
+        hourly: { time: day, temperature_2m: allNull },
+        hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection([model]),
+    );
+
+    expect(notice).toBe(
+      `No hourly data for temperature_2m anywhere in the requested window — all 24 values are null even though the units are real, because ${model} is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API. Request it from openmeteo_get_ensemble instead, or try a deterministic forecast model.`,
+    );
+  });
+
+  it('merges multiple ensemble-only mean models into one redirect sentence (forecast-5-mean-models.json)', () => {
+    const models = [
+      'google_weathernext3_ensemble_mean',
+      'ecmwf_ifs025_ensemble_mean',
+      'ecmwf_aifs025_ensemble_mean',
+      'ncep_gefs025_ensemble_mean',
+      'dwd_icon_eps_ensemble_mean_seamless',
+    ];
+    const hourly: ColumnarBlock = {
+      time: day,
+      ...Object.fromEntries(models.map((m) => [`temperature_2m_${m}`, allNull])),
+    };
+    const hourlyUnits = {
+      time: 'iso8601',
+      ...Object.fromEntries(models.map((m) => [`temperature_2m_${m}`, '°C'])),
+    };
+
+    const notice = describeNullValues(
+      { hourly, hourlyUnits, utcOffsetSeconds: 0 },
+      forecastSelection(models),
+    );
+
+    expect(notice).toContain('are ensemble mean models served by Open-Meteo’s Ensemble API');
+    expect(notice).toContain('Request them from openmeteo_get_ensemble instead');
+    expect(notice).not.toContain('this location');
+  });
+
+  it('keeps ensemble-only mean redirect separate from a non-mean all-null model in the same request', () => {
+    const models = ['ecmwf_ifs025', 'google_weathernext3_ensemble_mean'];
+    const notice = describeNullValues(
+      {
+        hourly: {
+          time: day,
+          grass_pollen_ecmwf_ifs025: allNull,
+          grass_pollen_google_weathernext3_ensemble_mean: allNull,
+        },
+        hourlyUnits: {
+          time: 'iso8601',
+          grass_pollen_ecmwf_ifs025: 'grains/m³',
+          grass_pollen_google_weathernext3_ensemble_mean: 'grains/m³',
+        },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(models, ['grass_pollen']),
+    );
+
+    expect(notice).toContain(
+      'No hourly data for grass_pollen_ecmwf_ifs025 anywhere in the requested window — all 24 values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ecmwf_ifs025 does not carry it. Try another model, or omit models to use the default.',
+    );
+    expect(notice).toContain(
+      'No hourly data for grass_pollen_google_weathernext3_ensemble_mean anywhere in the requested window — all 24 values are null even though the units are real, because google_weathernext3_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API. Request it from openmeteo_get_ensemble instead, or try a deterministic forecast model.',
+    );
+  });
+
+  it('redirects all-null mean models beside a serving deterministic model while keeping standard wording for non-mean models', () => {
+    // Live shape: issue-156/captures/forecast-mixed-det-mean.json + non-mean empty sibling
+    const models = ['ecmwf_ifs025', 'google_weathernext3_ensemble_mean', 'dwd_icon_seamless'];
+    const notice = describeNullValues(
+      {
+        hourly: {
+          time: day,
+          temperature_2m_ecmwf_ifs025: values,
+          temperature_2m_google_weathernext3_ensemble_mean: allNull,
+          temperature_2m_dwd_icon_seamless: allNull,
+        },
+        hourlyUnits: {
+          time: 'iso8601',
+          temperature_2m_ecmwf_ifs025: '°C',
+          temperature_2m_google_weathernext3_ensemble_mean: '°C',
+          temperature_2m_dwd_icon_seamless: '°C',
+        },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(models),
+    );
+
+    expect(notice).toContain(
+      'google_weathernext3_ensemble_mean returned no hourly data for temperature_2m_google_weathernext3_ensemble_mean — all 24 values are null, while ecmwf_ifs025 returned values for the same variable. google_weathernext3_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API: request it from openmeteo_get_ensemble or read it from ecmwf_ifs025.',
+    );
+    expect(notice).toContain(
+      'dwd_icon_seamless returned no hourly data for temperature_2m_dwd_icon_seamless — all 24 values are null, while ecmwf_ifs025 returned values for the same variable. Read it from ecmwf_ifs025.',
+    );
+  });
+
+  it('redirects current_variables-only nulls on an ensemble-only mean model to openmeteo_get_ensemble', () => {
+    // Live shape: issue-156/captures/forecast-weathernext3-single.json (current block)
+    const notice = describeNullValues(
+      {
+        current: { time: '2026-12-29T14:00', interval: 900, temperature_2m: null },
+        currentUnits: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(['google_weathernext3_ensemble_mean'], []),
+    );
+
+    expect(notice).toBe(
+      'No current value for temperature_2m — the value is null even though the unit is real, because google_weathernext3_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API. Request it from openmeteo_get_ensemble using hourly_variables or daily_variables instead (openmeteo_get_ensemble has no current_variables), or try a deterministic forecast model.',
+    );
+    expect(notice).not.toContain('no coverage at this location');
+  });
+
+  it('agrees in number for multiple null current variables on an ensemble-only mean model', () => {
+    const text = describeCurrentGaps(
+      ['temperature_2m', 'wind_speed_10m'],
+      forecastSelection(['dwd_icon_eps_ensemble_mean_seamless'], []),
+    );
+
+    expect(text).toContain('No current value for temperature_2m, wind_speed_10m');
+    expect(text).toContain('the values are null even though the units are real');
+    expect(text).toContain('openmeteo_get_ensemble using hourly_variables or daily_variables');
+  });
+
+  it.each(['ncep_hgefs025_ensemble_mean', 'ncep_aigefs025_ensemble_mean'])(
+    'never redirects forecast-served %s even when mocked all-null across single, mixed, and current paths',
+    (model) => {
+      const single = describeNullValues(
+        {
+          hourly: { time: day, temperature_2m: allNull },
+          hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+          utcOffsetSeconds: 0,
+        },
+        forecastSelection([model]),
+      );
+      expect(single).not.toContain('openmeteo_get_ensemble');
+      expect(single).toContain('Try another model, or omit models to use the default.');
+
+      const mixed = describeNullValues(
+        {
+          hourly: {
+            time: day,
+            temperature_2m_ecmwf_ifs025: values,
+            [`temperature_2m_${model}`]: allNull,
+          },
+          hourlyUnits: {
+            time: 'iso8601',
+            temperature_2m_ecmwf_ifs025: '°C',
+            [`temperature_2m_${model}`]: '°C',
+          },
+          utcOffsetSeconds: 0,
+        },
+        forecastSelection(['ecmwf_ifs025', model]),
+      );
+      expect(mixed).toBe(
+        `${model} returned no hourly data for temperature_2m_${model} — all 24 values are null, while ecmwf_ifs025 returned values for the same variable. Read it from ecmwf_ifs025.`,
+      );
+
+      const currentOnly = describeNullValues(
+        {
+          current: { time: '2026-12-29T14:00', interval: 900, temperature_2m: null },
+          currentUnits: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+          utcOffsetSeconds: 0,
+        },
+        forecastSelection([model], []),
+      );
+      expect(currentOnly).not.toContain('openmeteo_get_ensemble');
+      expect(currentOnly).toContain('no coverage at this location and time');
+    },
+  );
+
+  it('never emits the redirect when ensembleMeanRedirect is not set (e.g. openmeteo_get_ensemble)', () => {
+    const selection: ModelSelection = {
+      defaultModel: 'ecmwf_ifs025_ensemble',
+      models: ['google_weathernext3_ensemble_mean'],
+      variables: ['temperature_2m'],
+    };
+    const hourlyNotice = describeNullValues(
+      {
+        hourly: { time: day, temperature_2m: allNull },
+        hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+        utcOffsetSeconds: 0,
+      },
+      selection,
+    );
+    expect(hourlyNotice).not.toContain('openmeteo_get_ensemble');
+
+    const currentNotice = describeNullValues(
+      {
+        current: { time: '2026-12-29T14:00', interval: 900, temperature_2m: null },
+        currentUnits: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+        utcOffsetSeconds: 0,
+      },
+      selection,
+    );
+    expect(currentNotice).not.toContain('openmeteo_get_ensemble');
+  });
+
+  it('keeps standard partial-coverage wording if an ensemble-only mean model has partial nulls', () => {
+    const partial = day.map((_, i) => (i < 12 ? 9.5 : null));
+    const notice = describeNullValues(
+      {
+        hourly: { time: day, temperature_2m: partial },
+        hourlyUnits: { time: 'iso8601', temperature_2m: '°C' },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(['google_weathernext3_ensemble_mean']),
+    );
+
+    expect(notice).toContain('Partial hourly coverage for temperature_2m');
+    expect(notice).not.toContain('openmeteo_get_ensemble');
+  });
+
+  it('uses 15-minute prose across coverage gaps, discontinued models, and ensemble-mean redirects (#155 + #156)', () => {
+    const m15 = Array.from({ length: 16 }, (_, i) => {
+      const h = String(Math.floor(i / 4)).padStart(2, '0');
+      const m = String((i % 4) * 15).padStart(2, '0');
+      return `2026-12-29T${h}:${m}+00:00`;
+    });
+
+    // Partial 15-minute coverage
+    const partial = describeNullValues(
+      {
+        minutely_15: {
+          time: m15,
+          precipitation: m15.map((_, i) => (i < 8 ? 0.1 : null)),
+        },
+        minutely15Units: { time: 'iso8601', precipitation: 'mm' },
+        utcOffsetSeconds: 0,
+      },
+      {
+        defaultModel: 'best_match',
+        ensembleMeanRedirect: true,
+        models: undefined,
+        variables: ['precipitation'],
+      },
+    );
+    expect(partial).toBe(
+      `Partial 15-minute coverage for precipitation: data runs ${m15[0]} to ${m15[7]}, and 8 of 16 rows are null.`,
+    );
+
+    // All-null 15-minute on an ensemble-only mean model redirects to openmeteo_get_ensemble
+    const ensembleRedirect = describeNullValues(
+      {
+        minutely_15: { time: m15, precipitation: m15.map(() => null) },
+        minutely15Units: { time: 'iso8601', precipitation: 'mm' },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(['google_weathernext3_ensemble_mean'], ['precipitation']),
+    );
+    expect(ensembleRedirect).toBe(
+      'No 15-minute data for precipitation anywhere in the requested window — all 16 values are null even though the units are real, because google_weathernext3_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API. Request it from openmeteo_get_ensemble instead, or try a deterministic forecast model.',
+    );
+
+    // Discontinued model on 15-minute
+    const discontinued = describeNullValues(
+      {
+        minutely_15: { time: m15, precipitation: m15.map(() => null) },
+        minutely15Units: { time: 'iso8601', precipitation: 'mm' },
+        utcOffsetSeconds: 0,
+      },
+      forecastSelection(['kma_gdps'], ['precipitation']),
+    );
+    expect(discontinued).toBe(
+      'No 15-minute data for precipitation: Open-Meteo lists kma_gdps as discontinued on 2026-03-31, so it has no current or forecast data. Try another model, or omit models to use the default.',
+    );
+  });
 });

@@ -123,7 +123,11 @@ export function renderNotice(notice: string): string {
 }
 
 /** Which side of a response a gap was found on. */
-export type CoverageCadence = 'daily' | 'hourly';
+export type CoverageCadence = 'daily' | 'hourly' | 'minutely_15';
+
+/** Human-readable cadence word for notice prose. */
+const cadencePhrase = (cadence: CoverageCadence): string =>
+  cadence === 'minutely_15' ? '15-minute' : cadence;
 
 /**
  * Whose an `all-null` gap is, on a request that selected `models`.
@@ -173,6 +177,38 @@ export interface AllNullWording {
   readonly unselected: string;
 }
 
+/**
+ * Ensemble mean models that Open-Meteo's `/v1/forecast` endpoint serves live data for,
+ * so an all-null forecast response for them must never be redirected to
+ * `openmeteo_get_ensemble`. Verified live on 2026-12-29 (`FORECAST_MODELS` advertises
+ * both `ncep_aigefs025_ensemble_mean` and `ncep_hgefs025_ensemble_mean`).
+ */
+const FORECAST_SERVED_ENSEMBLE_MEANS: ReadonlySet<string> = new Set([
+  'ncep_hgefs025_ensemble_mean',
+  'ncep_aigefs025_ensemble_mean',
+]);
+
+const ENSEMBLE_MEAN_SUFFIXES = ['_ensemble_mean', '_ensemble_mean_seamless'] as const;
+
+/**
+ * True when `model` carries an Open-Meteo ensemble mean model suffix (`_ensemble_mean` or
+ * `_ensemble_mean_seamless`).
+ */
+export function isEnsembleMeanModel(model: string): boolean {
+  return ENSEMBLE_MEAN_SUFFIXES.some(
+    (suffix) => model.length > suffix.length && model.endsWith(suffix),
+  );
+}
+
+/**
+ * True when `model` names an ensemble mean model that `/v1/forecast` parses (returning
+ * all-null values under real units) but serves only on `/v1/ensemble`. Excludes the NCEP
+ * mean models that `/v1/forecast` serves live data for.
+ */
+export function isEnsembleOnlyMeanModel(model: string): boolean {
+  return !FORECAST_SERVED_ENSEMBLE_MEANS.has(model) && isEnsembleMeanModel(model);
+}
+
 /** A set of variables sharing one temporal coverage gap in one cadence. */
 export interface CoverageGap {
   /** Whose an `all-null` gap is, when the caller selected `models`. Absent otherwise. */
@@ -180,6 +216,8 @@ export interface CoverageGap {
   readonly cadence: CoverageCadence;
   /** What the gap owes to models Open-Meteo has discontinued. Absent when nothing. */
   readonly discontinued?: DiscontinuedNulls;
+  /** True when `selection.ensembleMeanRedirect` marked an `all-null` gap as an ensemble-only mean model. */
+  readonly ensembleMeanOnly?: true;
   /** First timestamp carrying data. Absent when the whole window is null. */
   readonly first?: string;
   readonly kind: 'all-null' | 'partial';
@@ -281,8 +319,18 @@ export function findCoverageGaps(
     if (nullRows === 0) continue;
     const owner = carried ? undefined : attribute?.(name);
     const source = selection ? columnSource(name, selection) : undefined;
+    const ensembleMeanOnly =
+      !carried &&
+      selection?.ensembleMeanRedirect === true &&
+      owner !== undefined &&
+      (owner.kind === 'model'
+        ? isEnsembleOnlyMeanModel(owner.model)
+        : owner.models.length > 0 && owner.models.every(isEnsembleOnlyMeanModel));
     const previousRunLead =
-      !carried && owner?.kind !== 'model' && hasPreviousDaySuffix(source ? source.variable : name);
+      !carried &&
+      !ensembleMeanOnly &&
+      owner?.kind !== 'model' &&
+      hasPreviousDaySuffix(source ? source.variable : name);
     const ended =
       discontinued &&
       discontinuedNulls(
@@ -300,7 +348,7 @@ export function findCoverageGaps(
     const key =
       owner?.kind === 'model'
         ? `${shape}|${owner.model}|${owner.servedBy.join(',')}|${owner.readFrom ? `read ${owner.readFrom.join(',')}` : ''}`
-        : `${shape}|${previousRunLead ? 'lead' : ''}|${endedPart}`;
+        : `${shape}|${ensembleMeanOnly ? 'ensemble-mean' : previousRunLead ? 'lead' : ''}|${endedPart}`;
 
     const wording = carried ? undefined : selection?.allNullWording;
     const entry: MergedGap = merged.get(key) ?? {
@@ -310,6 +358,7 @@ export function findCoverageGaps(
         ...carried,
         nullRows,
         totalRows: times.length,
+        ...(ensembleMeanOnly && { ensembleMeanOnly: true as const }),
         ...(previousRunLead && { previousRunLead: true as const }),
         ...(wording && { wording }),
       },
@@ -564,7 +613,7 @@ export function describeCoverageGaps(...gaps: readonly CoverageGap[][]): string 
   const sentences = major.map((gap) =>
     gap.kind === 'all-null'
       ? allNullSentence(gap)
-      : `Partial ${gap.cadence} coverage for ${nameList(gap.variables)}: data runs ${gap.first} to ${gap.last}, and ${gap.nullRows} of ${gap.totalRows} rows ${gap.nullRows === 1 ? 'is' : 'are'} null.`,
+      : `Partial ${cadencePhrase(gap.cadence)} coverage for ${nameList(gap.variables)}: data runs ${gap.first} to ${gap.last}, and ${gap.nullRows} of ${gap.totalRows} rows ${gap.nullRows === 1 ? 'is' : 'are'} null.`,
   );
   if (isolated.length > 0) sentences.push(isolatedSentence(isolated));
   return sentences.length > 0 ? sentences.join(' ') : undefined;
@@ -573,28 +622,40 @@ export function describeCoverageGaps(...gaps: readonly CoverageGap[][]): string 
 /** The sentence for an `all-null` gap, its cause chosen by {@link CoverageGap.attribution}. */
 function allNullSentence(gap: CoverageGap): string {
   const columns = nameList(gap.variables);
-  const { attribution, cadence, previousRunLead, totalRows, wording } = gap;
+  const { attribution, cadence, ensembleMeanOnly, previousRunLead, totalRows, wording } = gap;
+  const label = cadencePhrase(cadence);
   if (!attribution) {
     if (previousRunLead) {
-      return `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the model’s forecast horizon, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7) rather than the names being unserved.`;
+      return `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the model’s forecast horizon, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7) rather than the names being unserved.`;
     }
     return wording
-      ? `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so ${wording.unselected}`
-      : `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage rather than the names being unserved.`;
+      ? `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so ${wording.unselected}`
+      : `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage rather than the names being unserved.`;
   }
   const [them, variables] = gap.variables.length === 1 ? ['it', 'variable'] : ['them', 'variables'];
   switch (attribution.kind) {
     case 'model': {
       const { model, servedBy, readFrom = servedBy } = attribution;
       const from = readFrom.length === 1 ? readFrom[0] : `one of ${nameList(readFrom)}`;
+      if (ensembleMeanOnly) {
+        const fallback = readFrom.length > 0 ? ` or read ${them} from ${from}` : '';
+        return `${model} returned no ${label} data for ${columns} — all ${totalRows} values are null, while ${nameList(servedBy)} returned values for the same ${variables}. ${model} is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API: request it from openmeteo_get_ensemble${fallback}.`;
+      }
       const remedy = readFrom.length > 0 ? ` Read ${them} from ${from}.` : '';
-      return `${model} returned no ${cadence} data for ${columns} — all ${totalRows} values are null, while ${nameList(servedBy)} returned values for the same ${variables}.${remedy}`;
+      return `${model} returned no ${label} data for ${columns} — all ${totalRows} values are null, while ${nameList(servedBy)} returned values for the same ${variables}.${remedy}`;
     }
     case 'undetermined': {
       const { defaultRequested, everyModelRequested, models } = attribution;
+      if (ensembleMeanOnly) {
+        const [modelBe, modelPronoun] =
+          models.length === 1
+            ? ['is an ensemble mean model', 'it']
+            : ['are ensemble mean models', 'them'];
+        return `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, because ${nameList(models)} ${modelBe} served by Open-Meteo’s Ensemble API rather than the Forecast API. Request ${modelPronoun} from openmeteo_get_ensemble instead, or try a deterministic forecast model.`;
+      }
       const cause = previousRunLead
-        ? `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the forecast horizon of ${nameList(models)}, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7), or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`
-        : `No ${cadence} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`;
+        ? `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this lead time falls outside the forecast horizon of ${nameList(models)}, predates the Previous Runs archive (most models begin January 2024), or sits outside the supported 0–7 day lead range (_previous_day0 through _previous_day7), or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`
+        : `No ${label} data for ${columns} anywhere in the requested window — all ${totalRows} values are null even though the units are real, so this location or the requested window falls outside this dataset’s coverage, or ${nameList(models)} ${models.length === 1 ? 'does' : 'do'} not carry ${them}.`;
       const noSource = wording ? ` ${wording.noSource}` : '';
       return `${cause}${otherModelRemedy({ defaultRequested, everyModelRequested })}${noSource}`;
     }
@@ -624,12 +685,13 @@ export interface NullValueBlocks extends DatedBlocks {
   readonly currentUnits?: UnitsMap | undefined;
   readonly dailyUnits?: UnitsMap | undefined;
   readonly hourlyUnits?: UnitsMap | undefined;
+  readonly minutely15Units?: UnitsMap | undefined;
 }
 
 /**
  * Every sentence about values that are null under a real unit, for a tool that takes
- * `models`: the null `current` values, the coverage gaps of both cadences, and last the
- * models Open-Meteo has discontinued, or `undefined` when there is nothing to say.
+ * `models`: the null `current` values, the coverage gaps of each requested cadence, and
+ * last the models Open-Meteo has discontinued, or `undefined` when there is nothing to say.
  *
  * A discontinued model is named once however many blocks and columns it left empty. Where it
  * is the only cause, its sentence opens with those columns and offers another model, and no
@@ -657,6 +719,14 @@ export function describeNullValues(
       discontinued,
     ),
     ...findCoverageGaps(
+      'minutely_15',
+      blocks.minutely_15,
+      blocks.minutely15Units,
+      grouping,
+      selection,
+      discontinued,
+    ),
+    ...findCoverageGaps(
       'daily',
       blocks.daily,
       blocks.dailyUnits,
@@ -668,7 +738,7 @@ export function describeNullValues(
   const currentEnded =
     discontinued !== undefined && discontinued.ended.size === discontinued.requested.length;
   const sentences = [
-    currentEnded ? undefined : describeCurrentGaps(current),
+    currentEnded ? undefined : describeCurrentGaps(current, selection),
     describeCoverageGaps(gaps),
     discontinued &&
       describeDiscontinued(discontinued, currentEnded ? current : [], gaps, selection),
@@ -698,11 +768,11 @@ function describeDiscontinued(
   if (causes.size > 0) {
     const columns = [
       ...(current.length > 0 ? [`current value for ${nameList(current)}`] : []),
-      ...(['hourly', 'daily'] as const).flatMap((cadence) => {
+      ...(['hourly', 'minutely_15', 'daily'] as const).flatMap((cadence) => {
         const names = emptied
           .filter((gap) => gap.cadence === cadence)
           .flatMap((gap) => gap.variables);
-        return names.length > 0 ? [`${cadence} data for ${nameList(names)}`] : [];
+        return names.length > 0 ? [`${cadencePhrase(cadence)} data for ${nameList(names)}`] : [];
       }),
     ];
     const remedy = otherModelRemedy({
@@ -740,10 +810,26 @@ export function findCurrentGaps(
  * One sentence naming the {@link findCurrentGaps} variables, or `undefined` when there
  * are none, so it composes straight into {@link NoticeComposer.add}. The unit is real,
  * so the name is served — what is missing is coverage at this location and time (pollen
- * outside Europe, say), and the null is the answer rather than a zero.
+ * outside Europe, say), and the null is the answer rather than a zero. When `selection`
+ * opts into `ensembleMeanRedirect` and names ensemble-only mean model(s), points at
+ * `openmeteo_get_ensemble` via `hourly_variables` or `daily_variables` instead of blaming
+ * the location.
  */
-export function describeCurrentGaps(variables: readonly string[]): string | undefined {
+export function describeCurrentGaps(
+  variables: readonly string[],
+  selection?: ModelSelection,
+): string | undefined {
   if (variables.length === 0) return;
+  const requested = selection?.ensembleMeanRedirect ? [...new Set(selection.models)] : [];
+  if (requested.length > 0 && requested.every(isEnsembleOnlyMeanModel)) {
+    const [value, unit] =
+      variables.length === 1 ? ['value is', 'unit is'] : ['values are', 'units are'];
+    const [modelBe, modelPronoun] =
+      requested.length === 1
+        ? ['is an ensemble mean model', 'it']
+        : ['are ensemble mean models', 'them'];
+    return `No current value for ${nameList(variables)} — the ${value} null even though the ${unit} real, because ${nameList(requested)} ${modelBe} served by Open-Meteo’s Ensemble API rather than the Forecast API. Request ${modelPronoun} from openmeteo_get_ensemble using hourly_variables or daily_variables instead (openmeteo_get_ensemble has no current_variables), or try a deterministic forecast model.`;
+  }
   const regular = variables.filter((name) => !hasPreviousDaySuffix(name));
   const lead = variables.filter((name) => hasPreviousDaySuffix(name));
   const sentences: string[] = [];
@@ -873,6 +959,13 @@ export interface ModelSelection extends RequestedColumns {
    * model served offers omitting `models` only when this model was not among them.
    */
   readonly defaultModel?: string;
+  /**
+   * Set only by `openmeteo_get_forecast`: an all-null gap on an ensemble-only mean model
+   * ({@link isEnsembleOnlyMeanModel}) redirects the caller to `openmeteo_get_ensemble`
+   * instead of blaming the location or window. Never set by `openmeteo_get_ensemble` or
+   * other tools.
+   */
+  readonly ensembleMeanRedirect?: true;
   /**
    * Set where an all-null gap is worded without naming a model as its cause: flood, whose
    * columns already carry the name, and ensemble on a call for one model.

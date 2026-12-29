@@ -235,6 +235,43 @@ describe('findCadenceMismatches', () => {
     ]);
   });
 
+  it('checks minutely_15_variables against the hourly set and points a daily name at daily_variables (#155)', () => {
+    const mismatches = findCadenceMismatches(FORECAST_CADENCE, undefined, undefined, undefined, [
+      'temperature_2m',
+      'precipitation_sum',
+      'a_variable_open_meteo_added_later',
+    ]);
+
+    expect(mismatches).toEqual([
+      {
+        variable: 'precipitation_sum',
+        passedIn: 'minutely_15_variables',
+        belongsIn: 'daily_variables',
+        alternatives: ['precipitation'],
+      },
+    ]);
+    expect(describeCadenceMismatches(mismatches)).toBe(
+      'precipitation_sum is not valid in minutely_15_variables — Open-Meteo publishes it as a daily variable. Move it to daily_variables, or stay in minutely_15_variables with precipitation.',
+    );
+  });
+
+  it('reports minutely_15 offenders after current ones (#155)', () => {
+    expect(
+      findCadenceMismatches(
+        FORECAST_CADENCE,
+        ['precipitation_sum'],
+        ['cloud_cover'],
+        ['wind_speed_10m_max'],
+        ['sunrise'],
+      ).map((m) => [m.variable, m.passedIn]),
+    ).toEqual([
+      ['precipitation_sum', 'hourly_variables'],
+      ['cloud_cover', 'daily_variables'],
+      ['wind_speed_10m_max', 'current_variables'],
+      ['sunrise', 'minutely_15_variables'],
+    ]);
+  });
+
   it('returns nothing when both fields are omitted', () => {
     expect(findCadenceMismatches(FORECAST_CADENCE, undefined, undefined)).toEqual([]);
   });

@@ -53,6 +53,37 @@ describe('readColumn', () => {
       ['gefs025', 'ncep_gefs025'],
       { variable: 'temperature_2m', member: '02', model: 'gefs025' },
     ],
+    // Best Match carries endpoint-specific suffixes beside another model (#150).
+    [
+      'latent_heat_flux_archive_best_match',
+      ['best_match', 'ncep_gfs_seamless'],
+      { variable: 'latent_heat_flux', model: 'best_match' },
+    ],
+    [
+      'evapotranspiration_archive_best_match',
+      ['best_match', 'ncep_gfs_seamless'],
+      { variable: 'evapotranspiration', model: 'best_match' },
+    ],
+    [
+      'latent_heat_flux_archive_best_match',
+      ['best_match', 'best_match'],
+      { variable: 'latent_heat_flux', model: 'best_match' },
+    ],
+    [
+      'latent_heat_flux_previous_day1_archive_best_match',
+      ['best_match', 'ncep_gfs_seamless'],
+      { variable: 'latent_heat_flux_previous_day1', model: 'best_match' },
+    ],
+    [
+      'wave_height_marine_best_match',
+      ['best_match', 'ecmwf_wam025'],
+      { variable: 'wave_height', model: 'best_match' },
+    ],
+    [
+      'latent_heat_flux_best_match',
+      ['best_match', 'ncep_gfs_seamless'],
+      { variable: 'latent_heat_flux', model: 'best_match' },
+    ],
   ])('reads %s against %j', (column, models, expected) => {
     expect(readColumn(column, models)).toStrictEqual(expected);
   });
@@ -177,7 +208,7 @@ describe('describeModelColumns', () => {
     );
   });
 
-  it('names no member column when no requested variable has members', () => {
+  it('names no member column when no column carries individual members', () => {
     const daily = {
       time: ['d'],
       sunrise_ecmwf_ifs025_ensemble: ['2026-12-22T15:55'],
@@ -185,7 +216,44 @@ describe('describeModelColumns', () => {
     };
 
     expect(describeModelColumns(membersByModel(PAIR, daily), PAIR, daily)).toBe(
-      'This response carries 2 ensemble models, so every column ends in the name of its model. None of the requested variables varies by member, so there is no member_count.',
+      'This response carries 2 ensemble models, so every column ends in the name of its model. No column in this response carries individual members, so there is no member_count.',
+    );
+  });
+
+  it('uses memberless wording for multiple ensemble mean models (#156)', () => {
+    // Live shape: issue-156/captures/ensemble-5-mean-models.json
+    const models = ['google_weathernext3_ensemble_mean', 'ecmwf_ifs025_ensemble_mean'];
+    const hourly = {
+      time: ['2026-12-29T00:00'],
+      temperature_2m_google_weathernext3_ensemble_mean: [11.1],
+      temperature_2m_spread_google_weathernext3_ensemble_mean: [1.5],
+      temperature_2m_ecmwf_ifs025_ensemble_mean: [9.7],
+      temperature_2m_spread_ecmwf_ifs025_ensemble_mean: [0.8],
+    };
+
+    const members = membersByModel(models, hourly);
+    expect(countMembers(members)).toBeUndefined();
+    expect(describeModelColumns(members, models, hourly)).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model. No column in this response carries individual members, so there is no member_count.',
+    );
+  });
+
+  it('counts only the member model when mixing an ensemble mean model with a member model (#156)', () => {
+    // Live shape: issue-156/captures/ensemble-mixed-mean-member.json
+    const models = ['google_weathernext3_ensemble_mean', 'ecmwf_ifs025_ensemble'];
+    const hourly = {
+      time: ['2026-12-29T00:00'],
+      temperature_2m_google_weathernext3_ensemble_mean: [11.1],
+      temperature_2m_spread_google_weathernext3_ensemble_mean: [1.5],
+      temperature_2m_ecmwf_ifs025_ensemble: [10.4],
+      temperature_2m_member01_ecmwf_ifs025_ensemble: [9.1],
+      temperature_2m_member02_ecmwf_ifs025_ensemble: [9.7],
+    };
+
+    const members = membersByModel(models, hourly);
+    expect(countMembers(members)).toBe(2);
+    expect(describeModelColumns(members, models, hourly)).toBe(
+      'This response carries 2 ensemble models, so every column ends in the name of its model: temperature_2m_ecmwf_ifs025_ensemble is the control run of ecmwf_ifs025_ensemble and temperature_2m_member01_ecmwf_ifs025_ensemble its member 01. Members per model, control runs not counted: google_weathernext3_ensemble_mean 0, ecmwf_ifs025_ensemble 2; member_count is their sum.',
     );
   });
 

@@ -25,9 +25,14 @@
  * Provenance: each set is the model list published on the matching Open-Meteo
  * documentation page:
  *   forecast — https://open-meteo.com/en/docs (read 2026-12-22)
- *   ensemble — https://open-meteo.com/en/docs/ensemble-api (read 2026-12-22)
+ *   ensemble — https://open-meteo.com/en/docs/ensemble-api (read 2026-12-22; mean models
+ *              https://open-meteo.com/en/docs/ensemble-mean-api &
+ *              https://open-meteo.com/en/docs/google-weathernext3-api probed 2026-12-29)
  *   climate  — https://open-meteo.com/en/docs/climate-api (read 2026-07-30)
- *   archive  — https://open-meteo.com/en/docs/historical-weather-api (read 2026-09-09)
+ *   archive  — https://open-meteo.com/en/docs/historical-weather-api (read 2026-09-09;
+ *              archived forecast models https://open-meteo.com/en/docs/historical-forecast-api
+ *              and satellite radiation https://open-meteo.com/en/docs/satellite-radiation-api
+ *              probed 2026-12-29)
  *   flood    — https://open-meteo.com/en/docs/flood-api (read 2026-10-24; spans measured live)
  *   marine   — https://open-meteo.com/en/docs/marine-weather-api (read 2026-11-18; horizons
  *              measured live)
@@ -170,11 +175,115 @@ export const ARCHIVE_MODELS: readonly CatalogModel[] = [
 /** The advertised archive list — `name (coverage, cadence)`, comma-joined. */
 export const ARCHIVE_MODEL_LIST = ARCHIVE_MODELS.map((m) => `${m.name} (${m.note})`).join(', ');
 
-/** The advertised archive names alone, for a recovery hint with no room for notes. */
-export const ARCHIVE_MODEL_NAMES = ARCHIVE_MODELS.map((m) => m.name).join(', ');
+/**
+ * Archived deterministic forecast models served by Open-Meteo's archive endpoint (8),
+ * listed apart from {@link ARCHIVE_MODELS} because reanalysis (`best_match`, ERA5, IFS)
+ * lacks forecast-only variables such as `cape`, `visibility`, and `uv_index`. Start months
+ * and regional availability were verified live on 2026-12-29 via single-day probes.
+ */
+export const ARCHIVED_FORECAST_MODELS: readonly CatalogModel[] = [
+  {
+    name: 'ncep_gfs_seamless',
+    note: 'global from Mar 2021, US from Jan 2018; cape, visibility, uv_index from Mar 2021',
+  },
+  { name: 'ncep_hrrr_conus', note: 'US only from Jan 2018; cape, visibility' },
+  {
+    name: 'ukmo_seamless',
+    note: 'global from Mar 2022; cape, visibility; uv_index UK/Europe only',
+  },
+  {
+    name: 'dwd_icon_seamless',
+    note: 'global from Nov 2022; cape; visibility Central Europe only from Jul 2024',
+  },
+  {
+    name: 'dwd_icon_d2',
+    note: 'Central Europe only from Nov 2022; cape; visibility from Jul 2024',
+  },
+  { name: 'meteofrance_seamless', note: 'global from Nov 2022; cape' },
+  { name: 'cmc_gem_seamless', note: 'global from Nov 2022; cape' },
+  { name: 'ecmwf_ifs025', note: 'global from Feb 2024; cape from Mar 2024' },
+];
+
+/** The advertised archived-forecast list — `name (scope, start, variables)`, comma-joined. */
+export const ARCHIVED_FORECAST_MODEL_LIST = ARCHIVED_FORECAST_MODELS.map(
+  (m) => `${m.name} (${m.note})`,
+).join(', ');
+
+/** The advertised archived-forecast names alone. */
+export const ARCHIVED_FORECAST_MODEL_NAMES = ARCHIVED_FORECAST_MODELS.map((m) => m.name).join(', ');
 
 /**
- * Documented deterministic forecast models that are still updated (54), in the order the
+ * Satellite-measured solar radiation models routed through Open-Meteo's Satellite
+ * Radiation API (3 advertised), listed apart from {@link ARCHIVE_MODELS} because they
+ * serve radiation variables only (non-radiation variables return unit `"undefined"`).
+ * Three additional models (`jma_jaxa_himawari`, `jma_jaxa_mtg_fci`,
+ * `satellite_radiation_seamless`) route the same way but stay unlisted because their
+ * series ended or carry long gaps. Coverage verified live on 2026-12-29.
+ */
+export const SATELLITE_RADIATION_MODELS: readonly CatalogModel[] = [
+  {
+    name: 'eumetsat_sarah3',
+    note: 'Europe, Africa, South America, 1983 to about 2 days ago, radiation only',
+  },
+  {
+    name: 'eumetsat_lsa_saf_msg',
+    note: 'Europe, Africa, South America land only, 2025 to today, radiation only',
+  },
+  {
+    name: 'noaa_goes19',
+    note: 'North and South America, from 2025-04-08 to today, radiation only',
+  },
+];
+
+/** The advertised satellite-radiation list — `name (region, span)`, comma-joined. */
+export const SATELLITE_RADIATION_MODEL_LIST = SATELLITE_RADIATION_MODELS.map(
+  (m) => `${m.name} (${m.note})`,
+).join(', ');
+
+/** The advertised satellite-radiation names alone. */
+export const SATELLITE_RADIATION_MODEL_NAMES = SATELLITE_RADIATION_MODELS.map((m) => m.name).join(
+  ', ',
+);
+
+/** Every advertised historical model name (reanalysis, archived forecast, and satellite). */
+export const HISTORICAL_MODEL_NAMES = [
+  ...ARCHIVE_MODELS,
+  ...ARCHIVED_FORECAST_MODELS,
+  ...SATELLITE_RADIATION_MODELS,
+]
+  .map((m) => m.name)
+  .join(', ');
+
+/**
+ * Ensemble mean models served by Open-Meteo's Ensemble API (5), returning one column per
+ * variable with no individual member columns. Kept out of {@link ENSEMBLE_MODELS} so the
+ * lighter-member narrowing hint never ranks memberless models. Horizons and suffixes
+ * verified live on 2026-12-29.
+ */
+export const ENSEMBLE_MEAN_MODELS: readonly CatalogModel[] = [
+  {
+    name: 'google_weathernext3_ensemble_mean',
+    note: 'global, mean + _spread (no precipitation_spread) + _p10/_p25/_p50/_p75/_p90, about 15 days',
+  },
+  { name: 'ecmwf_ifs025_ensemble_mean', note: 'global 0.25°, mean + _spread, about 15 days' },
+  { name: 'ecmwf_aifs025_ensemble_mean', note: 'global 0.25°, mean + _spread, about 15 days' },
+  { name: 'ncep_gefs025_ensemble_mean', note: 'global 0.25°, mean + _spread, about 10 days' },
+  {
+    name: 'dwd_icon_eps_ensemble_mean_seamless',
+    note: 'global/Europe blend, mean + _spread, about 7.5 days',
+  },
+];
+
+/** The advertised ensemble-mean list — `name (coverage, suffixes, horizon)`, comma-joined. */
+export const ENSEMBLE_MEAN_MODEL_LIST = ENSEMBLE_MEAN_MODELS.map(
+  (m) => `${m.name} (${m.note})`,
+).join(', ');
+
+/** The advertised ensemble-mean names alone, for recovery hints. */
+export const ENSEMBLE_MEAN_MODEL_NAMES = ENSEMBLE_MEAN_MODELS.map((m) => m.name).join(', ');
+
+/**
+ * Documented deterministic forecast models that are still updated (55), in the order the
  * forecast documentation page groups them by provider. `best_match` is the value an omitted
  * `models` selects.
  *
@@ -200,6 +309,7 @@ export const FORECAST_MODELS: readonly string[] = [
   'ncep_rrfs_conus',
   'ncep_rrfs_north_america',
   'ncep_aigfs025',
+  'ncep_aigefs025_ensemble_mean',
   'ncep_hgefs025_ensemble_mean',
   'jma_seamless',
   'jma_msm',

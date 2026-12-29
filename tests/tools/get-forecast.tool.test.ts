@@ -4,7 +4,12 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  serviceUnavailable,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoGetForecastTool } from '@/mcp-server/tools/definitions/get-forecast.tool.js';
@@ -196,7 +201,7 @@ describe('openmeteoGetForecastTool', () => {
       data: {
         reason: 'no_variables_requested',
         recovery: {
-          hint: 'Provide at least one of current_variables (conditions right now), hourly_variables, or daily_variables.',
+          hint: 'Provide at least one of current_variables (conditions right now), hourly_variables, minutely_15_variables, or daily_variables.',
         },
       },
     });
@@ -1860,7 +1865,9 @@ describe('openmeteoGetForecastTool current conditions (#42)', () => {
       (e) => e.reason === 'no_variables_requested',
     );
     expect(contract?.when).toContain('current_variables');
+    expect(contract?.when).toContain('minutely_15_variables');
     expect(contract?.recovery).toContain('current_variables');
+    expect(contract?.recovery).toContain('minutely_15_variables');
   });
 
   it('treats an empty current_variables array as no request', async () => {
@@ -3603,6 +3610,250 @@ describe('openmeteoGetForecastTool evapotranspiration masking (#143)', () => {
       'evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux (best_match’s included) with the wrong sign, with how many and what to read instead',
     );
   });
+
+  // --- #151: NCEP current condensation & condensation-only columns -----------
+
+  it('nulls current NCEP condensation when hourly in the same call proves reversed sign (#151)', async () => {
+    // Live capture: issue-151/captures/p1-yellowstone-gfs.json (44.5, -110.6, 2026-12-29T14:00Z).
+    mockGetForecast.mockResolvedValue({
+      latitude: 44.50871,
+      longitude: -110.60442,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 2560,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-29T14:00',
+        interval: 900,
+        evapotranspiration: 0.02,
+        latent_heat_flux: -13.9,
+      },
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time: hourlyTimes(24, '2026-12-29T00:00Z'),
+        evapotranspiration: [
+          0, 0, 0, 0, 0.01, 0.01, 0.01, 0.01, 0, 0.01, 0.01, 0.01, 0, 0.01, 0.02, 0, 0, 0, 0, 0, 0,
+          0, 0, 0,
+        ],
+        latent_heat_flux: [
+          0, 0, 0, 0, -6.9, -6.9, -6.9, -6.9, 0, -6.9, -6.9, -6.9, 0, -6.9, -13.9, 0, 6.9, 20.8,
+          48.6, 76.4, 83.3, 69.4, 48.6, 20.8,
+        ],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 44.5,
+      longitude: -110.6,
+      models: ['ncep_gfs_seamless'],
+      current_variables: ['evapotranspiration'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      current: Record<string, unknown>;
+      hourly: Record<string, unknown>[];
+      notice: string;
+    };
+    expect(structured.current).toEqual({
+      time: '2026-12-29T14:00+00:00',
+      interval: 900,
+      evapotranspiration: null,
+    });
+    expect(structured.hourly[14]).toEqual({
+      time: '2026-12-29T14:00+00:00',
+      evapotranspiration: null,
+    });
+    expect(structured.notice).toBe(
+      '17 of 24 hourly evapotranspiration values and the current one are withheld as null: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (about 7 days ahead), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(structured.notice).not.toMatch(/No current value|coverage/);
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    const text = firstText(result.content);
+    expect(text).toContain(
+      '**2026-12-29T14:00+00:00** (interval: 900s) — evapotranspiration: null',
+    );
+    expect(text).not.toContain('latent_heat_flux');
+  });
+
+  it('keeps standalone current NCEP condensation non-null with a notice and zero extra requests (#151)', async () => {
+    mockGetForecast.mockResolvedValue({
+      latitude: 44.50871,
+      longitude: -110.60442,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 2560,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-29T14:00',
+        interval: 900,
+        evapotranspiration: 0.02,
+        latent_heat_flux: -13.9,
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 44.5,
+      longitude: -110.6,
+      models: ['ncep_gfs_seamless'],
+      current_variables: ['evapotranspiration'],
+      timezone: 'GMT',
+    });
+
+    expect(sentLists()).toEqual({
+      current: ['evapotranspiration', 'latent_heat_flux'],
+      hourly: undefined,
+    });
+    const structured = result.structuredContent as unknown as {
+      current: Record<string, unknown>;
+      notice: string;
+    };
+    expect(structured.current).toEqual({
+      time: '2026-12-29T14:00+00:00',
+      interval: 900,
+      evapotranspiration: 0.02,
+    });
+    expect(structured.notice).toBe(
+      'The current evapotranspiration value is left in place but can be condensation rather than evaporation: Open-Meteo computes it from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (about 7 days ahead), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    expect(firstText(result.content)).toContain(
+      '**2026-12-29T14:00+00:00** (interval: 900s) — evapotranspiration: 0.02',
+    );
+  });
+
+  it('nulls plain current NCEP condensation using repeated-model suffixed hourly flux (#151)', async () => {
+    mockGetForecast.mockResolvedValue({
+      latitude: 44.50871,
+      longitude: -110.60442,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 2560,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-29T14:00',
+        interval: 900,
+        evapotranspiration: 0.02,
+        latent_heat_flux: -13.9,
+      },
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time: hourlyTimes(3, '2026-12-29T14:00Z'),
+        evapotranspiration_ncep_gfs_seamless: [0.02, 0, 0],
+        latent_heat_flux_ncep_gfs_seamless: [-13.9, 0, 48.6],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 44.5,
+      longitude: -110.6,
+      models: ['ncep_gfs_seamless', 'ncep_gfs_seamless'],
+      current_variables: ['evapotranspiration'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      current: Record<string, unknown>;
+      notice: string;
+    };
+    expect(structured.current).toEqual({
+      time: '2026-12-29T14:00+00:00',
+      interval: 900,
+      evapotranspiration: null,
+    });
+    expect(structured.notice).toMatch(
+      /^2 of 3 hourly evapotranspiration values and the current one are withheld as null: /,
+    );
+    expect(structured.notice).not.toMatch(/No current value|coverage/);
+  });
+
+  it('leaves ICON and right-sign best_match untouched with no notice (#151)', async () => {
+    // Live capture: issue-151/captures/p4-yellowstone-icon.json (dwd_icon_seamless).
+    const iconEnvelope = {
+      latitude: 44.53153,
+      longitude: -110.62148,
+      generationtime_ms: 0.12,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 2560,
+      current_units: {
+        time: 'iso8601',
+        interval: 'seconds',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      current: {
+        time: '2026-12-29T17:00',
+        interval: 900,
+        evapotranspiration: 0.01,
+        latent_heat_flux: -6.9,
+      },
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time: hourlyTimes(4, '2026-12-29T17:00Z'),
+        evapotranspiration: [0.01, 0.03, 0.08, 0.05],
+        latent_heat_flux: [-6.9, -20.8, -55.6, -34.7],
+      },
+    };
+    mockGetForecast.mockResolvedValue(iconEnvelope);
+    const iconResult = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 44.5,
+      longitude: -110.6,
+      models: ['dwd_icon_seamless'],
+      current_variables: ['evapotranspiration'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+    expect(iconResult.structuredContent).not.toHaveProperty('notice');
+    expect((iconResult.structuredContent as { current: unknown }).current).toEqual({
+      time: '2026-12-29T17:00+00:00',
+      interval: 900,
+      evapotranspiration: 0.01,
+    });
+
+    // best_match with count === 0 (pure ICON rows) must stay completely quiet too.
+    mockGetForecast.mockResolvedValue(iconEnvelope);
+    const blendResult = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 48.1,
+      longitude: 11.6,
+      current_variables: ['evapotranspiration'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+    expect(blendResult.structuredContent).not.toHaveProperty('notice');
+  });
 });
 
 describe('openmeteoGetForecastTool Previous Runs API (#130)', () => {
@@ -3858,5 +4109,1082 @@ describe('openmeteoGetForecastTool Previous Runs API (#130)', () => {
     expect(dateErr?.recovery).toContain('Previous Runs');
     expect(dateErr?.recovery).toContain('January 2024');
     expect(dateErr?.recovery).toContain('_previous_day0');
+  });
+});
+
+describe('openmeteoGetForecastTool ensemble mean redirect (#156)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const SEATTLE = { latitude: 47.61, longitude: -122.33, timezone: 'GMT' };
+
+  it('redirects a single all-null ensemble-only mean model (hourly & daily) to openmeteo_get_ensemble on both surfaces', async () => {
+    // Live capture slice: issue-156/captures/forecast-weathernext3-single.json
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.06,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time: ['2026-12-29T00:00', '2026-12-29T01:00'], temperature_2m: [null, null] },
+      daily_units: { time: 'iso8601', temperature_2m_max: '°C' },
+      daily: { time: ['2026-12-29'], temperature_2m_max: [null] },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      daily_variables: ['temperature_2m_max'],
+      models: ['google_weathernext3_ensemble_mean'],
+      forecast_days: 1,
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('google_weathernext3_ensemble_mean is an ensemble mean model');
+    expect(notice).toContain('openmeteo_get_ensemble');
+    expect(notice).not.toContain('this location');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('redirects _ensemble_mean_seamless models on forecast to openmeteo_get_ensemble', async () => {
+    mockGetForecast.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time: ['2026-12-29T00:00', '2026-12-29T01:00'], temperature_2m: [null, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      models: ['dwd_icon_eps_ensemble_mean_seamless'],
+      forecast_days: 1,
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('dwd_icon_eps_ensemble_mean_seamless is an ensemble mean model');
+    expect(notice).toContain('openmeteo_get_ensemble');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('redirects current_variables-only calls for an ensemble-only mean model to openmeteo_get_ensemble', async () => {
+    // Live capture slice: issue-156/captures/forecast-weathernext3-single.json (current only)
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.06,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+      current: { time: '2026-12-29T14:00', interval: 900, temperature_2m: null },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      current_variables: ['temperature_2m'],
+      models: ['google_weathernext3_ensemble_mean'],
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('google_weathernext3_ensemble_mean is an ensemble mean model');
+    expect(notice).toContain('openmeteo_get_ensemble using hourly_variables or daily_variables');
+    expect(notice).not.toContain('no coverage at this location');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('redirects ensemble-only mean models mixed beside a serving deterministic model (forecast-mixed-det-mean.json)', async () => {
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 0.12,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_ecmwf_ifs025: '°C',
+        temperature_2m_google_weathernext3_ensemble_mean: '°C',
+        temperature_2m_ecmwf_ifs025_ensemble_mean: '°C',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00', '2026-12-29T01:00'],
+        temperature_2m_ecmwf_ifs025: [9.6, 8.8],
+        temperature_2m_google_weathernext3_ensemble_mean: [null, null],
+        temperature_2m_ecmwf_ifs025_ensemble_mean: [null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      models: ['ecmwf_ifs025', 'google_weathernext3_ensemble_mean', 'ecmwf_ifs025_ensemble_mean'],
+      forecast_days: 1,
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain(
+      'google_weathernext3_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API: request it from openmeteo_get_ensemble or read it from ecmwf_ifs025.',
+    );
+    expect(notice).toContain(
+      'ecmwf_ifs025_ensemble_mean is an ensemble mean model served by Open-Meteo’s Ensemble API rather than the Forecast API: request it from openmeteo_get_ensemble or read it from ecmwf_ifs025.',
+    );
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('serves live-shape ncep_hgefs025_ensemble_mean and ncep_aigefs025_ensemble_mean with no redirect and never redirects them even when all-null', async () => {
+    // Live capture slice: issue-156/captures/forecast-ncep-hgefs-aigefs.json
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 83.5,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_ncep_hgefs025_ensemble_mean: '°C',
+        temperature_2m_ncep_aigefs025_ensemble_mean: '°C',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00', '2026-12-29T01:00'],
+        temperature_2m_ncep_hgefs025_ensemble_mean: [8.0, 7.8],
+        temperature_2m_ncep_aigefs025_ensemble_mean: [6.9, 6.8],
+      },
+    });
+
+    const live = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly_variables: ['temperature_2m'],
+      models: ['ncep_hgefs025_ensemble_mean', 'ncep_aigefs025_ensemble_mean'],
+      forecast_days: 1,
+    });
+    expect(live.isError).toBeFalsy();
+    expect((live.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    // Even when mocked all-null, neither model triggers the openmeteo_get_ensemble redirect.
+    for (const model of ['ncep_hgefs025_ensemble_mean', 'ncep_aigefs025_ensemble_mean']) {
+      mockGetForecast.mockResolvedValue({
+        latitude: 47.5,
+        longitude: -122.25,
+        generationtime_ms: 0.1,
+        utc_offset_seconds: 0,
+        timezone: 'GMT',
+        timezone_abbreviation: 'GMT',
+        elevation: 72.0,
+        hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+        hourly: { time: ['2026-12-29T00:00'], temperature_2m: [null] },
+      });
+      const nullRes = await runToolContract(openmeteoGetForecastTool, {
+        ...SEATTLE,
+        hourly_variables: ['temperature_2m'],
+        models: [model],
+        forecast_days: 1,
+      });
+      const notice = String((nullRes.structuredContent as { notice?: string }).notice);
+      expect(notice).not.toContain('openmeteo_get_ensemble');
+      expect(notice).toContain('Try another model, or omit models to use the default.');
+    }
+  });
+
+  it('documents the ensemble-mean redirect in enrichment.notice description', () => {
+    expect(openmeteoGetForecastTool.enrichment?.notice.description).toContain(
+      'openmeteo_get_ensemble',
+    );
+  });
+});
+
+describe('openmeteoGetForecastTool minutely_15_variables (#155)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const NOLA = { latitude: 29.95, longitude: -90.07 };
+  const SEATTLE = { latitude: 47.61, longitude: -122.33 };
+
+  /** `count` consecutive 15-minute timestamps from `from`. */
+  const quarterHours = (count: number, from = '2026-12-27T00:00'): string[] => {
+    const start = Date.parse(`${from}:00Z`);
+    return Array.from({ length: count }, (_, i) =>
+      new Date(start + i * 900_000).toISOString().slice(0, 16),
+    );
+  };
+
+  /** Live capture: issue-155/captures/m1b-nola-daily-alone.json (unmutated 0.4 mm). */
+  const NOLA_DAILY_ALONE = {
+    latitude: 29.95653,
+    longitude: -90.07374,
+    generationtime_ms: 0.16,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 21.0,
+    daily_units: { time: 'iso8601', precipitation_sum: 'mm', temperature_2m_max: '°C' },
+    daily: { time: ['2026-12-27'], precipitation_sum: [0.4], temperature_2m_max: [15.8] },
+  };
+
+  /** Live capture: issue-155/captures/m1c-nola-minutely15-alone.json (96 rows, sum 19.1 mm). */
+  const NOLA_M15_ALONE = {
+    latitude: 29.95653,
+    longitude: -90.07374,
+    generationtime_ms: 0.04,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 21.0,
+    minutely_15_units: { time: 'iso8601', precipitation: 'mm', temperature_2m: '°C' },
+    minutely_15: {
+      time: quarterHours(96, '2026-12-27T00:00'),
+      precipitation: Array.from({ length: 96 }, (_, i) =>
+        i === 37 ? 0.7 : i === 38 ? 18.3 : i === 39 ? 0.1 : 0.0,
+      ),
+      temperature_2m: Array.from({ length: 96 }, (_, i) => 12.0 + (i % 5) * 0.2),
+    },
+  };
+
+  it('characterization: preserves v0.8.0 single-call behavior and omits minutely_15 keys when minutely_15_variables is omitted', async () => {
+    mockGetForecast.mockResolvedValue(MOCK_RESPONSE);
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      hourly: ' temperature_2m , precipitation ',
+      days: 2,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetForecast).toHaveBeenCalledTimes(1);
+    const params = mockGetForecast.mock.calls[0]?.[2] as Record<string, unknown>;
+    expect(params).not.toHaveProperty('minutely_15');
+    expect(params.hourly).toEqual(['temperature_2m', 'precipitation']);
+    expect(params.forecast_days).toBe(2);
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured).not.toHaveProperty('minutely_15');
+    expect(structured).not.toHaveProperty('minutely_15_units');
+    expect(structured).not.toHaveProperty('notice');
+    expect(firstText(result.content)).not.toContain('15-minute');
+  });
+
+  it('fetches minutely_15_variables alone (and via minutely_15 alias) in 1 request with native-coverage notice and format parity', async () => {
+    mockGetForecast.mockResolvedValue(NOLA_M15_ALONE);
+
+    const canonical = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation', 'temperature_2m'],
+      start_date: '2026-12-27',
+      end_date: '2026-12-27',
+      timezone: 'GMT',
+    });
+    const aliased = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15: 'precipitation,temperature_2m',
+      start_date: '2026-12-27',
+      end_date: '2026-12-27',
+      timezone: 'GMT',
+    } as never);
+
+    expect(canonical.isError).toBeFalsy();
+    expect(aliased).toEqual(canonical);
+    expect(mockGetForecast).toHaveBeenCalledTimes(2);
+    expect(mockGetForecast.mock.calls[0]?.[2]).toMatchObject({
+      minutely_15: ['precipitation', 'temperature_2m'],
+      start_date: '2026-12-27',
+      end_date: '2026-12-27',
+    });
+
+    const structured = canonical.structuredContent as {
+      hourly?: unknown;
+      minutely_15?: Record<string, unknown>[];
+      minutely_15_units?: Record<string, string>;
+      notice?: string;
+      record_count: number;
+      truncated: boolean;
+    };
+    expect(structured.hourly).toBeUndefined();
+    expect(structured.record_count).toBe(96);
+    expect(structured.truncated).toBe(false);
+    expect(structured.minutely_15).toHaveLength(96);
+    expect(structured.minutely_15?.[38]).toMatchObject({
+      time: '2026-12-27T09:30+00:00',
+      precipitation: 18.3,
+    });
+    expect(structured.minutely_15_units).toEqual(NOLA_M15_ALONE.minutely_15_units);
+    expect(structured.notice).toContain('North America, Central Europe, and France');
+    expect(structured.notice).toContain('about 2 days ahead');
+    expect(renderedText(trailerOf(canonical))).toBe(structured.notice);
+
+    const text = firstText(canonical.content);
+    expect(text).toContain(
+      '**15-minute units:** time: iso8601 | precipitation: mm | temperature_2m: °C',
+    );
+    expect(text).toContain('### 15-minute (96 records)');
+    expect(text).toContain('**2026-12-27T09:30+00:00** — precipitation: 18.3');
+  });
+
+  it('sends 1 request for minutely_15_variables + current_variables without daily_variables', async () => {
+    // Live shape: issue-155/captures/m2b-nola-minutely15-current.json
+    mockGetForecast.mockResolvedValue({
+      ...NOLA_M15_ALONE,
+      current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+      current: { time: '2026-12-29T14:00', interval: 900, temperature_2m: 4.7 },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation', 'temperature_2m'],
+      current_variables: ['temperature_2m'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetForecast).toHaveBeenCalledTimes(1);
+    expect(mockGetForecast.mock.calls[0]?.[2]).toMatchObject({
+      minutely_15: ['precipitation', 'temperature_2m'],
+      current: ['temperature_2m'],
+    });
+    const structured = result.structuredContent as {
+      current?: Record<string, unknown>;
+      minutely_15?: Record<string, unknown>[];
+    };
+    expect(structured.current).toEqual({
+      time: '2026-12-29T14:00+00:00',
+      interval: 900,
+      temperature_2m: 4.7,
+    });
+    expect(structured.minutely_15).toHaveLength(96);
+  });
+
+  it('sends 2 concurrent requests for minutely_15_variables + daily_variables (+ optional current), keeping daily unmutated', async () => {
+    // Live proof: New Orleans 2026-12-27 daily alone has 0.4 mm vs 19.1 mm when combined upstream.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mockGetForecast.mockImplementation(async (_lat, _lon, params: Record<string, unknown>) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      if (params.minutely_15) return NOLA_M15_ALONE;
+      return {
+        ...NOLA_DAILY_ALONE,
+        current_units: { time: 'iso8601', interval: 'seconds', temperature_2m: '°C' },
+        current: { time: '2026-12-27T14:00', interval: 900, temperature_2m: 14.4 },
+      };
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation', 'temperature_2m'],
+      daily_variables: ['precipitation_sum', 'temperature_2m_max'],
+      current_variables: ['temperature_2m'],
+      start_date: '2026-12-27',
+      end_date: '2026-12-27',
+      timezone: 'GMT',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetForecast).toHaveBeenCalledTimes(2);
+    expect(maxInFlight).toBe(2);
+
+    const callA = mockGetForecast.mock.calls[0]?.[2] as Record<string, unknown>;
+    const callB = mockGetForecast.mock.calls[1]?.[2] as Record<string, unknown>;
+    expect(callA.minutely_15).toEqual(['precipitation', 'temperature_2m']);
+    expect(callA.daily).toBeUndefined();
+    expect(callA.current).toBeUndefined();
+    expect(callB.daily).toEqual(['precipitation_sum', 'temperature_2m_max']);
+    expect(callB.current).toEqual(['temperature_2m']);
+    expect(callB.minutely_15).toBeUndefined();
+
+    const structured = result.structuredContent as {
+      current?: Record<string, unknown>;
+      daily?: Record<string, unknown>[];
+      minutely_15?: Record<string, unknown>[];
+      record_count: number;
+    };
+    expect(structured.record_count).toBe(97);
+    expect(structured.daily?.[0]?.precipitation_sum).toBe(0.4);
+    const m15Sum = (structured.minutely_15 ?? []).reduce(
+      (sum, row) => sum + Number(row.precipitation ?? 0),
+      0,
+    );
+    expect(m15Sum).toBeCloseTo(19.1, 5);
+    expect(structured.current?.temperature_2m).toBe(14.4);
+
+    const text = firstText(result.content);
+    expect(text).toContain('**15-minute units:**');
+    expect(text).toContain('**Daily units:**');
+    expect(text).toContain('### Daily summary (1 records)');
+    expect(text).toContain('### 15-minute (96 records)');
+  });
+
+  it.each([
+    [
+      'hourly_variables',
+      {
+        minutely_15_variables: ['precipitation'],
+        hourly_variables: ['temperature_2m'],
+      },
+    ],
+    [
+      '_previous_day1 in minutely_15_variables',
+      {
+        minutely_15_variables: ['temperature_2m_previous_day1'],
+      },
+    ],
+    [
+      '_previous_day0 in current_variables',
+      {
+        minutely_15_variables: ['precipitation'],
+        current_variables: ['temperature_2m_previous_day0'],
+      },
+    ],
+    [
+      '_previous_day8 in minutely_15_variables',
+      {
+        minutely_15_variables: ['temperature_2m_previous_day8'],
+      },
+    ],
+  ])(
+    'rejects minutely_15_variables combined with %s as non-retryable minutely_15_conflict before any request',
+    async (_label, extra) => {
+      const error = await wireError(openmeteoGetForecastTool, {
+        ...SEATTLE,
+        ...extra,
+      } as never);
+
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data?.reason).toBe('minutely_15_conflict');
+      expect(error.data?.retryable).toBe(false);
+      expect(error.data?.recovery?.hint).toContain('two separate');
+      expect(mockGetForecast).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects daily-only variables in minutely_15_variables as variable_wrong_cadence before any request', async () => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      minutely_15_variables: ['precipitation_sum'],
+    });
+
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data?.reason).toBe('variable_wrong_cadence');
+    expect(error.message).toContain(
+      'precipitation_sum is not valid in minutely_15_variables — Open-Meteo publishes it as a daily variable. Move it to daily_variables',
+    );
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('rejects delimiter-only minutely_15_variables beside daily_variables as invalid_variable', async () => {
+    const error = await wireError(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      minutely_15_variables: [',,,'],
+      daily_variables: ['precipitation_sum'],
+    });
+
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data?.reason).toBe('invalid_variable');
+    expect(error.message).toContain('minutely_15_variables');
+    expect(mockGetForecast).not.toHaveBeenCalled();
+  });
+
+  it('aborts the in-flight sibling when one 2-call request throws or returns { error: true }', async () => {
+    // 1. Call A throws coverage_gap while Call B hangs until its signal aborts.
+    let siblingAborted = false;
+    mockGetForecast.mockImplementation(
+      (_lat, _lon, params: Record<string, unknown>, childCtx: { signal: AbortSignal }) => {
+        if (params.minutely_15) {
+          return Promise.reject(
+            validationError('Open-Meteo returned no data for this location.', {
+              reason: 'coverage_gap',
+            }),
+          );
+        }
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            siblingAborted = true;
+            reject(childCtx.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          if (childCtx.signal.aborted) onAbort();
+          else childCtx.signal.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    );
+
+    const errA = await wireError(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['precipitation_sum'],
+    });
+    expect(errA.data?.reason).toBe('coverage_gap');
+    expect(siblingAborted).toBe(true);
+
+    // 2. Call B returns { error: true } (invalid_variable) while Call A hangs until aborted.
+    siblingAborted = false;
+    mockGetForecast.mockImplementation(
+      (_lat, _lon, params: Record<string, unknown>, childCtx: { signal: AbortSignal }) => {
+        if (params.daily) {
+          return Promise.resolve({
+            error: true,
+            reason: 'Invalid value: Cannot initialize Daily from invalid String value bogus_daily',
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            siblingAborted = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (childCtx.signal.aborted) onAbort();
+          else childCtx.signal.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    );
+
+    const errB = await wireError(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['bogus_daily'],
+    });
+    expect(errB.data?.reason).toBe('invalid_variable');
+    expect(errB.message).toContain('bogus_daily');
+    expect(siblingAborted).toBe(true);
+  });
+
+  it('prefers permanent input/validation errors over transient 5xx/timeout errors when both 2-call requests fail', async () => {
+    // 1. Call A fails transient upstream_timeout; Call B returns { error: true } (invalid_timezone).
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) {
+        return Promise.reject(
+          serviceUnavailable('Open-Meteo API unavailable after 3 attempts.', {
+            reason: 'upstream_timeout',
+          }),
+        );
+      }
+      return Promise.resolve({
+        error: true,
+        reason: 'Invalid timezone Mars/Olympus',
+      });
+    });
+
+    const tzErr = await wireError(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['precipitation_sum'],
+      timezone: 'Mars/Olympus',
+    });
+    expect(tzErr.data?.reason).toBe('invalid_timezone');
+
+    // 2. Call A fails transient upstream_unavailable; Call B throws permanent coverage_gap.
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) {
+        return Promise.reject(
+          serviceUnavailable('Open-Meteo API unavailable after 3 attempts.', {
+            reason: 'upstream_unavailable',
+          }),
+        );
+      }
+      return Promise.reject(
+        validationError('Open-Meteo returned no data for this location.', {
+          reason: 'coverage_gap',
+        }),
+      );
+    });
+
+    const gapErr = await wireError(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['precipitation_sum'],
+    });
+    expect(gapErr.data?.reason).toBe('coverage_gap');
+
+    // 3. Call A succeeds, Call B throws upstream_timeout -> no silent partial response.
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) return Promise.resolve(NOLA_M15_ALONE);
+      return Promise.reject(
+        serviceUnavailable('Open-Meteo API unavailable after 3 attempts.', {
+          reason: 'upstream_timeout',
+        }),
+      );
+    });
+
+    const partialFail = await wireError(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['precipitation_sum'],
+    });
+    expect(partialFail.data?.reason).toBe('upstream_timeout');
+  });
+
+  it('propagates caller cancellation on the 2-call path without swallowing it', async () => {
+    const caller = new AbortController();
+    mockGetForecast.mockImplementation(
+      (_lat, _lon, _params, childCtx: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          const onAbort = () =>
+            reject(new McpError(JsonRpcErrorCode.RequestCancelled, 'Cancelled'));
+          if (childCtx.signal.aborted) onAbort();
+          else childCtx.signal.addEventListener('abort', onAbort, { once: true });
+        }),
+    );
+
+    const ctx = createMockContext({
+      errors: openmeteoGetForecastTool.errors,
+      signal: caller.signal,
+    });
+    const parsed = openmeteoGetForecastTool.input.parse({
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      daily_variables: ['precipitation_sum'],
+    });
+    const pending = openmeteoGetForecastTool.handler(parsed, ctx);
+    caller.abort();
+    await expect(pending).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+
+  it('runs readPolarDays and applyInstantOffsets per response before merge and notes snapped coordinate mismatch', async () => {
+    // Polar day on daily response (UTC+02:00) + minutely_15 response with different offset & snapped cell.
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) {
+        return Promise.resolve({
+          latitude: 69.661,
+          longitude: 18.962,
+          elevation: 15,
+          generationtime_ms: 0.1,
+          utc_offset_seconds: 3600,
+          timezone: 'Europe/Oslo',
+          timezone_abbreviation: 'GMT+1',
+          minutely_15_units: { time: 'iso8601', temperature_2m: '°C' },
+          minutely_15: {
+            // At utc_offset_seconds 3600 (+01:00), 2026-06-21T00:00 is 23:00Z = 01:00+02:00 in Oslo CEST!
+            time: ['2026-06-21T00:00', '2026-06-21T00:15'],
+            temperature_2m: [11.2, 11.4],
+          },
+        });
+      }
+      return Promise.resolve({
+        latitude: 69.65,
+        longitude: 18.95,
+        elevation: 12,
+        generationtime_ms: 0.1,
+        utc_offset_seconds: 7200,
+        timezone: 'Europe/Oslo',
+        timezone_abbreviation: 'GMT+2',
+        daily_units: { time: 'iso8601', sunrise: 'iso8601', sunset: 'iso8601' },
+        daily: {
+          time: ['2026-06-21'],
+          sunrise: ['2026-06-21T00:00'],
+          sunset: ['2026-06-22T00:00'],
+        },
+      });
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      latitude: 69.65,
+      longitude: 18.96,
+      minutely_15_variables: ['temperature_2m'],
+      daily_variables: ['sunrise'],
+      start_date: '2026-06-21',
+      end_date: '2026-06-21',
+      timezone: 'Europe/Oslo',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      daily?: Record<string, unknown>[];
+      latitude: number;
+      longitude: number;
+      minutely_15?: Record<string, unknown>[];
+      notice?: string;
+      utc_offset_seconds: number;
+    };
+    // Top-level coords and utc_offset_seconds come from the daily response.
+    expect(structured.latitude).toBe(69.65);
+    expect(structured.longitude).toBe(18.95);
+    expect(structured.utc_offset_seconds).toBe(7200);
+    // Minutely_15 instant was converted using its OWN utc_offset_seconds (3600 -> +02:00 CEST).
+    expect(structured.minutely_15?.[0]?.time).toBe('2026-06-21T01:00+02:00');
+    // Polar day read from daily response's raw sunrise+sunset (and added sunset dropped).
+    expect(structured.daily?.[0]).toEqual({
+      time: '2026-06-21',
+      sunrise: '2026-06-21T00:00+02:00',
+    });
+    expect(structured.notice).toContain('The sun stays up on 2026-06-21.');
+    expect(structured.notice).toContain('(69.661, 18.962)');
+    expect(structured.notice).toContain('(69.65, 18.95)');
+  });
+
+  it('preserves distinct repeated DST fall-back quarter-hours (m10-seattle-dst-fallback-m15.json)', async () => {
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.595562,
+      longitude: -122.32443,
+      generationtime_ms: 0.09,
+      utc_offset_seconds: -28800,
+      timezone: 'America/Los_Angeles',
+      timezone_abbreviation: 'GMT-8',
+      elevation: 59.0,
+      minutely_15_units: { time: 'iso8601', temperature_2m: '°C', precipitation: 'mm' },
+      minutely_15: {
+        time: quarterHours(8, '2026-11-01T00:00'),
+        temperature_2m: [4.7, 5.1, 5.3, 5.3, 5.7, 6.0, 6.1, 6.0],
+        precipitation: [0, 0, 0, 0, 0, 0, 0, 0],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      minutely_15_variables: ['temperature_2m', 'precipitation'],
+      start_date: '2026-11-01',
+      end_date: '2026-11-01',
+      timezone: 'America/Los_Angeles',
+    });
+
+    const rows = (result.structuredContent as { minutely_15: { time: string }[] }).minutely_15;
+    expect(rows.map((r) => r.time)).toEqual([
+      '2026-11-01T01:00-07:00',
+      '2026-11-01T01:15-07:00',
+      '2026-11-01T01:30-07:00',
+      '2026-11-01T01:45-07:00',
+      '2026-11-01T01:00-08:00',
+      '2026-11-01T01:15-08:00',
+      '2026-11-01T01:30-08:00',
+      '2026-11-01T01:45-08:00',
+    ]);
+  });
+
+  it('masks minutely_15 evapotranspiration and hands off reversed sign to current across the 2-call merge', async () => {
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) {
+        expect(params.minutely_15).toEqual(['evapotranspiration', 'latent_heat_flux']);
+        return Promise.resolve({
+          ...NOLA_M15_ALONE,
+          minutely_15_units: {
+            time: 'iso8601',
+            evapotranspiration: 'mm',
+            latent_heat_flux: 'W/m²',
+          },
+          minutely_15: {
+            time: quarterHours(4, '2026-12-29T12:00'),
+            evapotranspiration: [0.01, 0, 0, 0],
+            latent_heat_flux: [-6.9, 41.7, 55.6, 62.5],
+          },
+        });
+      }
+      expect(params.current).toEqual(['evapotranspiration', 'latent_heat_flux']);
+      return Promise.resolve({
+        ...NOLA_DAILY_ALONE,
+        current_units: {
+          time: 'iso8601',
+          interval: 'seconds',
+          evapotranspiration: 'mm',
+          latent_heat_flux: 'W/m²',
+        },
+        current: {
+          time: '2026-12-29T12:15',
+          interval: 900,
+          evapotranspiration: 0.01,
+          latent_heat_flux: -6.9,
+        },
+      });
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['evapotranspiration'],
+      daily_variables: ['precipitation_sum'],
+      current_variables: ['evapotranspiration'],
+      models: ['ncep_gfs_seamless'],
+      start_date: '2026-12-29',
+      end_date: '2026-12-29',
+      timezone: 'GMT',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      current?: Record<string, unknown>;
+      minutely_15?: Record<string, unknown>[];
+      minutely_15_units?: Record<string, string>;
+      notice?: string;
+    };
+    expect(structured.minutely_15?.every((row) => row.evapotranspiration === null)).toBe(true);
+    expect(structured.minutely_15_units?.latent_heat_flux).toBeUndefined();
+    // Reversed-sign handoff from merged minutely_15 nulled current positive ET beside negative flux!
+    expect(structured.current?.evapotranspiration).toBeNull();
+    expect(structured.current).not.toHaveProperty('latent_heat_flux');
+    expect(structured.notice).toContain(
+      '4 of 4 15-minute evapotranspiration values and the current one are withheld as null:',
+    );
+  });
+
+  it('wires tiltNotice, dropped models (m7b), and undefined units for minutely_15', async () => {
+    // Live shape: issue-155/captures/m7b-seattle-icond2-gfs-drop.json (dwd_icon_d2 dropped -> bare keys)
+    mockGetForecast.mockResolvedValue({
+      latitude: 47.60265,
+      longitude: -122.28637,
+      generationtime_ms: 0.05,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 93.0,
+      minutely_15_units: {
+        time: 'iso8601',
+        global_tilted_irradiance: 'W/m²',
+        pm2_5: 'undefined',
+      },
+      minutely_15: {
+        time: quarterHours(2, '2026-12-29T15:00'),
+        global_tilted_irradiance: [116, 120],
+        pm2_5: [null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...SEATTLE,
+      minutely_15_variables: ['global_tilted_irradiance', 'pm2_5'],
+      models: ['dwd_icon_d2', 'ncep_gfs_seamless'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('pm2_5 returned no data');
+    expect(notice).toContain('unattributable');
+    expect(notice).toContain('global_tilted_irradiance was computed for a horizontal surface');
+    expect(notice).toContain('North America, Central Europe, and France');
+  });
+
+  it('spills oversized minutely_15 + daily to DataCanvas, skips leading nulls cleanly, and supports canvas-less + stage: true + empty boundary', async () => {
+    const bigTimes = quarterHours(1728, '2026-12-27T00:00');
+    const bigM15: Record<string, (number | null)[] | string[]> = { time: bigTimes };
+    for (const v of [
+      'temperature_2m',
+      'precipitation',
+      'wind_speed_10m',
+      'relative_humidity_2m',
+      'cloud_cover',
+      'uv_index',
+      'apparent_temperature',
+      'dew_point_2m',
+      'surface_pressure',
+      'visibility',
+      'wind_gusts_10m',
+      'wind_direction_10m',
+    ]) {
+      bigM15[v] = bigTimes.map((_, i) => (i < 4 ? null : 10.5 + (i % 7)));
+    }
+    const bigM15Units = {
+      time: 'iso8601',
+      ...Object.fromEntries(
+        Object.keys(bigM15)
+          .filter((k) => k !== 'time')
+          .map((k) => [k, 'u']),
+      ),
+    };
+
+    mockGetForecast.mockImplementation((_lat, _lon, params: Record<string, unknown>) => {
+      if (params.minutely_15) {
+        return Promise.resolve({
+          ...NOLA_M15_ALONE,
+          minutely_15_units: bigM15Units,
+          minutely_15: bigM15,
+        });
+      }
+      return Promise.resolve(NOLA_DAILY_ALONE);
+    });
+
+    // 1. Canvas-enabled spill
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: bigTimes.length + 1, tableName: 'spilled_m15' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-m15-1' }) };
+
+    const spilled = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: Object.keys(bigM15).filter((k) => k !== 'time'),
+      daily_variables: ['precipitation_sum', 'temperature_2m_max'],
+      forecast_days: 16,
+      past_days: 2,
+      timezone: 'GMT',
+    });
+
+    expect(spilled.isError).toBeFalsy();
+    const s = spilled.structuredContent as {
+      canvas_id?: string;
+      daily?: Record<string, unknown>[];
+      minutely_15?: Record<string, unknown>[];
+      notice?: string;
+      record_count: number;
+      table_name?: string;
+      truncated: boolean;
+    };
+    expect(s.truncated).toBe(true);
+    expect(s.canvas_id).toBe('canvas-m15-1');
+    expect(s.table_name).toBe('spilled_m15');
+    expect(s.record_count).toBe(bigTimes.length + 1);
+    expect(s.daily).toHaveLength(1);
+    expect(s.minutely_15?.[0]?.time).toBe('2026-12-27T01:00+00:00');
+    expect(s.notice).toContain(
+      'The 15-minute preview starts at 2026-12-27T01:00+00:00, the first row with model data; the 4 rows before it have none and are on the canvas.',
+    );
+    expect(firstText(spilled.content)).toContain('### 15-minute (preview —');
+
+    // 2. Canvas-less spill
+    mockCanvasInstance = undefined;
+    const noCanvas = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: Object.keys(bigM15).filter((k) => k !== 'time'),
+      daily_variables: ['precipitation_sum', 'temperature_2m_max'],
+      forecast_days: 16,
+      past_days: 2,
+      timezone: 'GMT',
+    });
+    const nc = noCanvas.structuredContent as {
+      canvas_id?: string;
+      daily?: Record<string, unknown>[];
+      minutely_15?: Record<string, unknown>[];
+      truncated: boolean;
+    };
+    expect(nc.truncated).toBe(true);
+    expect(nc.canvas_id).toBeUndefined();
+    expect(nc.daily).toHaveLength(1);
+    expect((nc.minutely_15 ?? []).length).toBeGreaterThan(0);
+
+    // 3. Explicit stage: true on small minutely_15 response
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-m15-2' }) };
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: 96, tableName: 'spilled_m15_inline' },
+      previewRows: [],
+    });
+    mockGetForecast.mockResolvedValue(NOLA_M15_ALONE);
+    const stagedInline = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation', 'temperature_2m'],
+      start_date: '2026-12-27',
+      end_date: '2026-12-27',
+      timezone: 'GMT',
+      stage: true,
+    });
+    expect(stagedInline.structuredContent).toMatchObject({
+      canvas_id: 'canvas-m15-2',
+      table_name: 'spilled_m15_inline',
+      truncated: false,
+      record_count: 96,
+    });
+
+    // 4. Empty minutely_15 rows boundary (time: [])
+    mockCanvasInstance = undefined;
+    mockGetForecast.mockResolvedValue({
+      ...NOLA_M15_ALONE,
+      minutely_15: { time: [], precipitation: [] },
+    });
+    const emptyRes = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: ['precipitation'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+    expect(emptyRes.isError).toBeFalsy();
+    expect(emptyRes.structuredContent).toMatchObject({
+      minutely_15: [],
+      record_count: 0,
+      truncated: false,
+    });
+  });
+
+  it('suppresses duplicate stagedPreviewSkipNotice when ET withholding causes leading minutely_15 nulls on spill', async () => {
+    const bigTimes = quarterHours(1728, '2026-12-27T00:00');
+    const bigM15: Record<string, (number | null)[] | string[]> = {
+      time: bigTimes,
+      evapotranspiration: bigTimes.map((_, i) => (i < 4 ? 0 : 0.02)),
+      latent_heat_flux: bigTimes.map((_, i) => (i < 4 ? 50 : -13.9)),
+    };
+    for (const v of [
+      'temperature_2m',
+      'precipitation',
+      'wind_speed_10m',
+      'relative_humidity_2m',
+      'cloud_cover',
+      'uv_index',
+      'apparent_temperature',
+      'dew_point_2m',
+      'surface_pressure',
+      'visibility',
+    ]) {
+      bigM15[v] = bigTimes.map((_, i) => (i < 4 ? null : 10.5));
+    }
+    const bigM15Units = {
+      time: 'iso8601',
+      evapotranspiration: 'mm',
+      latent_heat_flux: 'W/m²',
+      ...Object.fromEntries(
+        Object.keys(bigM15)
+          .filter((k) => !['time', 'evapotranspiration', 'latent_heat_flux'].includes(k))
+          .map((k) => [k, 'u']),
+      ),
+    };
+    mockGetForecast.mockResolvedValue({
+      ...NOLA_M15_ALONE,
+      minutely_15_units: bigM15Units,
+      minutely_15: bigM15,
+    });
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: bigTimes.length, tableName: 'spilled_m15_et' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-m15-et' }) };
+
+    const result = await runToolContract(openmeteoGetForecastTool, {
+      ...NOLA,
+      minutely_15_variables: Object.keys(bigM15).filter(
+        (k) => k !== 'time' && k !== 'latent_heat_flux',
+      ),
+      forecast_days: 16,
+      past_days: 2,
+      timezone: 'GMT',
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain(
+      'The 15-minute preview starts at 2026-12-27T01:00+00:00: the 4 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(notice).not.toContain('the first row with model data');
+  });
+
+  it('documents native 15-minute models, four-equal-quarter models, ~2-day horizon, and exclusions', () => {
+    const combined = `${openmeteoGetForecastTool.description}\n${openmeteoGetForecastTool.input.shape.minutely_15_variables.description}`;
+    for (const token of [
+      'best_match',
+      'ncep_gfs_seamless',
+      'ncep_hrrr_conus',
+      'dwd_icon_seamless',
+      'dwd_icon_d2',
+      'meteofrance_seamless',
+      'ecmwf_ifs',
+      'dwd_icon_eu',
+      'ncep_rrfs_conus',
+      'ncep_nbm_conus',
+      'meteofrance_arome_france_hd',
+      '2 days',
+      'hourly_variables',
+      '_previous_day',
+    ]) {
+      expect(combined, `missing ${token} in descriptions`).toContain(token);
+    }
+    expect(openmeteoGetForecastTool.input.shape.models.description).toContain(
+      'every hourly, 15-minute, and daily column and unit key',
+    );
   });
 });

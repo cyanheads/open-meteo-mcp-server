@@ -35,11 +35,12 @@ export interface DiscontinuedInRequest {
   readonly utcOffsetSeconds: number;
 }
 
-/** The blocks of a response, hourly times already offset-suffixed by `applyInstantOffsets`. */
+/** The blocks of a response, sub-daily times already offset-suffixed by `applyInstantOffsets`. */
 export interface DatedBlocks {
   readonly current?: Record<string, unknown> | undefined;
   readonly daily?: ColumnarBlock | undefined;
   readonly hourly?: ColumnarBlock | undefined;
+  readonly minutely_15?: ColumnarBlock | undefined;
   readonly utcOffsetSeconds: number;
 }
 
@@ -92,7 +93,7 @@ const lastDay = ({ endedOn, lastDataOn }: DiscontinuedModel): string => lastData
  */
 export function findDiscontinued(
   requested: RequestedColumns,
-  { current, daily, hourly, utcOffsetSeconds }: DatedBlocks,
+  { current, daily, hourly, minutely_15: minutely15, utcOffsetSeconds }: DatedBlocks,
   grouping: (column: string) => string,
 ): DiscontinuedInRequest | undefined {
   const models = [...new Set(requested.models)];
@@ -109,7 +110,7 @@ export function findDiscontinued(
     if (column === 'time' || column === 'interval' || value === null) continue;
     dated.push([column, String(current?.time)]);
   }
-  for (const block of [hourly, daily]) {
+  for (const block of [hourly, minutely15, daily]) {
     if (!block) continue;
     for (const [column, values] of Object.entries(block)) {
       const last = values.findLastIndex((value) => value !== null);

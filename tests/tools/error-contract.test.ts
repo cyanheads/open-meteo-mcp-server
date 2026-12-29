@@ -66,7 +66,7 @@ function contractOf(tool: (typeof tools)[number]): readonly ErrorContract[] {
 function handlerThrown(tool: (typeof tools)[number]): Set<string> {
   const source = tool.handler.toString();
   return new Set(
-    [...source.matchAll(/ctx\.fail\(\s*["'`]([a-z_]+)["'`]/g)].map((m) => m[1] as string),
+    [...source.matchAll(/ctx\.fail\(\s*["'`]([a-z][a-z0-9_]*)["'`]/g)].map((m) => m[1] as string),
   );
 }
 

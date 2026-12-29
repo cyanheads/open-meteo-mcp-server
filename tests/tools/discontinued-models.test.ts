@@ -68,9 +68,16 @@ describe('findDiscontinued', () => {
     expect(endedIn(NAM, daily(time, { temperature_2m_max: [null, null, 0] }))).toBeUndefined();
   });
 
-  it('reads hourly rows and the current block too', () => {
+  it('reads hourly, minutely_15, and current blocks too', () => {
     const hourly = { time: ['2026-12-23T05:00-06:00'], temperature_2m: [3.5] };
     expect(endedIn(NAM, { hourly })).toBeUndefined();
+    const minutely_15 = { time: ['2026-12-23T05:15-06:00'], temperature_2m: [3.5] };
+    expect(endedIn(NAM, { minutely_15 })).toBeUndefined();
+    expect(
+      endedIn(NAM, {
+        minutely_15: { time: ['2026-12-23T05:15-06:00'], temperature_2m: [null] },
+      }),
+    ).toEqual(NAM);
     const current = { time: '2026-12-23T05:00-06:00', interval: 900 };
     expect(endedIn(NAM, { current: { ...current, temperature_2m: 3.5 } })).toBeUndefined();
     expect(endedIn(NAM, { current: { ...current, temperature_2m: null } })).toEqual(NAM);

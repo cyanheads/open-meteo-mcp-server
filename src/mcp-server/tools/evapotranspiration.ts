@@ -15,9 +15,11 @@
  *   1. it is 0 and the flux is null, on any model: nothing was computed;
  *   2. it is 0 and the flux is positive, on `best_match` and NCEP models. Under ICON that is
  *      dew and the 0 is right, but on `best_match` nothing separates the two;
- *   3. it is above 0 and the flux negative, on an NCEP model whose flux over the column sums
- *      above 0. A column of net condensation proves nothing about the sign and is left alone,
- *      and so is a `current` value, which has no column to sum.
+ *   3. it is above 0 and the flux negative, on a named NCEP model whose hourly flux column
+ *      sums above 0 (applying to `current` as well when the same response carries that hourly
+ *      flux column). A column of net condensation or a standalone `current` instant proves
+ *      nothing about the sign and is left in place, carrying a condensation notice on named
+ *      NCEP models.
  *
  * Null, never the value recomputed: on `best_match` the source of a row is unknown, and no
  * rule nulls NCEP's evaporation once Open-Meteo returns it correctly, where a flipped sign
@@ -69,16 +71,23 @@ export interface EvapotranspirationEnvelope {
   current_units?: UnitsMap;
   hourly?: ColumnarBlock;
   hourly_units?: UnitsMap;
+  minutely_15?: ColumnarBlock;
+  minutely_15_units?: UnitsMap;
 }
 
-/** The values rules 2 and 3 nulled in one block. */
+/** The values rules 2 and 3 nulled in one block, or unwithheld NCEP condensation left in it. */
 export interface WithheldValues {
-  readonly cadence: 'current' | 'hourly';
+  readonly cadence: 'current' | 'hourly' | 'minutely_15';
   /** Set when a value above 0 that can be NCEP condensation is still in a column counted here. */
   readonly condensationLeft?: true;
+  /**
+   * Other named NCEP models in this block with no withheld values of their own whose values
+   * above 0 can still be condensation (present only alongside `count > 0` from other models).
+   */
+  readonly condensationModels?: readonly string[];
   readonly count: number;
-  /** The first row holding one. */
-  readonly firstRow: number;
+  /** The first row holding a withheld value; absent when `count` is 0. */
+  readonly firstRow?: number;
   /** The models they came from, or with `unattributed` every model they can have come from. */
   readonly models: readonly string[];
   /** The values Open-Meteo returned for `models`, withheld ones included. */
@@ -98,19 +107,36 @@ export interface MaskedEvapotranspiration<E> {
 }
 
 /**
- * Null the false `evapotranspiration` values of `envelope`'s hourly and current blocks, by the
- * rules above, and drop the `latent_heat_flux` columns and units of each block `addedFlux` is
- * set for. `models` is the list as sent, repeats included, since a repeated name makes upstream
- * suffix its columns; `undefined` reads as `best_match`. The input envelope is left untouched.
+ * Null the false `evapotranspiration` values of `envelope`'s hourly, 15-minute, and current
+ * blocks, by the rules above, and drop the `latent_heat_flux` columns and units of each block
+ * `addedFlux` is set for. `models` is the list as sent, repeats included, since a repeated
+ * name makes upstream suffix its columns; `undefined` reads as `best_match`. The input
+ * envelope is left untouched.
  */
 export function maskEvapotranspiration<E extends EvapotranspirationEnvelope>(
   envelope: E,
   models: readonly string[] | undefined,
-  addedFlux: { readonly current?: boolean; readonly hourly: boolean },
+  addedFlux: {
+    readonly current?: boolean;
+    readonly hourly: boolean;
+    readonly minutely_15?: boolean;
+  },
 ): MaskedEvapotranspiration<E> {
-  const { current, current_units: currentUnits, hourly, hourly_units: hourlyUnits } = envelope;
+  const {
+    current,
+    current_units: currentUnits,
+    hourly,
+    hourly_units: hourlyUnits,
+    minutely_15: minutely15,
+    minutely_15_units: minutely15Units,
+  } = envelope;
   const sent = models ?? [];
   const maskedHourly = hourly && maskColumns('hourly', hourly, sent, addedFlux.hourly);
+  const maskedMinutely15 =
+    minutely15 && maskColumns('minutely_15', minutely15, sent, addedFlux.minutely_15 ?? false);
+  const currentReversed =
+    current !== undefined &&
+    (seriesProvesCurrentReversed(hourly, sent) || seriesProvesCurrentReversed(minutely15, sent));
   const maskedCurrent =
     current &&
     maskColumns(
@@ -118,8 +144,11 @@ export function maskEvapotranspiration<E extends EvapotranspirationEnvelope>(
       Object.fromEntries(Object.entries(current).map(([key, value]) => [key, [value]])),
       sent,
       addedFlux.current ?? false,
+      currentReversed,
     );
-  if (!maskedHourly && !maskedCurrent) return { covered: envelope, data: envelope, withheld: [] };
+  if (!maskedHourly && !maskedMinutely15 && !maskedCurrent) {
+    return { covered: envelope, data: envelope, withheld: [] };
+  }
 
   const keptUnits = (units: UnitsMap): UnitsMap =>
     Object.fromEntries(Object.entries(units).filter(([column]) => !isFluxColumn(column, sent)));
@@ -127,6 +156,11 @@ export function maskEvapotranspiration<E extends EvapotranspirationEnvelope>(
     ...envelope,
     ...(maskedHourly && { hourly: { ...maskedHourly[step], time: hourly.time } }),
     ...(addedFlux.hourly && hourlyUnits && { hourly_units: keptUnits(hourlyUnits) }),
+    ...(maskedMinutely15 && {
+      minutely_15: { ...maskedMinutely15[step], time: minutely15.time },
+    }),
+    ...(addedFlux.minutely_15 &&
+      minutely15Units && { minutely_15_units: keptUnits(minutely15Units) }),
     ...(maskedCurrent && {
       current: {
         ...Object.fromEntries(
@@ -141,7 +175,7 @@ export function maskEvapotranspiration<E extends EvapotranspirationEnvelope>(
   return {
     covered: rebuilt('covered'),
     data: rebuilt('data'),
-    withheld: [maskedHourly?.withheld, maskedCurrent?.withheld].filter(
+    withheld: [maskedHourly?.withheld, maskedMinutely15?.withheld, maskedCurrent?.withheld].filter(
       (block) => block !== undefined,
     ),
   };
@@ -160,12 +194,45 @@ interface MaskedColumns {
 const isFluxColumn = (column: string, models: readonly string[]): boolean =>
   readColumn(column, models).variable === FLUX;
 
-/** True for a model that reports evaporation as a positive flux. */
-const isNcep = (model: string): boolean => model.startsWith('ncep_') || model.startsWith('gfs');
+/** True for an NCEP model (`ncep_*` or legacy `gfs*` alias), which reports evaporation as a positive flux. */
+export const isNcepModel = (model: string): boolean =>
+  model.startsWith('ncep_') || model.startsWith('gfs');
+
+/** True when `models` names at least one NCEP model. */
+export const hasNcepModel = (models: readonly string[] | undefined): boolean =>
+  models?.some(isNcepModel) ?? false;
 
 /** True where a column from one of `candidates` can carry NCEP data. */
 const canBeNcep = (candidates: readonly string[]): boolean =>
-  candidates.some((model) => model === BEST_MATCH || isNcep(model));
+  candidates.some((model) => model === BEST_MATCH || isNcepModel(model));
+
+/** Sum of numeric entries in a flux column. */
+const sumFlux = (flux: readonly (number | string | null)[]): number =>
+  flux.reduce<number>((sum, w) => sum + (typeof w === 'number' ? w : 0), 0);
+
+/**
+ * True when a series block (`hourly` or `minutely_15`) carries a `latent_heat_flux` column
+ * for the single named NCEP model behind `current` whose values sum above 0, proving reversed
+ * sign for `current` too. Handles single-model plain `latent_heat_flux` and repeated-model
+ * suffixed `latent_heat_flux_<model>`, including calls that asked for series `latent_heat_flux`
+ * without series `evapotranspiration`.
+ */
+function seriesProvesCurrentReversed(
+  series: ColumnarBlock | undefined,
+  models: readonly string[],
+): boolean {
+  if (!series || models.length === 0) return false;
+  const requested = [...new Set(models)];
+  const [target] = requested;
+  if (requested.length !== 1 || target === undefined || !isNcepModel(target)) return false;
+  for (const [column, values] of Object.entries(series)) {
+    const { member, model, variable } = readColumn(column, models);
+    if (variable !== FLUX || member !== undefined) continue;
+    if (model !== undefined && model !== target) continue;
+    if (sumFlux(values) > 0) return true;
+  }
+  return false;
+}
 
 /** {@link maskEvapotranspiration} over one block; `undefined` when it changes nothing there. */
 function maskColumns(
@@ -173,6 +240,7 @@ function maskColumns(
   columns: Columns,
   models: readonly string[],
   dropFlux: boolean,
+  reversedFromSeries = false,
 ): MaskedColumns | undefined {
   /** The models a plain column can have come from. */
   const requested = models.length > 0 ? [...new Set(models)] : [BEST_MATCH];
@@ -181,7 +249,13 @@ function maskColumns(
   /** By the model a column ends in, `undefined` for plain ones. */
   const tallies = new Map<
     string | undefined,
-    { condensationLeft: boolean; count: number; firstRow: number; total: number }
+    {
+      condensationLeft: boolean;
+      count: number;
+      firstRow: number;
+      ncepCondensation: boolean;
+      total: number;
+    }
   >();
 
   for (const [column, values] of Object.entries(columns)) {
@@ -200,11 +274,13 @@ function maskColumns(
     const present = values.map((value, row) => (value === 0 && flux[row] == null ? null : value));
     const candidates = model === undefined ? requested : [model];
     const isNcepPossible = canBeNcep(candidates);
-    const isFalse = falseValueTest(candidates, flux, cadence);
+    const isNamedNcep = candidates.every(isNcepModel);
+    const isFalse = falseValueTest(candidates, flux, cadence, reversedFromSeries);
     const tally = tallies.get(model) ?? {
       condensationLeft: false,
       count: 0,
       firstRow: Number.POSITIVE_INFINITY,
+      ncepCondensation: false,
       total: 0,
     };
     tallies.set(model, tally);
@@ -213,7 +289,11 @@ function maskColumns(
       if (value === null) return null;
       tally.total += 1;
       if (!isFalse(value, row)) {
-        tally.condensationLeft ||= isNcepPossible && Number(value) > 0 && Number(flux[row]) < 0;
+        const w = flux[row];
+        if (typeof value === 'number' && typeof w === 'number' && value > 0 && w < 0) {
+          if (isNcepPossible) tally.condensationLeft = true;
+          if (isNamedNcep) tally.ncepCondensation = true;
+        }
         return value;
       }
       tally.count += 1;
@@ -224,14 +304,38 @@ function maskColumns(
   if (tallies.size === 0 && !dropFlux) return;
 
   const hit = [...tallies].filter(([, { count }]) => count > 0);
-  if (hit.length === 0) return { covered, data, withheld: undefined };
+  const condensationOnly = [...tallies].filter(
+    ([, { count, ncepCondensation }]) => count === 0 && ncepCondensation,
+  );
+  if (hit.length === 0 && condensationOnly.length === 0) {
+    return { covered, data, withheld: undefined };
+  }
+  if (hit.length === 0) {
+    const named = condensationOnly.map(([model]) => model).filter((model) => model !== undefined);
+    return {
+      covered,
+      data,
+      withheld: {
+        cadence,
+        condensationLeft: true,
+        count: 0,
+        models: named.length > 0 ? named : requested,
+        total: condensationOnly.reduce((sum, [, { total }]) => sum + total, 0),
+        ...(named.length === 0 && requested.length > 1 && { unattributed: true }),
+      },
+    };
+  }
   const named = hit.map(([model]) => model).filter((model) => model !== undefined);
+  const condensationModels = condensationOnly
+    .map(([model]) => model)
+    .filter((model) => model !== undefined);
   return {
     covered,
     data,
     withheld: {
       cadence,
       ...(hit.some(([, { condensationLeft }]) => condensationLeft) && { condensationLeft: true }),
+      ...(condensationModels.length > 0 && { condensationModels }),
       count: hit.reduce((sum, [, { count }]) => sum + count, 0),
       firstRow: Math.min(...hit.map(([, { firstRow }]) => firstRow)),
       models: named.length > 0 ? named : requested,
@@ -249,10 +353,12 @@ function falseValueTest(
   candidates: readonly string[],
   flux: readonly (number | string | null)[],
   cadence: WithheldValues['cadence'],
+  reversedFromSeries: boolean,
 ): (value: number | string, row: number) => boolean {
   const zeroCanBeEvaporation = canBeNcep(candidates);
-  const netFlux = flux.reduce<number>((sum, w) => sum + (typeof w === 'number' ? w : 0), 0);
-  const isReversed = cadence === 'hourly' && candidates.every(isNcep) && netFlux > 0;
+  const isReversed =
+    candidates.every(isNcepModel) &&
+    (cadence === 'current' ? reversedFromSeries : sumFlux(flux) > 0);
   return (value, row) => {
     const w = flux[row];
     if (typeof value !== 'number' || typeof w !== 'number') return false;
@@ -261,23 +367,71 @@ function falseValueTest(
 }
 
 /**
- * The models whose hourly `evapotranspiration` was withheld, under that variable, for the
- * notices that say which model to read a missing variable from.
+ * The models whose series (`hourly` or `minutely_15`) `evapotranspiration` was withheld or
+ * holds unverified NCEP condensation, under that variable, for the notices that say which
+ * model to read a missing variable from.
  */
 export function withheldSources(
   withheld: readonly WithheldValues[],
 ): ReadonlyMap<string, ReadonlySet<string>> {
-  const models = withheld.flatMap((block) => (block.cadence === 'hourly' ? block.models : []));
+  const models = withheld.flatMap((block) =>
+    block.cadence === 'hourly' || block.cadence === 'minutely_15'
+      ? [...block.models, ...(block.condensationModels ?? [])]
+      : [],
+  );
   return new Map([[EVAPOTRANSPIRATION, new Set(models)]]);
 }
 
+/** Human-readable cadence adjective for a series block. */
+const seriesCadenceLabel = (cadence: WithheldValues['cadence']): string =>
+  cadence === 'minutely_15' ? '15-minute' : 'hourly';
+
+const capitalize = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
 /**
- * The notice for the values {@link maskEvapotranspiration} withheld: how many, from which
- * models when several were requested, why, and what to read instead. `undefined` when none was.
+ * Trailing sentence when a response with withheld values also leaves positive values that
+ * can be NCEP condensation — in the same withheld columns, in another NCEP model's
+ * condensation-only series columns, or in an unwithheld cadence.
+ */
+function describeExtraCondensation(
+  nulledSeries: WithheldValues | undefined,
+  condensationSeries: WithheldValues | undefined,
+  condensationCurrent: boolean,
+  multiModel: boolean,
+): string {
+  const parts: string[] = [];
+  if (nulledSeries?.condensationLeft) parts.push('Values above 0 left in the same columns');
+  if (nulledSeries?.condensationModels?.length) {
+    parts.push(
+      `values above 0 in ${seriesCadenceLabel(nulledSeries.cadence)} evapotranspiration from ${nulledSeries.condensationModels.join(', ')}`,
+    );
+  }
+  if (condensationSeries) {
+    const from = multiModel
+      ? ` from ${condensationSeries.unattributed ? 'one of ' : ''}${condensationSeries.models.join(', ')}`
+      : '';
+    parts.push(
+      `${seriesCadenceLabel(condensationSeries.cadence)} evapotranspiration values above 0${from}`,
+    );
+  }
+  if (condensationCurrent) parts.push('the current evapotranspiration value');
+  const [first, ...rest] = parts;
+  if (first === undefined) return '';
+  const joined =
+    rest.length === 0 ? first : `${[first, ...rest.slice(0, -1)].join(', ')} and ${rest.at(-1)}`;
+  return ` ${capitalize(joined)} can be that condensation.`;
+}
+
+/**
+ * The notice for the values {@link maskEvapotranspiration} withheld or left in place with a
+ * condensation caveat: how many, from which models when several were requested, why, and what
+ * to read instead. `undefined` when there is nothing to report.
  *
  * @param requested - The caller's `models`; `undefined` when omitted.
  * @param correctModel - A model of the calling tool that serves `evapotranspiration` with the
- * right sign. The ensemble endpoint has none, so its tool gives none.
+ * right sign, with any horizon or archive qualifier (e.g.
+ * `'dwd_icon_seamless (about 7 days ahead)'` or `'dwd_icon_seamless (from November 2022 on)'`).
+ * The ensemble endpoint has none, so its tool omits it.
  */
 export function describeWithheldEvapotranspiration(
   withheld: readonly WithheldValues[],
@@ -285,50 +439,80 @@ export function describeWithheldEvapotranspiration(
   correctModel?: string,
 ): string | undefined {
   if (withheld.length === 0) return;
-  const hourly = withheld.find(({ cadence }) => cadence === 'hourly');
-  const current = withheld.some(({ cadence }) => cadence === 'current');
-  const from =
-    hourly && new Set(requested).size > 1
-      ? ` from ${hourly.unattributed ? 'one of ' : ''}${hourly.models.join(', ')}`
-      : '';
-  const what = hourly
-    ? `${hourly.count} of ${hourly.total} hourly evapotranspiration values${from}${current ? ' and the current one' : ''}`
-    : 'The current evapotranspiration value';
-  const [are, them] =
-    withheld.reduce((sum, { count }) => sum + count, 0) > 1 ? ['are', 'them'] : ['is', 'it'];
+  const multiModel = new Set(requested).size > 1;
+  const nulledSeries = withheld.find(({ cadence, count }) => cadence !== 'current' && count > 0);
+  const nulledCurrent = withheld.some(({ cadence, count }) => cadence === 'current' && count > 0);
+  const condensationSeries = withheld.find(
+    ({ cadence, condensationLeft, count }) =>
+      cadence !== 'current' && count === 0 && condensationLeft,
+  );
+  const condensationCurrent = withheld.some(
+    ({ cadence, condensationLeft, count }) =>
+      cadence === 'current' && count === 0 && condensationLeft,
+  );
+  const hasNulled = nulledSeries !== undefined || nulledCurrent;
+
+  const modelQualifier = (block: Pick<WithheldValues, 'models' | 'unattributed'>): string =>
+    multiModel ? ` from ${block.unattributed ? 'one of ' : ''}${block.models.join(', ')}` : '';
+
   /** Its own flux changes sign with the model behind a row, so one NCEP model is named to read it from. */
-  const isBlend = withheld.some(({ models }) => models.includes(BEST_MATCH));
+  const isBlend = withheld.some(({ count, models }) => count > 0 && models.includes(BEST_MATCH));
   const blend = isBlend ? ', which best_match mixes in without saying where,' : '';
-  const left = withheld.some(({ condensationLeft }) => condensationLeft)
-    ? ' Values above 0 left in the same columns can be that condensation.'
-    : '';
   const flux = isBlend
     ? 'latent_heat_flux from ncep_gfs_seamless instead (the raw flux, where positive is evaporation and 1 W/m² is 0.00144 mm an hour)'
     : 'latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour)';
   const reference = 'et0_fao_evapotranspiration (for a reference grass surface)';
   const alternatives = correctModel
-    ? `${flux}, evapotranspiration from ${correctModel} (about 7 days ahead), or ${reference}`
+    ? `${flux}, evapotranspiration from ${correctModel}, or ${reference}`
     : `${flux} or ${reference}`;
+
+  if (!hasNulled) {
+    if (!condensationSeries && !condensationCurrent) return;
+    const [what, are, them] = condensationSeries
+      ? [
+          `${capitalize(seriesCadenceLabel(condensationSeries.cadence))} evapotranspiration values above 0${modelQualifier(condensationSeries)}${condensationCurrent ? ' and the current one' : ''}`,
+          'are',
+          'them',
+        ]
+      : ['The current evapotranspiration value', 'is', 'it'];
+    return `${what} ${are} left in place but can be condensation rather than evaporation: Open-Meteo computes ${them} from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read ${alternatives}.`;
+  }
+
+  const from = nulledSeries ? modelQualifier(nulledSeries) : '';
+  const what = nulledSeries
+    ? `${nulledSeries.count} of ${nulledSeries.total} ${seriesCadenceLabel(nulledSeries.cadence)} evapotranspiration values${from}${nulledCurrent ? ' and the current one' : ''}`
+    : 'The current evapotranspiration value';
+  const [are, them] =
+    withheld.reduce((sum, { count }) => sum + count, 0) > 1 ? ['are', 'them'] : ['is', 'it'];
+  const left = describeExtraCondensation(
+    nulledSeries,
+    condensationSeries,
+    condensationCurrent,
+    multiModel,
+  );
   return `${what} ${are} withheld as null: Open-Meteo computes ${them} from latent_heat_flux as if negative meant evaporation, and NCEP models${blend} send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation.${left} Read ${alternatives}.`;
 }
 
 /**
- * Why a truncated preview starts past the first hourly row when withheld values are among the
- * rows it skipped, or `undefined` when none is. It takes the place of the hourly half of
- * `stagedPreviewSkipNotice`, which says those rows have no model data.
+ * Why a truncated preview starts past the first series row when withheld values are among the
+ * rows it skipped, or `undefined` when none is. It takes the place of the hourly or 15-minute
+ * half of `stagedPreviewSkipNotice`, which says those rows have no model data.
  *
- * @param hourly - The full hourly records.
- * @param preview - The hourly rows the preview holds, a slice of `hourly`.
+ * @param rows - The full series records (hourly or 15-minute).
+ * @param preview - The rows the preview holds, a slice of `rows`.
+ * @param cadence - Which series cadence is being previewed; defaults to `'hourly'`.
  */
 export function describeWithheldPreviewStart(
   withheld: readonly WithheldValues[],
-  hourly: readonly TimeRecord[] | undefined,
+  rows: readonly TimeRecord[] | undefined,
   preview: readonly TimeRecord[] | undefined,
+  cadence: 'hourly' | 'minutely_15' = 'hourly',
 ): string | undefined {
-  const block = withheld.find(({ cadence }) => cadence === 'hourly');
+  const block = withheld.find((entry) => entry.cadence === cadence && entry.count > 0);
   const first = preview?.[0];
-  if (!block || !hourly || !first) return;
-  const skipped = hourly.indexOf(first);
+  if (!block || block.firstRow === undefined || !rows || !first) return;
+  const skipped = rows.indexOf(first);
   if (block.firstRow >= skipped) return;
-  return `The hourly preview starts at ${first.time}: the ${skipped === 1 ? '1 row before it holds' : `${skipped} rows before it hold`} no model value once evapotranspiration is withheld.`;
+  const label = seriesCadenceLabel(cadence);
+  return `The ${label} preview starts at ${first.time}: the ${skipped === 1 ? '1 row before it holds' : `${skipped} rows before it hold`} no model value once evapotranspiration is withheld.`;
 }

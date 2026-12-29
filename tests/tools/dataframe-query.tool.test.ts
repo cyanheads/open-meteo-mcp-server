@@ -1565,6 +1565,28 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
       expect([Number(counts?.hourly), Number(counts?.daily)]).toEqual([48, 4]);
     });
 
+    it("separates staged minutely_15 and daily rows with WHERE time LIKE '%T%' and documents 15-minute rows in sql (#155)", async () => {
+      expect(openmeteoDataframeQueryTool.input.shape.sql.description).toContain('15-minute');
+
+      const instance = await canvas.acquire(canvasId, createMockContext({ tenantId: TENANT }));
+      const m15Rows = Array.from({ length: 8 }, (_, i) => {
+        const h = String(Math.floor(i / 4)).padStart(2, '0');
+        const m = String((i % 4) * 15).padStart(2, '0');
+        return { time: `2026-12-27T${h}:${m}+00:00`, precipitation: i === 5 ? 18.3 : 0 };
+      });
+      const dailyRows = [{ time: '2026-12-27', precipitation_sum: 0.4 }];
+      const handle = await stageSpill(instance, [...m15Rows, ...dailyRows]);
+
+      const split = await run(
+        `SELECT count(*) FILTER (WHERE time LIKE '%T%') AS m15, count(*) FILTER (WHERE time NOT LIKE '%T%') AS daily, sum(precipitation) FILTER (WHERE time LIKE '%T%') AS m15_sum, max(precipitation_sum) FILTER (WHERE time NOT LIKE '%T%') AS daily_sum FROM ${handle.tableName}`,
+      );
+      const [row] = (split.structuredContent as Structured).rows;
+      expect(Number(row?.m15)).toBe(8);
+      expect(Number(row?.daily)).toBe(1);
+      expect(Number(row?.m15_sum)).toBeCloseTo(18.3, 5);
+      expect(Number(row?.daily_sum)).toBeCloseTo(0.4, 5);
+    });
+
     it('fails strftime on the uncast text column, which is why the examples cast', async () => {
       const error = await wireError(
         openmeteoDataframeQueryTool,
@@ -1646,7 +1668,7 @@ describe('openmeteoDataframeQueryTool against a real DuckDB canvas', () => {
     };
 
     it('says what each cast keeps, and orders the member example by the instant', () => {
-      expect(description).toContain('YYYY-MM-DDTHH:MM±HH:MM on hourly rows');
+      expect(description).toContain('YYYY-MM-DDTHH:MM±HH:MM on hourly or 15-minute rows');
       expect(description).toContain('CAST(time AS TIMESTAMP) keeps the local wall clock');
       expect(description).toContain('CAST(time AS TIMESTAMPTZ) keeps the instant');
       expect(memberExample.endsWith('ORDER BY CAST(time AS TIMESTAMPTZ)')).toBe(true);

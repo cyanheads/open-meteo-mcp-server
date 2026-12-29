@@ -42,7 +42,7 @@ type AnyTool =
   | typeof openmeteoGetClimateTool
   | typeof openmeteoGetSeasonalTool;
 
-type Alias = 'current' | 'hourly' | 'daily' | 'monthly' | 'weekly';
+type Alias = 'current' | 'hourly' | 'minutely_15' | 'daily' | 'monthly' | 'weekly';
 
 /**
  * Every variable field: its tool, the rest of a valid call, and two names the tool's
@@ -66,6 +66,12 @@ const FIELDS: {
     rest: SEATTLE,
     alias: 'hourly',
     pair: ['temperature_2m', 'precipitation'],
+  },
+  {
+    tool: openmeteoGetForecastTool,
+    rest: SEATTLE,
+    alias: 'minutely_15',
+    pair: ['precipitation', 'temperature_2m'],
   },
   {
     tool: openmeteoGetForecastTool,
@@ -155,6 +161,13 @@ const UNDECLARED: {
     tool: openmeteoGetHistoricalTool,
     rest: HISTORICAL,
     alias: 'current',
+    field: 'daily_variables',
+    name: 'temperature_2m_max',
+  },
+  {
+    tool: openmeteoGetHistoricalTool,
+    rest: HISTORICAL,
+    alias: 'minutely_15',
     field: 'daily_variables',
     name: 'temperature_2m_max',
   },
@@ -386,7 +399,11 @@ describe('a comma inside a list element', () => {
       };
     }
     const time =
-      alias === 'hourly' ? ['2024-07-01T00:00', '2024-07-01T01:00'] : ['2024-07-01', '2024-07-02'];
+      alias === 'hourly'
+        ? ['2024-07-01T00:00', '2024-07-01T01:00']
+        : alias === 'minutely_15'
+          ? ['2024-07-01T00:00', '2024-07-01T00:15']
+          : ['2024-07-01', '2024-07-02'];
     const values = columns.map((column, i) => [column, i === 0 ? [1.5, null] : [null, null]]);
     return {
       ...envelope,
@@ -892,6 +909,7 @@ describe('advertised input schemas (#127)', () => {
   }[] = [
     { toolExport: 'openmeteoGetForecastTool', field: 'current_variables', legacyMaxItems: 50 },
     { toolExport: 'openmeteoGetForecastTool', field: 'hourly_variables', legacyMaxItems: 50 },
+    { toolExport: 'openmeteoGetForecastTool', field: 'minutely_15_variables', legacyMaxItems: 50 },
     { toolExport: 'openmeteoGetForecastTool', field: 'daily_variables', legacyMaxItems: 50 },
     { toolExport: 'openmeteoGetForecastTool', field: 'models', legacyMaxItems: 57 },
     { toolExport: 'openmeteoGetHistoricalTool', field: 'hourly_variables', legacyMaxItems: 50 },
@@ -920,7 +938,7 @@ describe('advertised input schemas (#127)', () => {
     return await import('@/mcp-server/tools/definitions/index.js');
   }
 
-  it('omits maxItems on all 22 wrapped list fields by default', async () => {
+  it('omits maxItems on all 23 wrapped list fields by default', async () => {
     const tools = await loadTools(undefined);
     for (const { toolExport, field } of WRAPPED) {
       const tool = tools[toolExport];
@@ -937,7 +955,7 @@ describe('advertised input schemas (#127)', () => {
     }
   });
 
-  it('emits legacy maxItems on the 19 capped fields (ensemble models and the seasonal lists never had one) when OPENMETEO_CLAMP_LIMITS=false', async () => {
+  it('emits legacy maxItems on the 20 capped fields (ensemble models and the seasonal lists never had one) when OPENMETEO_CLAMP_LIMITS=false', async () => {
     const tools = await loadTools('false');
     for (const { toolExport, field, legacyMaxItems } of WRAPPED) {
       const tool = tools[toolExport];

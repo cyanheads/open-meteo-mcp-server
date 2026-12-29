@@ -67,7 +67,8 @@ const joinNames = (names: readonly string[]): string => names.join(' and ');
  *
  * The trigger is the requested names, not the response columns, so model and member
  * suffixes need no parsing. Pass every list the tool sends upstream that can carry a
- * tilted name (`hourly_variables`, and `current_variables` on the forecast tool).
+ * tilted name (`hourly_variables`, plus `minutely_15_variables` and `current_variables` on
+ * the forecast tool).
  */
 export function tiltNotice(
   plane: TiltPlane,

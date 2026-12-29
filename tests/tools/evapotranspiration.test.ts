@@ -11,9 +11,12 @@ import {
   describeWithheldEvapotranspiration,
   describeWithheldPreviewStart,
   type EvapotranspirationEnvelope,
+  hasNcepModel,
+  isNcepModel,
   maskEvapotranspiration,
   type WithheldValues,
   withFluxForEvapotranspiration,
+  withheldSources,
 } from '@/mcp-server/tools/evapotranspiration.js';
 
 /** `count` consecutive hourly ISO timestamps from `from`. */
@@ -107,6 +110,31 @@ const GFS_BOTH = [
   0,
   ...Array<null>(9).fill(null),
 ];
+
+describe('isNcepModel / hasNcepModel (#150)', () => {
+  it.each([
+    ['ncep_gfs_seamless', true],
+    ['ncep_hrrr_conus', true],
+    ['ncep_gefs025', true],
+    ['gfs_seamless', true],
+    ['gfs013', true],
+    ['best_match', false],
+    ['era5', false],
+    ['ecmwf_ifs', false],
+    ['dwd_icon_seamless', false],
+    ['cerra', false],
+  ])('classifies %s as %s', (model, expected) => {
+    expect(isNcepModel(model)).toBe(expected);
+  });
+
+  it('checks whether a model selection names any NCEP model', () => {
+    expect(hasNcepModel(undefined)).toBe(false);
+    expect(hasNcepModel([])).toBe(false);
+    expect(hasNcepModel(['best_match', 'era5', 'dwd_icon_seamless'])).toBe(false);
+    expect(hasNcepModel(['best_match', 'ncep_gfs_seamless'])).toBe(true);
+    expect(hasNcepModel(['dwd_icon_seamless', 'gfs_seamless'])).toBe(true);
+  });
+});
 
 describe('withFluxForEvapotranspiration (#143)', () => {
   it.each(['evapotranspiration', 'evapotranspiration_previous_day0'])(
@@ -392,8 +420,9 @@ describe('maskEvapotranspiration: hourly columns (#143)', () => {
     expect(withheld).toEqual([]);
   });
 
-  it('nulls nothing on an NCEP model once upstream returns its evaporation with ICON’s sign', () => {
-    // Constructed: the series Open-Meteo would answer after normalizing the sign on ingest.
+  it('nulls nothing on an NCEP model once upstream returns its evaporation with ICON’s sign, but still flags unverified condensation (#151)', () => {
+    // Constructed: values above 0 beside negative flux on a named NCEP model with no positive flux
+    // are left intact (never corrupting fixed upstream data), while carrying the condensation caveat.
     const evapotranspiration = [0, 0.03, 0.07, 0];
     const { data, withheld } = maskEvapotranspiration(
       hourlyEnvelope(hours(4, '2026-12-28T15:00'), {
@@ -404,7 +433,153 @@ describe('maskEvapotranspiration: hourly columns (#143)', () => {
       { hourly: true },
     );
     expect(data.hourly?.evapotranspiration).toEqual(evapotranspiration);
+    expect(withheld).toEqual([
+      {
+        cadence: 'hourly',
+        condensationLeft: true,
+        count: 0,
+        models: ['ncep_gfs_seamless'],
+        total: 4,
+      },
+    ]);
+  });
+
+  it('drops _archive_best_match flux beside an NCEP model without leaking (#150)', () => {
+    // Live capture shape: p2-archive-core-models + p3a-archive-ncep-gfs-repro on /v1/archive.
+    const envelope = {
+      hourly: {
+        time: hours(4, '2026-12-19T06:00'),
+        evapotranspiration_archive_best_match: [null, null, null, null],
+        latent_heat_flux_archive_best_match: [null, null, null, null],
+        evapotranspiration_ncep_gfs_seamless: [0, 0.01, 0, 0],
+        latent_heat_flux_ncep_gfs_seamless: [0, -6.9, 20.8, 55.6],
+      },
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_archive_best_match: 'undefined',
+        latent_heat_flux_archive_best_match: 'undefined',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+      },
+    };
+    const { covered, data, withheld } = maskEvapotranspiration(
+      envelope,
+      ['best_match', 'ncep_gfs_seamless'],
+      { hourly: true },
+    );
+    for (const step of [covered, data]) {
+      expect(Object.keys(step.hourly ?? {})).toEqual([
+        'time',
+        'evapotranspiration_archive_best_match',
+        'evapotranspiration_ncep_gfs_seamless',
+      ]);
+      expect(Object.keys(step.hourly_units ?? {})).toEqual([
+        'time',
+        'evapotranspiration_archive_best_match',
+        'evapotranspiration_ncep_gfs_seamless',
+      ]);
+    }
+    expect(data.hourly?.evapotranspiration_ncep_gfs_seamless).toEqual([0, null, null, null]);
+    expect(withheld).toEqual([
+      {
+        cadence: 'hourly',
+        count: 3,
+        firstRow: 1,
+        models: ['ncep_gfs_seamless'],
+        total: 4,
+      },
+    ]);
+  });
+
+  it('emits no notice on best_match with count === 0 even when values above 0 sit beside negative flux (European ICON rows)', () => {
+    // Characterization: European best_match is pure ICON for ~7.5 days (count === 0).
+    const { data, withheld } = maskEvapotranspiration(
+      hourlyEnvelope(hours(4, '2026-12-29T17:00'), {
+        evapotranspiration: [0.01, 0.03, 0.08, 0.05],
+        latent_heat_flux: [-6.9, -20.8, -55.6, -34.7],
+      }),
+      undefined,
+      { hourly: true },
+    );
+    expect(data.hourly?.evapotranspiration).toEqual([0.01, 0.03, 0.08, 0.05]);
     expect(withheld).toEqual([]);
+  });
+
+  it('keeps condensation-only hourly columns on named NCEP models when count === 0 (#151)', () => {
+    // Live capture slice: issue-151/captures/p5-fairbanks-gefs-ensemble.json (64.84, -147.72).
+    const { data, withheld } = maskEvapotranspiration(
+      hourlyEnvelope(hours(4, '2026-12-29T10:00'), {
+        evapotranspiration: [0, 0, 0, 0],
+        evapotranspiration_member01: [0, 0.01, 0.01, 0.01],
+        latent_heat_flux: [0, 0, 0, 0],
+        latent_heat_flux_member01: [0, -6.9, -6.9, -6.9],
+      }),
+      ['ncep_gefs025'],
+      { hourly: true },
+    );
+    expect(data.hourly?.evapotranspiration_member01).toEqual([0, 0.01, 0.01, 0.01]);
+    expect(withheld).toEqual([
+      {
+        cadence: 'hourly',
+        condensationLeft: true,
+        count: 0,
+        models: ['ncep_gefs025'],
+        total: 8,
+      },
+    ]);
+    expect(withheldSources(withheld).get('evapotranspiration')).toEqual(new Set(['ncep_gefs025']));
+  });
+
+  it('preserves condensation-only NCEP model B beside withheld NCEP model A in multi-model responses (#151)', () => {
+    const { data, withheld } = maskEvapotranspiration(
+      hourlyEnvelope(hours(3, '2026-12-29T10:00'), {
+        evapotranspiration_ncep_gfs_global: [0, 0.01, 0],
+        latent_heat_flux_ncep_gfs_global: [48.6, -6.9, 0],
+        evapotranspiration_ncep_hrrr_conus: [0, 0.01, 0],
+        latent_heat_flux_ncep_hrrr_conus: [0, -6.9, 0],
+      }),
+      ['ncep_gfs_global', 'ncep_hrrr_conus'],
+      { hourly: true },
+    );
+    expect(data.hourly?.evapotranspiration_ncep_gfs_global).toEqual([null, null, 0]);
+    expect(data.hourly?.evapotranspiration_ncep_hrrr_conus).toEqual([0, 0.01, 0]);
+    expect(withheld).toEqual([
+      {
+        cadence: 'hourly',
+        condensationModels: ['ncep_hrrr_conus'],
+        count: 2,
+        firstRow: 0,
+        models: ['ncep_gfs_global'],
+        total: 3,
+      },
+    ]);
+    expect(withheldSources(withheld).get('evapotranspiration')).toEqual(
+      new Set(['ncep_gfs_global', 'ncep_hrrr_conus']),
+    );
+  });
+
+  it('keeps unattributed plain condensation-only columns only when every candidate model is NCEP (#151)', () => {
+    const envelope = hourlyEnvelope(hours(3, '2026-12-29T10:00'), {
+      evapotranspiration: [0, 0.01, 0],
+      latent_heat_flux: [0, -6.9, 0],
+    });
+    const bothNcep = maskEvapotranspiration(envelope, ['ncep_hrrr_conus', 'gfs_seamless'], {
+      hourly: true,
+    });
+    expect(bothNcep.withheld).toEqual([
+      {
+        cadence: 'hourly',
+        condensationLeft: true,
+        count: 0,
+        models: ['ncep_hrrr_conus', 'gfs_seamless'],
+        total: 3,
+        unattributed: true,
+      },
+    ]);
+    const mixed = maskEvapotranspiration(envelope, ['ncep_hrrr_conus', 'dwd_icon_d2'], {
+      hourly: true,
+    });
+    expect(mixed.withheld).toEqual([]);
   });
 
   it('reads an inch column by the same signs', () => {
@@ -487,22 +662,139 @@ describe('maskEvapotranspiration: the current block (#143)', () => {
   const both = { current: true, hourly: false };
 
   it.each([
-    ['a 0 beside a positive flux on best_match', 0, 83.3, undefined, null, 1],
-    ['a 0 beside a positive flux on NCEP', 0, 83.3, ['ncep_gfs_seamless'], null, 1],
-    ['a 0 beside a positive flux on ICON', 0, 83.3, ['dwd_icon_seamless'], 0, 0],
-    ['evaporation from ICON through best_match', 0.03, -20.8, undefined, 0.03, 0],
-    ['a value above 0 on NCEP, with no column to sum', 0.01, -6.9, ['gfs013'], 0.01, 0],
-    ['a true 0', 0, 0, undefined, 0, 0],
-    ['a 0 beside a null flux', 0, null, ['dwd_icon_seamless'], null, 0],
-  ] as const)('%s', (_label, value, flux, models, expected, count) => {
+    ['a 0 beside a positive flux on best_match', 0, 83.3, undefined, null, 1, undefined],
+    ['a 0 beside a positive flux on NCEP', 0, 83.3, ['ncep_gfs_seamless'], null, 1, undefined],
+    ['a 0 beside a positive flux on ICON', 0, 83.3, ['dwd_icon_seamless'], 0, 0, undefined],
+    ['evaporation from ICON through best_match', 0.03, -20.8, undefined, 0.03, 0, undefined],
+    ['a value above 0 on NCEP, with no column to sum', 0.01, -6.9, ['gfs013'], 0.01, 0, true],
+    ['a true 0', 0, 0, undefined, 0, 0, undefined],
+    ['a 0 beside a null flux', 0, null, ['dwd_icon_seamless'], null, 0, undefined],
+  ] as const)('%s', (_label, value, flux, models, expected, count, condensationLeft) => {
     const { data, withheld } = maskEvapotranspiration(currentEnvelope(value, flux), models, both);
     expect(data).toEqual({
       current: { time: '2026-12-27T17:15', interval: 900, evapotranspiration: expected },
       current_units: { time: 'iso8601', interval: 'seconds', evapotranspiration: 'mm' },
     });
-    expect(withheld.map((block) => [block.cadence, block.count])).toEqual(
-      count === 0 ? [] : [['current', count]],
+    expect(withheld.map((block) => [block.cadence, block.count, block.condensationLeft])).toEqual(
+      count === 0 && !condensationLeft ? [] : [['current', count, condensationLeft]],
     );
+  });
+
+  it('nulls current condensation on a named NCEP model when hourly flux sums above 0, keeping covered intact (#151)', () => {
+    // Live capture: issue-151/captures/p1-yellowstone-gfs.json (44.5, -110.6, 2026-12-29T14:00Z).
+    const { covered, data, withheld } = maskEvapotranspiration(
+      {
+        ...currentEnvelope(0.02, -13.9),
+        ...hourlyEnvelope(hours(3, '2026-12-29T14:00'), {
+          evapotranspiration: [0.02, 0, 0],
+          latent_heat_flux: [-13.9, 0, 48.6],
+        }),
+      },
+      ['ncep_gfs_seamless'],
+      { current: true, hourly: true },
+    );
+    expect(data.current?.evapotranspiration).toBeNull();
+    expect(covered.current?.evapotranspiration).toBe(0.02);
+    expect(data.hourly?.evapotranspiration).toEqual([null, 0, null]);
+    expect(withheld).toEqual([
+      { cadence: 'hourly', count: 2, firstRow: 0, models: ['ncep_gfs_seamless'], total: 3 },
+      { cadence: 'current', count: 1, firstRow: 0, models: ['ncep_gfs_seamless'], total: 1 },
+    ]);
+  });
+
+  it('uses repeated-model suffixed hourly flux or flux-only hourly blocks to prove current sign (#151)', () => {
+    // Repeated single model allowed by current_multi_model returns suffixed hourly columns beside plain current.
+    const repeated = maskEvapotranspiration(
+      {
+        ...currentEnvelope(0.02, -13.9),
+        ...hourlyEnvelope(hours(2, '2026-12-29T14:00'), {
+          evapotranspiration_ncep_gfs_seamless: [0.02, 0],
+          latent_heat_flux_ncep_gfs_seamless: [-13.9, 48.6],
+        }),
+      },
+      ['ncep_gfs_seamless', 'ncep_gfs_seamless'],
+      { current: true, hourly: true },
+    );
+    expect(repeated.data.current?.evapotranspiration).toBeNull();
+    expect(repeated.covered.current?.evapotranspiration).toBe(0.02);
+    expect(repeated.withheld.find((b) => b.cadence === 'current')).toEqual({
+      cadence: 'current',
+      count: 1,
+      firstRow: 0,
+      models: ['ncep_gfs_seamless'],
+      total: 1,
+    });
+
+    // Hourly requested only latent_heat_flux (without hourly evapotranspiration).
+    const fluxOnly = maskEvapotranspiration(
+      {
+        ...currentEnvelope(0.02, -13.9),
+        ...hourlyEnvelope(hours(2, '2026-12-29T14:00'), {
+          latent_heat_flux: [-13.9, 48.6],
+        }),
+      },
+      ['ncep_gfs_seamless'],
+      { current: true, hourly: false },
+    );
+    expect(fluxOnly.data.current?.evapotranspiration).toBeNull();
+    expect(fluxOnly.covered.current?.evapotranspiration).toBe(0.02);
+    expect(fluxOnly.withheld).toEqual([
+      { cadence: 'current', count: 1, firstRow: 0, models: ['ncep_gfs_seamless'], total: 1 },
+    ]);
+  });
+
+  it('never nulls current > 0 on best_match, ICON, or NCEP with hourly netFlux <= 0 (#151)', () => {
+    const hourlyPositive = hourlyEnvelope(hours(2, '2026-12-29T14:00'), {
+      evapotranspiration: [0.02, 0],
+      latent_heat_flux: [-13.9, 48.6],
+    });
+    // best_match: European ICON current beside GFS hourly must NEVER null current.
+    const blend = maskEvapotranspiration(
+      { ...currentEnvelope(0.02, -13.9), ...hourlyPositive },
+      undefined,
+      { current: true, hourly: true },
+    );
+    expect(blend.data.current?.evapotranspiration).toBe(0.02);
+    expect(blend.withheld.map(({ cadence }) => cadence)).toEqual(['hourly']);
+
+    // ICON: right sign, never touched.
+    const icon = maskEvapotranspiration(
+      { ...currentEnvelope(0.02, -13.9), ...hourlyPositive },
+      ['dwd_icon_seamless'],
+      { current: true, hourly: true },
+    );
+    expect(icon.data.current?.evapotranspiration).toBe(0.02);
+    expect(icon.withheld).toEqual([]);
+
+    // NCEP when hourly netFlux <= 0: current stays non-null, with condensation caveat.
+    const netNeg = maskEvapotranspiration(
+      {
+        ...currentEnvelope(0.02, -13.9),
+        ...hourlyEnvelope(hours(2, '2026-12-29T14:00'), {
+          evapotranspiration: [0.02, 0],
+          latent_heat_flux: [-13.9, 0],
+        }),
+      },
+      ['ncep_gfs_seamless'],
+      { current: true, hourly: true },
+    );
+    expect(netNeg.data.current?.evapotranspiration).toBe(0.02);
+    expect(netNeg.withheld).toEqual([
+      {
+        cadence: 'hourly',
+        condensationLeft: true,
+        count: 0,
+        models: ['ncep_gfs_seamless'],
+        total: 2,
+      },
+      {
+        cadence: 'current',
+        condensationLeft: true,
+        count: 0,
+        models: ['ncep_gfs_seamless'],
+        total: 1,
+      },
+    ]);
   });
 
   it('keeps the withheld value in what the coverage notices read', () => {
@@ -552,15 +844,33 @@ describe('describeWithheldEvapotranspiration (#143)', () => {
 
   it('counts the hourly values, gives the reason, and names what to read on the forecast tool', () => {
     expect(
-      describeWithheldEvapotranspiration([hourlyWithheld()], undefined, 'dwd_icon_seamless'),
+      describeWithheldEvapotranspiration(
+        [hourlyWithheld()],
+        undefined,
+        'dwd_icon_seamless (about 7 days ahead)',
+      ),
     ).toBe(
       '291 of 384 hourly evapotranspiration values are withheld as null: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models, which best_match mixes in without saying where, send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux from ncep_gfs_seamless instead (the raw flux, where positive is evaporation and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (about 7 days ahead), or et0_fao_evapotranspiration (for a reference grass surface).',
     );
   });
 
+  it('uses the caller’s qualifier on correctModel without hardcoding a forecast horizon (#150)', () => {
+    const sentence = describeWithheldEvapotranspiration(
+      [hourlyWithheld({ count: 30, models: ['ncep_gfs_seamless'], total: 72 })],
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (from November 2022 on)',
+    );
+    expect(sentence).toContain('evapotranspiration from dwd_icon_seamless (from November 2022 on)');
+    expect(sentence).not.toContain('about 7 days ahead');
+  });
+
   it('says that condensation can be among the values above 0 it leaves', () => {
     const sentence = (block: Partial<WithheldValues>) =>
-      describeWithheldEvapotranspiration([hourlyWithheld(block)], undefined, 'dwd_icon_seamless');
+      describeWithheldEvapotranspiration(
+        [hourlyWithheld(block)],
+        undefined,
+        'dwd_icon_seamless (about 7 days ahead)',
+      );
     expect(sentence({ condensationLeft: true })).toContain(
       'and their condensation as evaporation. Values above 0 left in the same columns can be that condensation. Read latent_heat_flux',
     );
@@ -575,6 +885,155 @@ describe('describeWithheldEvapotranspiration (#143)', () => {
       ),
     ).toBe(
       '6751 of 7657 hourly evapotranspiration values are withheld as null: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour) or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+  });
+
+  it('emits dedicated condensation-only notices and never "0 of N ... withheld" (#151)', () => {
+    const currentOnly = describeWithheldEvapotranspiration(
+      [
+        {
+          cadence: 'current',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gfs_seamless'],
+          total: 1,
+        },
+      ],
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(currentOnly).toBe(
+      'The current evapotranspiration value is left in place but can be condensation rather than evaporation: Open-Meteo computes it from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (about 7 days ahead), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(currentOnly).not.toMatch(/0 of \d+/);
+
+    const hourlySingle = describeWithheldEvapotranspiration(
+      [
+        {
+          cadence: 'hourly',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gefs025'],
+          total: 744,
+        },
+      ],
+      ['ncep_gefs025'],
+    );
+    expect(hourlySingle).toBe(
+      'Hourly evapotranspiration values above 0 are left in place but can be condensation rather than evaporation: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour) or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+
+    const hourlyMulti = describeWithheldEvapotranspiration(
+      [
+        {
+          cadence: 'hourly',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_hrrr_conus'],
+          total: 24,
+        },
+      ],
+      ['ncep_hrrr_conus', 'dwd_icon_seamless'],
+      'dwd_icon_seamless (from November 2022 on)',
+    );
+    expect(hourlyMulti).toMatch(
+      /^Hourly evapotranspiration values above 0 from ncep_hrrr_conus are left in place but can be condensation rather than evaporation: /,
+    );
+    expect(hourlyMulti).toContain('dwd_icon_seamless (from November 2022 on)');
+
+    const bothCondensation = describeWithheldEvapotranspiration(
+      [
+        {
+          cadence: 'hourly',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gfs_seamless'],
+          total: 24,
+        },
+        {
+          cadence: 'current',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gfs_seamless'],
+          total: 1,
+        },
+      ],
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(bothCondensation).toMatch(
+      /^Hourly evapotranspiration values above 0 and the current one are left in place but can be condensation rather than evaporation: /,
+    );
+
+    // Multi-model: one model withheld (count > 0), another condensation-only (condensationModels).
+    const mixedModels = describeWithheldEvapotranspiration(
+      [
+        hourlyWithheld({
+          condensationModels: ['ncep_hrrr_conus'],
+          count: 10,
+          models: ['ncep_gfs_global'],
+          total: 24,
+        }),
+      ],
+      ['ncep_gfs_global', 'ncep_hrrr_conus'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(mixedModels).toContain(
+      '10 of 24 hourly evapotranspiration values from ncep_gfs_global are withheld as null:',
+    );
+    expect(mixedModels).toContain(
+      'Values above 0 in hourly evapotranspiration from ncep_hrrr_conus can be that condensation.',
+    );
+
+    // Mixed cadences: current withheld + hourly condensation-only (must never say "0 of 24 withheld").
+    const currentWithheldHourlyCond = describeWithheldEvapotranspiration(
+      [
+        {
+          cadence: 'hourly',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gfs_seamless'],
+          total: 24,
+        },
+        { ...CURRENT_WITHHELD, models: ['ncep_gfs_seamless'] },
+      ],
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(currentWithheldHourlyCond).toMatch(
+      /^The current evapotranspiration value is withheld as null: /,
+    );
+    expect(currentWithheldHourlyCond).toContain(
+      'Hourly evapotranspiration values above 0 can be that condensation.',
+    );
+    expect(currentWithheldHourlyCond).not.toMatch(/0 of \d+/);
+
+    // Mixed cadences: hourly withheld (netFlux <= 0) + current condensation-only (must never claim current is withheld).
+    const hourlyWithheldCurrentCond = describeWithheldEvapotranspiration(
+      [
+        hourlyWithheld({
+          condensationLeft: true,
+          count: 10,
+          models: ['ncep_gfs_seamless'],
+          total: 24,
+        }),
+        {
+          cadence: 'current',
+          condensationLeft: true,
+          count: 0,
+          models: ['ncep_gfs_seamless'],
+          total: 1,
+        },
+      ],
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(hourlyWithheldCurrentCond).toMatch(
+      /^10 of 24 hourly evapotranspiration values are withheld as null: /,
+    );
+    expect(hourlyWithheldCurrentCond).not.toContain('and the current one are withheld');
+    expect(hourlyWithheldCurrentCond).toContain(
+      'Values above 0 left in the same columns and the current evapotranspiration value can be that condensation.',
     );
   });
 
@@ -607,7 +1066,11 @@ describe('describeWithheldEvapotranspiration (#143)', () => {
       '291 of 384 hourly evapotranspiration values are withheld as null: ',
     ],
   ])('opens on what was withheld (%#)', (withheld, models, opening) => {
-    const sentence = describeWithheldEvapotranspiration(withheld, models, 'dwd_icon_seamless');
+    const sentence = describeWithheldEvapotranspiration(
+      withheld,
+      models,
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
     expect(sentence?.slice(0, opening.length)).toBe(opening);
   });
 });
@@ -633,8 +1096,211 @@ describe('describeWithheldPreviewStart (#143)', () => {
     ['the preview starts on the first row', [hourlyWithheld({ firstRow: 0 })], rows, rows],
     ['the skipped rows hold none', [hourlyWithheld({ firstRow: 4 })], rows, rows.slice(4)],
     ['only the current value was withheld', [CURRENT_WITHHELD], rows, rows.slice(4)],
+    [
+      'only condensation-only hourly values exist (count === 0)',
+      [
+        {
+          cadence: 'hourly' as const,
+          condensationLeft: true as const,
+          count: 0,
+          models: ['ncep_gefs025'],
+          total: 10,
+        },
+      ],
+      rows,
+      rows.slice(4),
+    ],
     ['there are no hourly rows', [CURRENT_WITHHELD], undefined, undefined],
   ])('says nothing when %s', (_label, withheld, hourly, preview) => {
     expect(describeWithheldPreviewStart(withheld, hourly, preview)).toBeUndefined();
+  });
+});
+
+describe('minutely_15 evapotranspiration masking (#155)', () => {
+  const m15Times = (count: number, from = '2026-12-29T00:00'): string[] => {
+    const start = Date.parse(`${from}:00Z`);
+    return Array.from({ length: count }, (_, i) =>
+      new Date(start + i * 900_000).toISOString().slice(0, 16),
+    );
+  };
+
+  /** Live capture: issue-155/captures/m8a-yellowstone-m15-gfs-et.json (ncep_gfs_seamless, 96 rows). */
+  const YELLOWSTONE_GFS_M15 = {
+    time: m15Times(96, '2026-12-29T00:00'),
+    evapotranspiration: [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01,
+      0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0, 0, 0, 0, 0, 0.01, 0.01, 0.01, 0.01, 0.01,
+      0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0, 0, 0, 0, 0, 0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02,
+      0.01, 0.01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    latent_heat_flux: [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9,
+      -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, 0, 0, 0, 0, 0, -6.9, -6.9, -6.9, -6.9, -6.9,
+      -6.9, -6.9, -6.9, -6.9, -6.9, -6.9, 0, 0, 0, 0, 0, -6.9, -6.9, -6.9, -13.9, -13.9, -13.9,
+      -13.9, -6.9, -6.9, 0, 0, 6.9, 6.9, 6.9, 6.9, 13.9, 13.9, 20.8, 27.8, 34.7, 41.7, 48.6, 55.6,
+      62.5, 69.4, 76.4, 83.3, 83.3, 83.3, 83.3, 83.3, 76.4, 76.4, 69.4, 62.5, 62.5, 55.6, 48.6,
+      41.7, 34.7, 27.8, 20.8, 13.9, 13.9, 6.9,
+    ],
+  };
+
+  /** Live capture slice: issue-155/captures/m8b-hamburg-m15-icon-et.json (dwd_icon_seamless). */
+  const HAMBURG_ICON_M15 = {
+    time: m15Times(8, '2026-12-29T00:00'),
+    evapotranspiration: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+    latent_heat_flux: [-13.9, -13.9, -13.9, -13.9, -13.9, -13.9, -13.9, -13.9],
+  };
+
+  it('nulls both reversed-sign evaporation (rule 2) and condensation (rule 3) on Yellowstone GFS minutely_15 and drops added flux', () => {
+    const envelope: EvapotranspirationEnvelope = {
+      minutely_15: YELLOWSTONE_GFS_M15,
+      minutely_15_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+    };
+
+    const { covered, data, withheld } = maskEvapotranspiration(envelope, ['ncep_gfs_seamless'], {
+      hourly: false,
+      minutely_15: true,
+    });
+
+    // Rule 1 touches nothing because flux is non-null throughout; rules 2 (34) + 3 (36) null 70 of 96.
+    expect(covered.minutely_15?.evapotranspiration).toEqual(YELLOWSTONE_GFS_M15.evapotranspiration);
+    expect(data.minutely_15?.latent_heat_flux).toBeUndefined();
+    expect(data.minutely_15_units?.latent_heat_flux).toBeUndefined();
+    const nulled = (data.minutely_15?.evapotranspiration ?? []).filter((v) => v === null).length;
+    expect(nulled).toBe(70);
+    expect(withheld).toEqual([
+      {
+        cadence: 'minutely_15',
+        count: 70,
+        firstRow: 14,
+        models: ['ncep_gfs_seamless'],
+        total: 96,
+      },
+    ]);
+    expect(withheldSources(withheld).get('evapotranspiration')).toEqual(
+      new Set(['ncep_gfs_seamless']),
+    );
+    const notice = describeWithheldEvapotranspiration(
+      withheld,
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(notice).toMatch(
+      /^70 of 96 15-minute evapotranspiration values are withheld as null: Open-Meteo computes them/,
+    );
+  });
+
+  it('leaves Hamburg ICON minutely_15 evapotranspiration untouched (right sign)', () => {
+    const envelope: EvapotranspirationEnvelope = {
+      minutely_15: HAMBURG_ICON_M15,
+      minutely_15_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+    };
+
+    const { data, withheld } = maskEvapotranspiration(envelope, ['dwd_icon_seamless'], {
+      hourly: false,
+      minutely_15: false,
+    });
+
+    expect(withheld).toEqual([]);
+    expect(data.minutely_15?.evapotranspiration).toEqual(HAMBURG_ICON_M15.evapotranspiration);
+    expect(data.minutely_15?.latent_heat_flux).toEqual(HAMBURG_ICON_M15.latent_heat_flux);
+  });
+
+  it('applies rule 1 (0 with null flux) in both covered and data for minutely_15', () => {
+    const envelope: EvapotranspirationEnvelope = {
+      minutely_15: {
+        time: m15Times(2),
+        evapotranspiration: [0, 0.02],
+        latent_heat_flux: [null, -13.9],
+      },
+      minutely_15_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+    };
+
+    const { covered, data, withheld } = maskEvapotranspiration(envelope, ['dwd_icon_seamless'], {
+      hourly: false,
+      minutely_15: true,
+    });
+
+    expect(covered.minutely_15?.evapotranspiration).toEqual([null, 0.02]);
+    expect(data.minutely_15?.evapotranspiration).toEqual([null, 0.02]);
+    expect(withheld).toEqual([]);
+  });
+
+  it('hands off reversed sign from minutely_15 to current on a named NCEP model (#151 + #155)', () => {
+    const envelope: EvapotranspirationEnvelope = {
+      minutely_15: YELLOWSTONE_GFS_M15,
+      minutely_15_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      ...currentEnvelope(0.01, -6.9),
+    };
+
+    const { data, withheld } = maskEvapotranspiration(envelope, ['ncep_gfs_seamless'], {
+      current: true,
+      hourly: false,
+      minutely_15: true,
+    });
+
+    expect(data.current?.evapotranspiration).toBeNull();
+    expect(data.current?.latent_heat_flux).toBeUndefined();
+    expect(withheld).toHaveLength(2);
+    const notice = describeWithheldEvapotranspiration(
+      withheld,
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(notice).toMatch(
+      /^70 of 96 15-minute evapotranspiration values and the current one are withheld as null: /,
+    );
+  });
+
+  it('keeps net-condensation NCEP minutely_15 + current values in place with a 15-minute condensation notice (#151 + #155)', () => {
+    const envelope: EvapotranspirationEnvelope = {
+      minutely_15: {
+        time: m15Times(4),
+        evapotranspiration: [0.01, 0.01, 0.01, 0.01],
+        latent_heat_flux: [-6.9, -6.9, -6.9, -6.9],
+      },
+      minutely_15_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      ...currentEnvelope(0.01, -6.9),
+    };
+
+    const { data, withheld } = maskEvapotranspiration(envelope, ['ncep_gfs_seamless'], {
+      current: true,
+      hourly: false,
+      minutely_15: true,
+    });
+
+    expect(data.minutely_15?.evapotranspiration).toEqual([0.01, 0.01, 0.01, 0.01]);
+    expect(data.current?.evapotranspiration).toBe(0.01);
+    expect(withheldSources(withheld).get('evapotranspiration')).toEqual(
+      new Set(['ncep_gfs_seamless']),
+    );
+    const notice = describeWithheldEvapotranspiration(
+      withheld,
+      ['ncep_gfs_seamless'],
+      'dwd_icon_seamless (about 7 days ahead)',
+    );
+    expect(notice).toMatch(
+      /^15-minute evapotranspiration values above 0 and the current one are left in place but can be condensation rather than evaporation: /,
+    );
+  });
+
+  it('words describeWithheldPreviewStart with 15-minute cadence when withheld rows are skipped', () => {
+    const m15Rows = m15Times(10).map((time) => ({ time }));
+    const block: WithheldValues = {
+      cadence: 'minutely_15',
+      count: 4,
+      firstRow: 0,
+      models: ['ncep_gfs_seamless'],
+      total: 10,
+    };
+
+    expect(describeWithheldPreviewStart([block], m15Rows, m15Rows.slice(4, 7), 'minutely_15')).toBe(
+      'The 15-minute preview starts at 2026-12-29T01:00: the 4 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(describeWithheldPreviewStart([block], m15Rows, m15Rows.slice(1, 7), 'minutely_15')).toBe(
+      'The 15-minute preview starts at 2026-12-29T00:15: the 1 row before it holds no model value once evapotranspiration is withheld.',
+    );
+    // Default cadence ('hourly') does not fire on a minutely_15 block.
+    expect(describeWithheldPreviewStart([block], m15Rows, m15Rows.slice(4, 7))).toBeUndefined();
   });
 });

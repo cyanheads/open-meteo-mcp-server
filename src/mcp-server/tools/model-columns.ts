@@ -26,7 +26,7 @@ export interface ColumnSource {
  * `<variable>_marine_best_match`, where the forecast endpoint names them
  * `<variable>_best_match`.
  */
-function modelSuffixes(model: string): readonly string[] {
+export function modelSuffixes(model: string): readonly string[] {
   return model === 'best_match'
     ? ['_best_match', '_archive_best_match', '_marine_best_match']
     : [`_${model}`];

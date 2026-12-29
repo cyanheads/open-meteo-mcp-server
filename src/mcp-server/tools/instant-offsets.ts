@@ -35,7 +35,7 @@
 import type { ColumnarBlock, CurrentBlock, UnitsMap } from '@/services/open-meteo/types.js';
 import { DAY_MS } from './date-runs.js';
 
-/** The envelope fields {@link applyInstantOffsets} reads; it rewrites `hourly`, `daily`, and `current`. */
+/** The envelope fields {@link applyInstantOffsets} reads; it rewrites `hourly`, `minutely_15`, `daily`, and `current`. */
 export interface TimedEnvelope {
   /**
    * When Open-Meteo produced the response — not an upstream field: the service reads it
@@ -47,6 +47,7 @@ export interface TimedEnvelope {
   daily?: ColumnarBlock;
   daily_units?: UnitsMap;
   hourly?: ColumnarBlock;
+  minutely_15?: ColumnarBlock;
   /** The zone upstream echoed — what offsets are resolved in, never the caller's input. */
   timezone: string;
   utc_offset_seconds: number;
@@ -291,6 +292,12 @@ function withInstants<E extends TimedEnvelope>(
     ...envelope,
     ...(envelope.hourly && {
       hourly: { ...envelope.hourly, time: envelope.hourly.time.map(render('hourly.time')) },
+    }),
+    ...(envelope.minutely_15 && {
+      minutely_15: {
+        ...envelope.minutely_15,
+        time: envelope.minutely_15.time.map(render('minutely_15.time')),
+      },
     }),
     ...(envelope.daily && {
       daily: withInstantColumns(envelope.daily, envelope.daily_units, render),

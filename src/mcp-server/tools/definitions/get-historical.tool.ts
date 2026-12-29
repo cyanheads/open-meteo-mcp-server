@@ -12,11 +12,30 @@ import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvas } from '@/services/canvas-accessor.js';
 import { getOpenMeteoService } from '@/services/open-meteo/open-meteo-service.js';
+import {
+  hasSatelliteRadiationModel,
+  isSatelliteRadiationModel,
+  usesSatelliteRadiationHost,
+} from '@/services/open-meteo/satellite-radiation.js';
 import { toUnitsMap } from '@/services/open-meteo/types.js';
 import { CalendarDateSchema } from '../date-input.js';
 import { elevationInput, elevationOutput } from '../elevation-input.js';
+import {
+  describeWithheldEvapotranspiration,
+  describeWithheldPreviewStart,
+  hasNcepModel,
+  maskEvapotranspiration,
+  withFluxForEvapotranspiration,
+  withheldSources,
+} from '../evapotranspiration.js';
 import { applyInstantOffsets } from '../instant-offsets.js';
-import { ARCHIVE_MODEL_LIST, ARCHIVE_MODEL_NAMES } from '../model-catalog.js';
+import {
+  ARCHIVE_MODEL_LIST,
+  ARCHIVED_FORECAST_MODEL_LIST,
+  HISTORICAL_MODEL_NAMES,
+  SATELLITE_RADIATION_MODEL_LIST,
+} from '../model-catalog.js';
+import { columnSource, type RequestedColumns } from '../model-columns.js';
 import { describeMoonlessRows } from '../moon-events.js';
 import { cleanNames, findDelimiterOnlyError, nameList, noteOverFormerCap } from '../name-input.js';
 import { readPolarDays, withBothSunEvents } from '../polar-days.js';
@@ -89,32 +108,89 @@ const DEFAULT_TIMEZONE = 'auto';
 const FORMER_VARIABLE_CAP = 50;
 const FORMER_MODEL_CAP = 8;
 
+/**
+ * Notice when a request names a satellite radiation model alongside any model other than
+ * `era5`: `getHistorical()` keeps such mixes on `archive-api` because `satellite-api` nulls
+ * `ecmwf_ifs` temperature and diverges on `ncep_gfs_seamless`, while `archive-api` returns
+ * nulls for `noaa_goes19` and recent satellite days.
+ */
+function describeMixedSatelliteModels(models: readonly string[] | undefined): string | undefined {
+  if (!hasSatelliteRadiationModel(models) || usesSatelliteRadiationHost(models)) return;
+  const unique = [...new Set(models)];
+  const satellite = unique.filter(isSatelliteRadiationModel);
+  const nonEra5 = unique.filter((model) => !isSatelliteRadiationModel(model) && model !== 'era5');
+  return `This request stayed on the Open-Meteo archive host instead of routing to the Satellite Radiation API because it mixed satellite radiation ${satellite.length === 1 ? 'model' : 'models'} (${satellite.join(', ')}) with ${nonEra5.join(', ')} — the archive host returns nulls for noaa_goes19 and recent satellite days, while the Satellite Radiation API only serves satellite models alongside era5 cleanly. Request satellite radiation models separately, or pair them with era5 alone, to reach the Satellite Radiation API.`;
+}
+
+/**
+ * Splits `"undefined"`-unit columns into those owned by a satellite radiation model (plain
+ * columns when every requested model is a satellite model, or `<variable>_<satModel>`
+ * suffixed columns) and all other columns, so the radiation-only notice and
+ * {@link describeUnservedColumns} never report the same column twice.
+ */
+function partitionSatelliteUndefinedColumns(
+  columns: readonly string[],
+  selection: RequestedColumns,
+): {
+  readonly other: string[];
+  readonly satellite: string[];
+  readonly satelliteModels: string[];
+} {
+  const requested = selection.models ?? [];
+  const allSatellite = requested.length > 0 && requested.every(isSatelliteRadiationModel);
+  const satellite: string[] = [];
+  const other: string[] = [];
+  const attributedModels = new Set<string>();
+  for (const column of columns) {
+    const source = columnSource(column, selection);
+    if (source !== undefined) {
+      if (isSatelliteRadiationModel(source.model)) {
+        satellite.push(column);
+        attributedModels.add(source.model);
+      } else {
+        other.push(column);
+      }
+    } else if (allSatellite) {
+      satellite.push(column);
+    } else {
+      other.push(column);
+    }
+  }
+  const satelliteModels =
+    attributedModels.size > 0
+      ? [...attributedModels]
+      : [...new Set(requested)].filter(isSatelliteRadiationModel);
+  return { other, satellite, satelliteModels };
+}
+
+/**
+ * Notice for satellite-owned `"undefined"`-unit columns: satellite radiation models carry
+ * solar irradiance variables only, so non-radiation weather variables belong on a reanalysis
+ * model rather than another tool.
+ */
+function describeSatelliteRadiationUnserved(
+  columns: readonly string[],
+  satelliteModels: readonly string[],
+): string | undefined {
+  if (columns.length === 0) return;
+  const subject =
+    satelliteModels.length === 1
+      ? `the satellite radiation model (${satelliteModels[0]}) carries`
+      : `satellite radiation models (${satelliteModels.join(', ')}) carry`;
+  return `${columns.join(', ')} returned no data — Open-Meteo reported the unit as "undefined" because ${subject} solar radiation variables only (shortwave, direct, diffuse, DNI, tilted, terrestrial, sunshine_duration). For other weather variables, read them from a reanalysis model (era5, era5_seamless, or omit models for Best Match).`;
+}
+
 export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
-  description:
-    'Historical weather from the Open-Meteo reanalysis archive (1940–present). Requires ' +
-    'start_date and end_date (ISO 8601 date, e.g., "2024-07-01"). With models omitted the ' +
-    'archive answers from Best Match, which blends IFS HRES, ERA5, and ERA5-Land seamlessly — ' +
-    'so the source varies by date and no single update lag describes the response. Set models ' +
-    'to pin a consistent source for a multi-decade series: the ERA5 family updates daily with ' +
-    'about a week of delay, while IFS HRES has none, so for the last week either request ' +
-    `models: ["ecmwf_ifs"] or use openmeteo_get_forecast with past_days. Available models: ${ARCHIVE_MODEL_LIST}. ` +
-    'Uses the same variable names as the forecast API for direct comparison. Large date ranges ' +
-    '(multi-year hourly) produce thousands of records — these spill to a DataCanvas when canvas ' +
-    'is enabled, returning canvas_id and table_name with truncated: true; inspect the staged ' +
-    'columns with openmeteo_dataframe_describe, then query the full set with ' +
-    'openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller ' +
-    'inline-sized results on a canvas too (returning all rows with truncated: false alongside ' +
-    'canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. ' +
-    'At least one of hourly_variables or daily_variables is required.',
+  description: `Historical weather from the Open-Meteo archive (1940–present). Requires start_date and end_date (ISO 8601 date, e.g., "2024-07-01"). With models omitted the archive answers from Best Match, which blends IFS HRES, ERA5, and ERA5-Land seamlessly — so the source varies by date and no single update lag describes the response. Set models to pin a consistent source for a multi-decade series: the ERA5 family updates daily with about a week of delay, while IFS HRES has none, so for the last week either request models: ["ecmwf_ifs"] or use openmeteo_get_forecast with past_days. Reanalysis models: ${ARCHIVE_MODEL_LIST}. Archived forecast models (for forecast-only variables reanalysis lacks past 92 days, such as cape, visibility, uv_index, precipitation_probability, lifted_index, and freezing_level_height): ${ARCHIVED_FORECAST_MODEL_LIST}. Satellite radiation models (measured solar irradiance, radiation variables only, 1983–present — routes automatically to Open-Meteo's Satellite Radiation API when requested alone or paired with era5 alone; mixing with other models stays on the archive host): ${SATELLITE_RADIATION_MODEL_LIST}. Uses the same variable names as the forecast API for direct comparison. Large date ranges (multi-year hourly) produce thousands of records — these spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true; inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. At least one of hourly_variables or daily_variables is required.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
     {
       reason: 'date_out_of_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'start_date predates 1940-01-01, or end_date falls after the last day the archive accepts (about today, whatever models selects), which upstream rejects with a message naming that day.',
+      when: 'start_date predates the endpoint floor (1940-01-01 on the reanalysis archive, or 1983-01-01 when routed to Open-Meteo’s Satellite Radiation API), or end_date falls after the last day the endpoint accepts (about today, whatever models selects), which upstream rejects with a message naming that day.',
       recovery:
-        'Keep start_date on or after 1940-01-01 and end_date on or before the last day the archive accepts — about today, and named in the message when end_date was the one rejected — then retry. For days after today, use openmeteo_get_forecast instead.',
+        'Keep start_date on or after 1940-01-01 (or 1983-01-01 for satellite radiation models) and end_date on or before the last day the endpoint accepts — about today, and named in the message when end_date was the one rejected — then retry. For days after today, use openmeteo_get_forecast instead.',
       retryable: false,
     },
     {
@@ -134,8 +210,8 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     {
       reason: 'invalid_variable',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An unknown variable name or unsupported archive model was requested.',
-      recovery: variableOrModelRecovery(VARIABLE_RECOVERY, ARCHIVE_MODEL_NAMES),
+      when: 'An unknown variable name or unsupported historical model was requested.',
+      recovery: variableOrModelRecovery(VARIABLE_RECOVERY, HISTORICAL_MODEL_NAMES),
       retryable: false,
     },
     {
@@ -186,7 +262,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     longitude: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
     elevation: elevationInput,
     start_date: CalendarDateSchema.describe(
-      'Start date (YYYY-MM-DD, e.g., "2024-07-01"). The archive covers from 1940-01-01; how close to today it reaches depends on the model — the ERA5 family runs about a week behind, IFS HRES is current.',
+      'Start date (YYYY-MM-DD, e.g., "2024-07-01"). The reanalysis archive covers from 1940-01-01 (satellite radiation models from 1983-01-01, archived forecast models from their listed start months); how close to today it reaches depends on the model — the ERA5 family runs about a week behind, IFS HRES is current.',
     ),
     end_date: CalendarDateSchema.describe(
       'End date (YYYY-MM-DD, inclusive). Must be on or after start_date. For the last few days, either request models: ["ecmwf_ifs"] or use openmeteo_get_forecast with past_days.',
@@ -198,7 +274,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       'Daily summary variables (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum", "wind_speed_10m_max"]). Daily names only — an hourly name such as cloud_cover or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary of an hourly variable use its published aggregate (cloud_cover_max, cloud_cover_mean, cloud_cover_min). moonrise, moonset, and moon_phase are daily names too; moon_phase runs from 0 to 1, where 0 and 1 are the new moon, 0.25 first quarter, 0.5 full, and 0.75 last quarter. At least one of hourly_variables or daily_variables required.',
     ),
     models: nameList(FORMER_MODEL_CAP).describe(
-      `Archive models to read from: ${ARCHIVE_MODEL_LIST}. Omit to use Open-Meteo's Best Match default, which blends IFS HRES, ERA5, and ERA5-Land — pin a model instead when a consistent source matters across the range. With 2+ models each variable column is suffixed with the model name. cerra covers Europe only: requested alone elsewhere it is rejected as a coverage gap, and beside another model the archive drops it and the notice says so. A name outside this list is sent upstream rather than rejected here.`,
+      `Models to read from. Omit to use Open-Meteo's Best Match default, which blends IFS HRES, ERA5, and ERA5-Land — pin a model instead when a consistent source matters across the range. Reanalysis models: ${ARCHIVE_MODEL_LIST}. Archived forecast models (for forecast-only variables reanalysis lacks past 92 days, such as cape, visibility, uv_index, precipitation_probability, lifted_index, and freezing_level_height): ${ARCHIVED_FORECAST_MODEL_LIST}. Satellite radiation models (measured solar irradiance, radiation variables only, 1983–present — routed to Open-Meteo's Satellite Radiation API when requested alone or paired with era5 alone; mixing with other models stays on the archive host): ${SATELLITE_RADIATION_MODEL_LIST}. With 2+ models each variable column is suffixed with the model name. Regional models (cerra, ncep_hrrr_conus, dwd_icon_d2, and the satellite models outside their footprints) are rejected as a coverage gap when requested alone outside their domain, and dropped beside a covering model with a notice. A name outside these lists is sent upstream rather than rejected here.`,
     ),
     temperature_unit: z
       .enum(['celsius', 'fahrenheit'])
@@ -324,7 +400,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: columns the archive returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models the archive left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data — in place of those causes when its data ended before the window; archive rows past the time Open-Meteo answered (or daily rows for the in-progress or future local day) that carry forecast values rather than historical observations; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: a mixed-model routing note when a satellite radiation model was paired with any model other than era5 (staying on the archive host instead of Open-Meteo’s Satellite Radiation API); satellite-owned columns returned with the unit "undefined" because satellite radiation models carry solar radiation variables only (pointing to reanalysis models); other columns the archive returned with the unit "undefined" (a name it parsed but does not serve, or — on a model-suffixed column — a variable that model does not serve); requested models the archive left out for having no data at this coordinate, or the plain-named columns a multi-model request cannot attribute to one model; recognized variables that came back null under a real unit, with the timestamps that do carry values — a variable null across the whole window is attributed to the selected model that returned it empty when another selected model returned values for it, and otherwise to the location, the window, or the selected models; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data — in place of those causes when its data ended before the window; evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead, or left in place with a condensation caveat on named NCEP models; archive rows past the time Open-Meteo answered (or daily rows for the in-progress or future local day) that carry forecast values rather than historical observations; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -408,6 +484,11 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
 
     const { daily: dailyWithSum, addedSum } = withPrecipitationSumForHours(input.daily_variables);
     const { daily: upstreamDaily, addedSunEvent } = withBothSunEvents(dailyWithSum);
+    // Core archive models serve neither evapotranspiration nor latent_heat_flux, so piggyback
+    // the flux only when models names an NCEP forecast model whose sign is reversed.
+    const upstreamHourly = hasNcepModel(input.models)
+      ? withFluxForEvapotranspiration(input.hourly_variables)
+      : { addedFlux: false, variables: input.hourly_variables };
 
     const service = getOpenMeteoService();
     const response = await service.getHistorical(
@@ -417,7 +498,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
         elevation: input.elevation,
         start_date: input.start_date,
         end_date: input.end_date,
-        hourly: input.hourly_variables,
+        hourly: upstreamHourly.variables,
         daily: upstreamDaily,
         models: input.models,
         temperature_unit: input.temperature_unit,
@@ -466,12 +547,18 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
      * own before anything reads the blocks, so the notices, the inline budget, the
      * records, and the staged rows all carry the same strings. Polar dates are read off
      * upstream's own strings first, where the sun event added for that is dropped. Mask
-     * precipitation_hours against precipitation_sum right after, before inlineBudget,
-     * notices, reshaping, or staging read the daily block or its units.
+     * precipitation_hours against precipitation_sum and evapotranspiration against
+     * latent_heat_flux right after, before inlineBudget, notices, reshaping, or staging read
+     * the blocks or their units. `covered` still holds the evapotranspiration withheld for its
+     * sign, and only the coverage notice reads it.
      */
     const { data: requestedData, polarDays } = readPolarDays(response, addedSunEvent);
     const { data: offsetData, offsets } = applyInstantOffsets(requestedData);
-    const data = maskPrecipitationHours(offsetData, addedSum);
+    const { covered, data, withheld } = maskEvapotranspiration(
+      maskPrecipitationHours(offsetData, addedSum),
+      input.models,
+      { hourly: upstreamHourly.addedFlux },
+    );
 
     const hourlyUnits = toUnitsMap(data.hourly_units as Record<string, unknown> | undefined);
     const dailyUnits = toUnitsMap(data.daily_units as Record<string, unknown> | undefined);
@@ -479,25 +566,39 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     // One notice, composed — ctx.enrich.notice is last-write-wins on a single key.
     const notice = composeNotice(ctx);
 
+    // Mixed satellite + non-era5 requests stay on archive-api; tell the caller how to reach satellite-api.
+    notice.add(describeMixedSatelliteModels(input.models));
+
     /*
      * Backstop for a name the catalog does not carry: the archive parses some names it
      * does not serve at all — hourly=pm2_5, an air-quality name — and answers them with
      * HTTP 200 and an all-null column whose unit is the literal string "undefined".
-     * Forecast-only names such as uv_index come back the same way. Left unsaid that reads
-     * as a genuine data gap. On a model-suffixed column the same unit means that model
-     * does not serve the variable, so the remedy is another model — that case gets its own
-     * sentence.
+     * Forecast-only names such as cape, visibility, and uv_index come back the same way
+     * under reanalysis (Best Match / ERA5 / IFS), and non-radiation variables come back
+     * the same way on satellite radiation models. Left unsaid that reads as a genuine data
+     * gap. Partition satellite-owned columns from the rest so each column is reported once,
+     * with the right remedy.
      */
     const selection = {
       defaultModel: 'best_match',
       models: input.models,
       variables: [...(input.hourly_variables ?? []), ...(input.daily_variables ?? [])],
+      withheld: withheldSources(withheld),
     };
+    const {
+      other: nonSatelliteUndefined,
+      satellite: satelliteUndefined,
+      satelliteModels,
+    } = partitionSatelliteUndefinedColumns(
+      undefinedUnitColumns(hourlyUnits, dailyUnits),
+      selection,
+    );
+    notice.add(describeSatelliteRadiationUnserved(satelliteUndefined, satelliteModels));
     notice.add(
-      describeUnservedColumns(undefinedUnitColumns(hourlyUnits, dailyUnits), selection, {
+      describeUnservedColumns(nonSatelliteUndefined, selection, {
         server: 'the archive',
         servedBy:
-          'forecast-only variables (uv_index, …) from openmeteo_get_forecast (its past_days reaches 92 days back), marine variables (wave_height, ocean_current_velocity, …) from openmeteo_get_marine, air-quality variables (pm2_5, ozone, …) from openmeteo_get_air_quality',
+          'forecast-only variables (cape, visibility, uv_index, precipitation_probability, lifted_index, freezing_level_height, …) from archived forecast models in models here past 92 days (e.g. ncep_gfs_seamless, ukmo_seamless, dwd_icon_seamless, ecmwf_ifs025) or openmeteo_get_forecast (its past_days reaches 92 days back), historical uv_index also from openmeteo_get_air_quality with start_date/end_date (from August 2022, auto/cams_global), marine variables (wave_height, ocean_current_velocity, …) from openmeteo_get_marine, air-quality variables (pm2_5, ozone, …) from openmeteo_get_air_quality',
       }),
     );
 
@@ -518,13 +619,21 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
     notice.add(
       describeNullValues(
         {
-          daily: data.daily,
+          daily: covered.daily,
           dailyUnits,
-          hourly: data.hourly,
+          hourly: covered.hourly,
           hourlyUnits,
           utcOffsetSeconds: data.utc_offset_seconds,
         },
         selection,
+      ),
+    );
+    // The nulls that are not missing data: evapotranspiration derived with the wrong sign.
+    notice.add(
+      describeWithheldEvapotranspiration(
+        withheld,
+        input.models,
+        'dwd_icon_seamless (from November 2022 on)',
       ),
     );
     // Best Match and ecmwf_ifs fill hours after answeredAt (and in-progress/future local days) from forecast runs.
@@ -582,7 +691,14 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
          * canvas, so the preview only has to show the columns and the leading rows.
          */
         const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, CANVAS_PREVIEW_CHARS);
-        notice.add(stagedPreviewSkipNotice({ hourly: hourlyRecords, daily: dailyRecords }));
+        const withheldStart = describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly);
+        notice.add(withheldStart);
+        notice.add(
+          stagedPreviewSkipNotice({
+            hourly: withheldStart ? undefined : hourlyRecords,
+            daily: dailyRecords,
+          }),
+        );
 
         return {
           latitude: data.latitude,
@@ -616,6 +732,7 @@ export const openmeteoGetHistoricalTool = tool('openmeteo_get_historical', {
        */
       notice.add(noCanvasNotice(PAYLOAD_NARROWING));
       const preview = boundedPreviewByCadence(hourlyRecords, dailyRecords, rowBudget);
+      notice.add(describeWithheldPreviewStart(withheld, hourlyRecords, preview.hourly));
       return {
         latitude: data.latitude,
         longitude: data.longitude,

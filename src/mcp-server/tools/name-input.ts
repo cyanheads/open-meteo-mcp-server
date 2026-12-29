@@ -25,6 +25,7 @@ import { getServerConfig } from '@/config/server-config.js';
 export type NameListField =
   | 'current_variables'
   | 'hourly_variables'
+  | 'minutely_15_variables'
   | 'daily_variables'
   | 'monthly_variables'
   | 'weekly_variables'

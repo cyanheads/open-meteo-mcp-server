@@ -7,7 +7,12 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openmeteoGetHistoricalTool } from '@/mcp-server/tools/definitions/get-historical.tool.js';
-import { ARCHIVE_MODELS } from '@/mcp-server/tools/model-catalog.js';
+import {
+  ARCHIVE_MODELS,
+  ARCHIVED_FORECAST_MODELS,
+  HISTORICAL_MODEL_NAMES,
+  SATELLITE_RADIATION_MODELS,
+} from '@/mcp-server/tools/model-catalog.js';
 import { INLINE_CHARS } from '@/mcp-server/tools/spill-utils.js';
 import { renderedText } from '../helpers/commonmark.js';
 import { firstText, trailerOf } from '../helpers/content.js';
@@ -394,11 +399,15 @@ describe('openmeteoGetHistoricalTool', () => {
     });
     // No models went upstream, so the rejected name is a variable: the hint lists no models.
     expect(error.data?.recovery?.hint).not.toContain('Documented models');
-    for (const model of ARCHIVE_MODELS)
+    for (const model of [
+      ...ARCHIVE_MODELS,
+      ...ARCHIVED_FORECAST_MODELS,
+      ...SATELLITE_RADIATION_MODELS,
+    ])
       expect(error.data?.recovery?.hint).not.toContain(model.name);
   });
 
-  it('lists the archive models in the invalid_variable hint when models were sent', async () => {
+  it('lists all advertised historical models in the invalid_variable hint when models were sent (#153, #157)', async () => {
     mockGetHistorical.mockResolvedValue({
       error: true,
       reason: 'Cannot initialize MultiDomains from invalid String value bogus_model',
@@ -415,9 +424,14 @@ describe('openmeteoGetHistoricalTool', () => {
     expect(error.data?.recovery?.hint).toMatch(
       /^Check the variable name against Open-Meteo docs\./,
     );
-    expect(error.data?.recovery?.hint).toContain(
-      `Documented models: ${ARCHIVE_MODELS.map((m) => m.name).join(', ')}.`,
-    );
+    expect(error.data?.recovery?.hint).toContain(`Documented models: ${HISTORICAL_MODEL_NAMES}.`);
+    for (const unlisted of [
+      'jma_jaxa_himawari',
+      'jma_jaxa_mtg_fci',
+      'satellite_radiation_seamless',
+    ]) {
+      expect(error.data?.recovery?.hint).not.toContain(unlisted);
+    }
   });
 
   it('classifies the upstream too-much-data rejection as request_too_large (#50)', async () => {
@@ -2393,6 +2407,1027 @@ describe('openmeteoGetHistoricalTool forecast-rows notice (#113)', () => {
     const structured = result.structuredContent as unknown as { notice?: string };
     expect(structured.notice).toBe(
       'Isolated nulls: precipitation_sum 1 of 121 rows (data starts 1940-01-02).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+});
+
+describe('openmeteoGetHistoricalTool evapotranspiration masking (#150)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const KANSAS = {
+    latitude: 39.01056,
+    longitude: -95.006645,
+    generationtime_ms: 0.58,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 241,
+  };
+  const CALL = {
+    latitude: 39,
+    longitude: -95,
+    start_date: '2026-12-19',
+    end_date: '2026-12-21',
+    timezone: 'GMT',
+  } as const;
+
+  const sentHourly = () => {
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    const [, , params] = mockGetHistorical.mock.calls[0] as [number, number, { hourly?: string[] }];
+    return params.hourly;
+  };
+
+  // Live capture: issue-150/captures/p3a-archive-ncep-gfs-repro.json (72 hours, 25 false 0s + 5 condensation).
+  const ARCHIVE_NCEP_ET = [
+    0, 0, 0, 0, 0, 0, 0, 0.01, 0, 0.01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.01,
+    0.01, 0.02, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ];
+  const ARCHIVE_NCEP_FLUX = [
+    0, 0, 0, 0, 0, 0, 0, -6.9, 0, -6.9, 0, 0, 0, 0, 0, 20.8, 55.6, 83.3, 83.3, 69.4, 62.5, 48.6,
+    27.8, 6.9, 6.9, 6.9, 6.9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6.9, 27.8, 34.7, 48.6, 55.6, 48.6,
+    41.7, 13.9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -6.9, -6.9, -13.9, 0, 0, 0, 0, 34.7, 41.7,
+    27.8, 20.8, 13.9,
+  ];
+
+  // Characterization + AC: core archive models and non-NCEP forecast models send NO extra variable.
+  it.each([
+    ['omitted models', undefined],
+    ['best_match', ['best_match']],
+    ['era5', ['era5']],
+    ['ecmwf_ifs', ['ecmwf_ifs']],
+    ['cerra', ['cerra']],
+    ['dwd_icon_seamless', ['dwd_icon_seamless']],
+  ])('sends no extra latent_heat_flux for %s', async (_label, models) => {
+    const time = fixedOffsetHours(3, '2026-12-19T00:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'undefined' },
+      hourly: { time, evapotranspiration: [null, null, null] },
+    });
+
+    await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-19',
+      end_date: '2026-12-19',
+      ...(models && { models }),
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    expect(sentHourly()).toEqual(['evapotranspiration']);
+  });
+
+  it('masks NCEP archive evapotranspiration against an internally added flux and names archive alternatives', async () => {
+    const time = fixedOffsetHours(72, '2026-12-19T00:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: ARCHIVE_NCEP_ET,
+        latent_heat_flux: ARCHIVE_NCEP_FLUX,
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      models: ['ncep_gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    expect(sentHourly()).toEqual(['evapotranspiration', 'latent_heat_flux']);
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+    };
+    expect(structured.hourly_units).toEqual({ time: 'iso8601', evapotranspiration: 'mm' });
+    expect(structured.hourly.every((row) => !('latent_heat_flux' in row))).toBe(true);
+    expect(structured.hourly.filter((row) => row.evapotranspiration === null)).toHaveLength(30);
+    expect(structured.hourly.filter((row) => row.evapotranspiration === 0)).toHaveLength(42);
+    // Row 7 (condensation 0.01 beside -6.9) and row 15 (false 0 beside 20.8) are both null.
+    expect(structured.hourly[7]).toEqual({
+      time: '2026-12-19T07:00+00:00',
+      evapotranspiration: null,
+    });
+    expect(structured.hourly[15]).toEqual({
+      time: '2026-12-19T15:00+00:00',
+      evapotranspiration: null,
+    });
+    expect(structured.notice).toBe(
+      '30 of 72 hourly evapotranspiration values are withheld as null: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (from November 2022 on), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    const text = firstText(result.content);
+    expect(text).toContain('**2026-12-19T07:00+00:00** — evapotranspiration: null');
+    expect(text).not.toContain('latent_heat_flux');
+  });
+
+  it('keeps caller-requested latent_heat_flux and sends no duplicate variable', async () => {
+    const time = fixedOffsetHours(3, '2026-12-19T14:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: [0, 0, 0.01],
+        latent_heat_flux: [0, 20.8, -6.9],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-19',
+      end_date: '2026-12-19',
+      models: ['ncep_gfs_seamless'],
+      hourly_variables: ['latent_heat_flux', 'evapotranspiration'],
+    });
+
+    expect(sentHourly()).toEqual(['latent_heat_flux', 'evapotranspiration']);
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+    };
+    expect(structured.hourly).toEqual([
+      { time: '2026-12-19T14:00+00:00', evapotranspiration: 0, latent_heat_flux: 0 },
+      { time: '2026-12-19T15:00+00:00', evapotranspiration: null, latent_heat_flux: 20.8 },
+      { time: '2026-12-19T16:00+00:00', evapotranspiration: null, latent_heat_flux: -6.9 },
+    ]);
+    expect(structured.hourly_units).toEqual({
+      time: 'iso8601',
+      evapotranspiration: 'mm',
+      latent_heat_flux: 'W/m²',
+    });
+    expect(structured.notice).toMatch(
+      /^2 of 3 hourly evapotranspiration values are withheld as null: /,
+    );
+  });
+
+  it('strips latent_heat_flux_archive_best_match when combining best_match with an NCEP model', async () => {
+    // Live shape: p2-archive-core-models (_archive_best_match suffix) beside ncep_gfs_seamless.
+    const time = fixedOffsetHours(4, '2026-12-19T06:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_archive_best_match: 'undefined',
+        latent_heat_flux_archive_best_match: 'undefined',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time,
+        evapotranspiration_archive_best_match: [null, null, null, null],
+        latent_heat_flux_archive_best_match: [null, null, null, null],
+        evapotranspiration_ncep_gfs_seamless: [0, 0.01, 0, 0],
+        latent_heat_flux_ncep_gfs_seamless: [0, -6.9, 20.8, 55.6],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-19',
+      end_date: '2026-12-19',
+      models: ['best_match', 'ncep_gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    expect(sentHourly()).toEqual(['evapotranspiration', 'latent_heat_flux']);
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+    };
+    expect(Object.keys(structured.hourly_units)).toEqual([
+      'time',
+      'evapotranspiration_archive_best_match',
+      'evapotranspiration_ncep_gfs_seamless',
+    ]);
+    expect(
+      structured.hourly.every(
+        (row) =>
+          !('latent_heat_flux_archive_best_match' in row) &&
+          !('latent_heat_flux_ncep_gfs_seamless' in row),
+      ),
+    ).toBe(true);
+    expect(structured.notice).toContain('best_match does not serve evapotranspiration');
+    expect(structured.notice).not.toContain('latent_heat_flux_archive_best_match');
+    expect(structured.notice).toContain(
+      '3 of 4 hourly evapotranspiration values from ncep_gfs_seamless are withheld as null:',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('keeps dwd_icon_seamless untouched beside a masked gfs_seamless alias', async () => {
+    // Live capture slice: issue-150/captures/p5c-archive-us-icon-2026.json (hours 12-17 of 2026-12-19).
+    const time = fixedOffsetHours(6, '2026-12-19T12:00');
+    const iconEt = [0, 0, 0, 0.01, 0.02, 0.04];
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_dwd_icon_seamless: 'mm',
+        latent_heat_flux_dwd_icon_seamless: 'W/m²',
+        evapotranspiration_gfs_seamless: 'mm',
+        latent_heat_flux_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time,
+        evapotranspiration_dwd_icon_seamless: iconEt,
+        latent_heat_flux_dwd_icon_seamless: [6.9, 6.9, 0, -6.9, -13.9, -27.8],
+        evapotranspiration_gfs_seamless: [0, 0, 0, 0, 0, 0],
+        latent_heat_flux_gfs_seamless: [0, 0, 0, 20.8, 55.6, 83.3],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-19',
+      end_date: '2026-12-19',
+      models: ['dwd_icon_seamless', 'gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      notice: string;
+    };
+    expect(structured.hourly.map((r) => r.evapotranspiration_dwd_icon_seamless)).toEqual(iconEt);
+    expect(structured.hourly.map((r) => r.evapotranspiration_gfs_seamless)).toEqual([
+      0,
+      0,
+      0,
+      null,
+      null,
+      null,
+    ]);
+    expect(structured.notice).toMatch(
+      /^3 of 6 hourly evapotranspiration values from gfs_seamless are withheld as null: /,
+    );
+  });
+
+  it('passes covered.hourly and withheldSources to describeNullValues and data.hourly to describeHistoricalForecastRows', async () => {
+    // 2022 pre-ICON date + post-answeredAt future hours: dwd_icon_seamless is all null,
+    // ncep_gfs_seamless has false zeros after answeredAt (all nulled post-mask).
+    const time = fixedOffsetHours(4, '2026-12-21T12:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      answeredAt: new Date('2026-12-21T13:00:00Z'),
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_dwd_icon_seamless: 'mm',
+        latent_heat_flux_dwd_icon_seamless: 'W/m²',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time,
+        evapotranspiration_dwd_icon_seamless: [null, null, null, null],
+        latent_heat_flux_dwd_icon_seamless: [null, null, null, null],
+        evapotranspiration_ncep_gfs_seamless: [0, 0, 0, 0],
+        latent_heat_flux_ncep_gfs_seamless: [0, 0, 34.7, 41.7],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-21',
+      end_date: '2026-12-21',
+      models: ['dwd_icon_seamless', 'ncep_gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    const { notice } = result.structuredContent as unknown as { notice: string };
+    // describeNullValues knows ncep_gfs_seamless is withheld and never recommends reading from it.
+    expect(notice).toContain(
+      'dwd_icon_seamless returned no hourly data for evapotranspiration_dwd_icon_seamless — all 4 values are null, while ncep_gfs_seamless returned values for the same variable. 2 of 4 hourly evapotranspiration values from ncep_gfs_seamless are withheld as null:',
+    );
+    expect(notice).not.toContain('Read it from ncep_gfs_seamless');
+    // Post-answeredAt rows (14:00, 15:00) were nulled by masking, so no forecast-rows notice fires.
+    expect(notice).not.toMatch(/forecast data/i);
+  });
+
+  it('stages masked rows without added flux and wires describeWithheldPreviewStart on canvas and canvas-less branches', async () => {
+    const time = fixedOffsetHours(2600, '2026-09-01T00:00');
+    const response = {
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: time.map(() => 0),
+        latent_heat_flux: time.map((_, row) => (row < 24 ? 48.6 : 0)),
+      },
+    };
+    mockGetHistorical.mockResolvedValue(response);
+    mockSpillover.mockResolvedValue({
+      spilled: true,
+      handle: { rowCount: time.length, tableName: 'spilled_hist_et' },
+      previewRows: [],
+    });
+    mockCanvasInstance = { acquire: vi.fn().mockResolvedValue({ canvasId: 'canvas-hist-et' }) };
+
+    const stagedResult = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-09-01',
+      end_date: '2026-12-18',
+      models: ['ncep_gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+    const stagedStructured = stagedResult.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+      truncated: boolean;
+    };
+    expect(stagedStructured.truncated).toBe(true);
+    expect(stagedStructured.hourly_units).toEqual({ time: 'iso8601', evapotranspiration: 'mm' });
+    const [{ schema, source }] = mockSpillover.mock.calls[0] as [
+      { schema: { name: string }[]; source: Record<string, unknown>[] },
+    ];
+    expect(schema.map(({ name }) => name)).toEqual(['time', 'evapotranspiration']);
+    expect(source.every((row) => !('latent_heat_flux' in row))).toBe(true);
+    expect(source.filter((row) => row.evapotranspiration === null)).toHaveLength(24);
+    expect(stagedStructured.hourly[0]).toEqual({
+      time: '2026-09-02T00:00+00:00',
+      evapotranspiration: 0,
+    });
+    expect(stagedStructured.notice).toContain(
+      'The hourly preview starts at 2026-09-02T00:00+00:00: the 24 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(stagedStructured.notice).not.toContain('model data');
+
+    // Canvas-less truncated branch: same preview-start sentence, inside INLINE_CHARS.
+    mockCanvasInstance = undefined;
+    mockGetHistorical.mockResolvedValue(response);
+    const ctx = createMockContext({ errors: openmeteoGetHistoricalTool.errors });
+    const noCanvasResult = await openmeteoGetHistoricalTool.handler(
+      openmeteoGetHistoricalTool.input.parse({
+        ...CALL,
+        start_date: '2026-09-01',
+        end_date: '2026-12-18',
+        models: ['ncep_gfs_seamless'],
+        hourly_variables: ['evapotranspiration'],
+      }),
+      ctx,
+    );
+    expect(noCanvasResult.truncated).toBe(true);
+    expect(noCanvasResult.canvas_id).toBeUndefined();
+    expect(noCanvasResult.hourly?.[0]).toEqual({
+      time: '2026-09-02T00:00+00:00',
+      evapotranspiration: 0,
+    });
+    expect(getEnrichment(ctx).notice).toContain(
+      'The hourly preview starts at 2026-09-02T00:00+00:00: the 24 rows before it hold no model value once evapotranspiration is withheld.',
+    );
+    expect(structuredSize(noCanvasResult, ctx)).toBeLessThanOrEqual(INLINE_CHARS);
+  });
+
+  it('emits the condensation-only caveat with archive alternatives when an NCEP window has count === 0 (#150, #151)', async () => {
+    const time = fixedOffsetHours(4, '2026-12-19T06:00');
+    mockGetHistorical.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: { time: 'iso8601', evapotranspiration: 'mm', latent_heat_flux: 'W/m²' },
+      hourly: {
+        time,
+        evapotranspiration: [0, 0.01, 0, 0.01],
+        latent_heat_flux: [0, -6.9, 0, -6.9],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      ...CALL,
+      start_date: '2026-12-19',
+      end_date: '2026-12-19',
+      models: ['ncep_gfs_seamless'],
+      hourly_variables: ['evapotranspiration'],
+    });
+
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      notice: string;
+    };
+    expect(structured.hourly.map((r) => r.evapotranspiration)).toEqual([0, 0.01, 0, 0.01]);
+    expect(structured.notice).toBe(
+      'Hourly evapotranspiration values above 0 are left in place but can be condensation rather than evaporation: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour), evapotranspiration from dwd_icon_seamless (from November 2022 on), or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('describes the withheld values on the notice field', () => {
+    expect(openmeteoGetHistoricalTool.enrichment?.notice.description).toContain(
+      'evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead',
+    );
+  });
+});
+
+describe('openmeteoGetHistoricalTool archived forecast models (#153)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+  });
+
+  const HOURS_2024_05_06 = Array.from(
+    { length: 24 },
+    (_, h) => `2024-05-06T${String(h).padStart(2, '0')}:00`,
+  );
+
+  it('directs Best Match forecast-only undefined columns to archived forecast models past 92 days and air quality for uv_index', async () => {
+    // Live capture: repro-no-models.json (39, -95, 2024-05-06, no models).
+    mockGetHistorical.mockResolvedValue({
+      latitude: 38.980667,
+      longitude: -95.05481,
+      generationtime_ms: 0.03,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 241.0,
+      hourly_units: {
+        time: 'iso8601',
+        cape: 'undefined',
+        visibility: 'undefined',
+        uv_index: 'undefined',
+      },
+      hourly: {
+        time: HOURS_2024_05_06,
+        cape: HOURS_2024_05_06.map(() => null),
+        visibility: HOURS_2024_05_06.map(() => null),
+        uv_index: HOURS_2024_05_06.map(() => null),
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39,
+      longitude: -95,
+      start_date: '2024-05-06',
+      end_date: '2024-05-06',
+      hourly_variables: ['cape', 'visibility', 'uv_index'],
+      timezone: 'GMT',
+    });
+
+    // Never auto-selects an archived forecast model; keeps 1 request.
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    expect(mockGetHistorical.mock.calls[0]?.[2]).toMatchObject({ models: undefined });
+
+    const structured = result.structuredContent as unknown as { notice: string };
+    expect(structured.notice).toContain('cape, visibility, uv_index returned no data');
+    expect(structured.notice).toContain('archived forecast models in models');
+    expect(structured.notice).toContain('ncep_gfs_seamless');
+    expect(structured.notice).toContain('ukmo_seamless');
+    expect(structured.notice).toContain('dwd_icon_seamless');
+    expect(structured.notice).toContain('ecmwf_ifs025');
+    expect(structured.notice).toContain(
+      'openmeteo_get_forecast (its past_days reaches 92 days back)',
+    );
+    expect(structured.notice).toContain('openmeteo_get_air_quality with start_date/end_date');
+    expect(structured.notice).toContain('August 2022');
+    expect(structured.notice).toContain('openmeteo_get_marine');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('returns real cape, visibility, and uv_index values with an explicit archived forecast model and no notice', async () => {
+    // Live capture: repro-ncep-gfs-seamless.json (39, -95, 2024-05-06, models=ncep_gfs_seamless).
+    mockGetHistorical.mockResolvedValue({
+      latitude: 39.01056,
+      longitude: -95.006645,
+      generationtime_ms: 0.1,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 241.0,
+      hourly_units: { time: 'iso8601', cape: 'J/kg', visibility: 'm', uv_index: '' },
+      hourly: {
+        time: HOURS_2024_05_06,
+        cape: [
+          10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 10, 10, 20, 10, 390, 920, 1160, 1710, 2100,
+        ],
+        visibility: [
+          15800, 14000, 13800, 13500, 13000, 13300, 13500, 1900, 300, 2200, 300, 300, 2200, 100,
+          12200, 12200, 14100, 13100, 16500, 15400, 18400, 19600, 20400, 19200,
+        ],
+        uv_index: [
+          1.2, 0.3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.05, 0.6, 1.9, 2.4, 3.4, 5.6, 3.1, 7.4, 0.75,
+          5.05, 0.85, 0.7,
+        ],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39,
+      longitude: -95,
+      start_date: '2024-05-06',
+      end_date: '2024-05-06',
+      hourly_variables: ['cape', 'visibility', 'uv_index'],
+      models: ['ncep_gfs_seamless'],
+      timezone: 'GMT',
+    });
+
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    const structured = result.structuredContent as unknown as {
+      models: string[];
+      hourly: Record<string, unknown>[];
+    };
+    expect(structured.models).toEqual(['ncep_gfs_seamless']);
+    expect(structured.hourly[20]).toEqual({
+      time: '2024-05-06T20:00+00:00',
+      cape: 920,
+      visibility: 18400,
+      uv_index: 0.75,
+    });
+    expect(structured.hourly[22]).toEqual({
+      time: '2024-05-06T22:00+00:00',
+      cape: 1710,
+      visibility: 20400,
+      uv_index: 0.85,
+    });
+    const text = firstText(result.content);
+    expect(text).toContain('**Models:** ncep_gfs_seamless');
+    expect(text).toContain('1710');
+  });
+
+  it('advertises archived forecast models separately from reanalysis in descriptions with regional caveats', () => {
+    const toolDesc = openmeteoGetHistoricalTool.description;
+    const modelsDesc = openmeteoGetHistoricalTool.input.shape.models.description ?? '';
+
+    for (const text of [toolDesc, modelsDesc]) {
+      expect(text).toContain('Reanalysis models:');
+      expect(text).toContain('Archived forecast models');
+      expect(text).toContain('ncep_gfs_seamless');
+      expect(text).toContain('uv_index UK/Europe only');
+      expect(text).toContain('visibility Central Europe only from Jul 2024');
+      expect(text).toContain('ncep_hrrr_conus (US only from Jan 2018');
+      expect(text).toContain('dwd_icon_d2 (Central Europe only from Nov 2022');
+      expect(text).toContain('Best Match');
+    }
+  });
+});
+
+describe('openmeteoGetHistoricalTool satellite radiation models (#157)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+  });
+
+  const PARIS_SAT_ENVELOPE = {
+    latitude: 48.85,
+    longitude: 2.3499985,
+    generationtime_ms: 0.4,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 100.0,
+  };
+
+  const DENVER_SAT_ENVELOPE = {
+    latitude: 39.74916,
+    longitude: -105.00475,
+    generationtime_ms: 0.5,
+    utc_offset_seconds: 0,
+    timezone: 'GMT',
+    timezone_abbreviation: 'GMT',
+    elevation: 1597.0,
+  };
+
+  it('advertises the three satellite radiation models separately and keeps unlisted models off descriptions', () => {
+    const toolDesc = openmeteoGetHistoricalTool.description;
+    const modelsDesc = openmeteoGetHistoricalTool.input.shape.models.description ?? '';
+
+    for (const text of [toolDesc, modelsDesc]) {
+      expect(text).toContain('Satellite radiation models');
+      expect(text).toContain('eumetsat_sarah3');
+      expect(text).toContain('eumetsat_lsa_saf_msg');
+      expect(text).toContain('noaa_goes19');
+      expect(text).toContain('radiation only');
+      expect(text).not.toContain('jma_jaxa_himawari');
+      expect(text).not.toContain('jma_jaxa_mtg_fci');
+      expect(text).not.toContain('satellite_radiation_seamless');
+    }
+    expect(openmeteoGetHistoricalTool.enrichment?.notice.description).toContain(
+      'Satellite Radiation API',
+    );
+  });
+
+  it('forwards 1940–1982 dates to upstream and classifies the satellite 1983-01-01 floor as date_out_of_range with updated recovery', async () => {
+    // Live capture: sat-paris-sarah3-start.json.
+    mockGetHistorical.mockResolvedValue({
+      error: true,
+      reason: "Parameter 'start_date' is out of allowed range from 1983-01-01 to 2026-12-29",
+    });
+
+    const error = await wireError(openmeteoGetHistoricalTool, {
+      latitude: 48.85,
+      longitude: 2.35,
+      start_date: '1982-12-25',
+      end_date: '1982-12-26',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['eumetsat_sarah3'],
+    });
+
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'date_out_of_range',
+        recovery: {
+          hint: expect.stringContaining('1983-01-01'),
+        },
+      },
+    });
+    expect(error.data?.recovery?.hint).toContain('1940-01-01');
+  });
+
+  it('emits only the radiation-only notice (no archive servedBy duplicate) for plain satellite undefined columns and forwards tilt/azimuth/elevation', async () => {
+    // Live capture shape: sat-paris-all-vars.json (Paris 2025-06-10, tilt=35, azimuth=10, elevation=100).
+    mockGetHistorical.mockResolvedValue({
+      ...PARIS_SAT_ENVELOPE,
+      hourly_units: {
+        time: 'iso8601',
+        shortwave_radiation: 'W/m²',
+        global_tilted_irradiance: 'W/m²',
+        temperature_2m: 'undefined',
+        precipitation: 'undefined',
+        cloud_cover: 'undefined',
+      },
+      hourly: {
+        time: ['2025-06-10T12:00', '2025-06-10T13:00'],
+        shortwave_radiation: [781.5, 850.5],
+        global_tilted_irradiance: [800.6, 908.1],
+        temperature_2m: [null, null],
+        precipitation: [null, null],
+        cloud_cover: [null, null],
+      },
+      daily_units: {
+        time: 'iso8601',
+        shortwave_radiation_sum: 'MJ/m²',
+        temperature_2m_max: 'undefined',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        shortwave_radiation_sum: [27.32],
+        temperature_2m_max: [null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 48.85,
+      longitude: 2.35,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      hourly_variables: [
+        'shortwave_radiation',
+        'global_tilted_irradiance',
+        'temperature_2m',
+        'precipitation',
+        'cloud_cover',
+      ],
+      daily_variables: ['shortwave_radiation_sum', 'temperature_2m_max'],
+      models: ['eumetsat_sarah3'],
+      tilt: 35,
+      azimuth: 10,
+      elevation: 100,
+      timezone: 'GMT',
+    });
+
+    expect(mockGetHistorical).toHaveBeenCalledTimes(1);
+    expect(mockGetHistorical.mock.calls[0]?.[2]).toMatchObject({
+      models: ['eumetsat_sarah3'],
+      tilt: 35,
+      azimuth: 10,
+      elevation: 100,
+    });
+
+    const structured = result.structuredContent as unknown as {
+      elevation: number;
+      hourly: Record<string, unknown>[];
+      daily: Record<string, unknown>[];
+      notice: string;
+    };
+    expect(structured.elevation).toBe(100);
+    expect(structured.hourly[1]?.global_tilted_irradiance).toBe(908.1);
+    expect(structured.daily[0]?.shortwave_radiation_sum).toBe(27.32);
+    expect(structured.notice).toContain(
+      'temperature_2m, precipitation, cloud_cover, temperature_2m_max returned no data',
+    );
+    expect(structured.notice).toContain('eumetsat_sarah3');
+    expect(structured.notice).toContain('solar radiation variables only');
+    expect(structured.notice).toContain('era5');
+    expect(structured.notice).toContain('era5_seamless');
+    expect(structured.notice).toContain('omit models');
+    expect(structured.notice).not.toContain('openmeteo_get_marine');
+    expect(structured.notice).not.toContain('stayed on the Open-Meteo archive host');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('emits no notice on a clean radiation-only satellite call or satellite + era5 radiation comparison', async () => {
+    // Single satellite model with radiation variable only.
+    mockGetHistorical.mockResolvedValue({
+      ...PARIS_SAT_ENVELOPE,
+      daily_units: { time: 'iso8601', shortwave_radiation_sum: 'MJ/m²' },
+      daily: { time: ['2025-06-10'], shortwave_radiation_sum: [27.32] },
+    });
+    const single = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 48.85,
+      longitude: 2.35,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['eumetsat_sarah3'],
+      timezone: 'GMT',
+    });
+    expect(single.structuredContent).not.toHaveProperty('notice');
+
+    // Satellite + era5 comparison (live values from sat-denver-mixed-models.json).
+    mockGetHistorical.mockResolvedValue({
+      ...DENVER_SAT_ENVELOPE,
+      daily_units: {
+        time: 'iso8601',
+        shortwave_radiation_sum_noaa_goes19: 'MJ/m²',
+        shortwave_radiation_sum_era5: 'MJ/m²',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        shortwave_radiation_sum_noaa_goes19: [31.37],
+        shortwave_radiation_sum_era5: [30.36],
+      },
+    });
+    const paired = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['noaa_goes19', 'era5'],
+      timezone: 'GMT',
+    });
+    expect(paired.structuredContent).not.toHaveProperty('notice');
+    expect(firstText(paired.content)).toContain('31.37');
+    expect(firstText(paired.content)).toContain('30.36');
+  });
+
+  it('partitions satellite-suffixed undefined columns from non-satellite undefined columns without double-reporting', async () => {
+    mockGetHistorical.mockResolvedValue({
+      ...DENVER_SAT_ENVELOPE,
+      daily_units: {
+        time: 'iso8601',
+        temperature_2m_max_noaa_goes19: 'undefined',
+        uv_index_max_noaa_goes19: 'undefined',
+        shortwave_radiation_sum_noaa_goes19: 'MJ/m²',
+        temperature_2m_max_era5: '°C',
+        uv_index_max_era5: 'undefined',
+        shortwave_radiation_sum_era5: 'MJ/m²',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        temperature_2m_max_noaa_goes19: [null],
+        uv_index_max_noaa_goes19: [null],
+        shortwave_radiation_sum_noaa_goes19: [31.37],
+        temperature_2m_max_era5: [31.3],
+        uv_index_max_era5: [null],
+        shortwave_radiation_sum_era5: [30.36],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['temperature_2m_max', 'uv_index_max', 'shortwave_radiation_sum'],
+      models: ['noaa_goes19', 'era5'],
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as { notice: string };
+    expect(structured.notice).not.toContain('stayed on the Open-Meteo archive host');
+    expect(structured.notice).toContain(
+      'temperature_2m_max_noaa_goes19, uv_index_max_noaa_goes19 returned no data',
+    );
+    expect(structured.notice).toContain('solar radiation variables only');
+    expect(structured.notice).toContain('uv_index_max_era5 returned no data');
+    expect(structured.notice).toContain('era5 does not serve uv_index_max');
+    // Neither satellite column is repeated in describeModelUnserved.
+    expect(structured.notice).not.toContain('noaa_goes19 does not serve');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('emits the mixed-model routing notice when mixing a satellite model with a non-era5 model', async () => {
+    // Live capture shape: archive-denver-mixed-models.json (noaa_goes19 + ecmwf_ifs on archive-api).
+    mockGetHistorical.mockResolvedValue({
+      ...DENVER_SAT_ENVELOPE,
+      daily_units: {
+        time: 'iso8601',
+        temperature_2m_max_noaa_goes19: 'undefined',
+        shortwave_radiation_sum_noaa_goes19: 'MJ/m²',
+        temperature_2m_max_ecmwf_ifs: '°C',
+        shortwave_radiation_sum_ecmwf_ifs: 'MJ/m²',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        temperature_2m_max_noaa_goes19: [null],
+        shortwave_radiation_sum_noaa_goes19: [null],
+        temperature_2m_max_ecmwf_ifs: [31.6],
+        shortwave_radiation_sum_ecmwf_ifs: [29.13],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['temperature_2m_max', 'shortwave_radiation_sum'],
+      models: ['noaa_goes19', 'ecmwf_ifs'],
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as { notice: string };
+    expect(structured.notice).toContain('stayed on the Open-Meteo archive host');
+    expect(structured.notice).toContain('noaa_goes19');
+    expect(structured.notice).toContain('ecmwf_ifs');
+    expect(structured.notice).toContain('pair them with era5 alone');
+    expect(structured.notice).toContain('Satellite Radiation API');
+    expect(structured.notice).toContain('temperature_2m_max_noaa_goes19 returned no data');
+    expect(structured.notice).toContain('solar radiation variables only');
+    expect(structured.notice).toContain(
+      'noaa_goes19 returned no daily data for shortwave_radiation_sum_noaa_goes19',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+  });
+
+  it('names only non-era5 incompatible models in the mixed-model notice when era5 is also present', async () => {
+    mockGetHistorical.mockResolvedValue({
+      ...DENVER_SAT_ENVELOPE,
+      daily_units: {
+        time: 'iso8601',
+        shortwave_radiation_sum_noaa_goes19: 'MJ/m²',
+        shortwave_radiation_sum_era5: 'MJ/m²',
+        shortwave_radiation_sum_ecmwf_ifs: 'MJ/m²',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        shortwave_radiation_sum_noaa_goes19: [null],
+        shortwave_radiation_sum_era5: [30.36],
+        shortwave_radiation_sum_ecmwf_ifs: [29.13],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['noaa_goes19', 'era5', 'ecmwf_ifs'],
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as { notice: string };
+    expect(structured.notice).toContain(
+      'mixed satellite radiation model (noaa_goes19) with ecmwf_ifs',
+    );
+  });
+
+  it('applies mixed-model and radiation-only notices to unlisted routed satellite models too', async () => {
+    mockGetHistorical.mockResolvedValue({
+      ...PARIS_SAT_ENVELOPE,
+      daily_units: { time: 'iso8601', temperature_2m_max: 'undefined' },
+      daily: { time: ['2025-06-10'], temperature_2m_max: [null] },
+    });
+    const unlistedSingle = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 35.68,
+      longitude: 139.65,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['temperature_2m_max'],
+      models: ['jma_jaxa_himawari'],
+      timezone: 'GMT',
+    });
+    const singleNotice = (unlistedSingle.structuredContent as unknown as { notice: string }).notice;
+    expect(singleNotice).toContain('jma_jaxa_himawari');
+    expect(singleNotice).toContain('solar radiation variables only');
+    expect(singleNotice).not.toContain('stayed on the Open-Meteo archive host');
+
+    mockGetHistorical.mockResolvedValue({
+      ...PARIS_SAT_ENVELOPE,
+      daily_units: {
+        time: 'iso8601',
+        shortwave_radiation_sum_jma_jaxa_himawari: 'MJ/m²',
+        shortwave_radiation_sum_ecmwf_ifs: 'MJ/m²',
+      },
+      daily: {
+        time: ['2025-06-10'],
+        shortwave_radiation_sum_jma_jaxa_himawari: [20.1],
+        shortwave_radiation_sum_ecmwf_ifs: [19.4],
+      },
+    });
+    const unlistedMixed = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 35.68,
+      longitude: 139.65,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['jma_jaxa_himawari', 'ecmwf_ifs'],
+      timezone: 'GMT',
+    });
+    expect((unlistedMixed.structuredContent as unknown as { notice: string }).notice).toContain(
+      'mixed satellite radiation model (jma_jaxa_himawari) with ecmwf_ifs',
+    );
+  });
+
+  it('handles out-of-region satellite + era5 plain-column drop cleanly via describeDroppedModels', async () => {
+    // Live capture: sat-denver-sarah3-era5.json (eumetsat_sarah3 dropped at Denver, era5 answers plain).
+    mockGetHistorical.mockResolvedValue({
+      latitude: 39.75,
+      longitude: -105,
+      generationtime_ms: 0.13,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 1597,
+      daily_units: { time: 'iso8601', shortwave_radiation_sum: 'MJ/m²' },
+      daily: { time: ['2025-06-10'], shortwave_radiation_sum: [30.36] },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      daily_variables: ['shortwave_radiation_sum'],
+      models: ['eumetsat_sarah3', 'era5'],
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as { notice: string };
+    expect(structured.notice).toContain('came back without a model suffix');
+    expect(structured.notice).not.toContain('stayed on the Open-Meteo archive host');
+    expect(structured.notice).not.toContain('solar radiation variables only');
+  });
+
+  it('composes #150 NCEP ET masking cleanly with #157 mixed-model and radiation-only notices without leaking piggybacked flux', async () => {
+    mockGetHistorical.mockResolvedValue({
+      ...DENVER_SAT_ENVELOPE,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_noaa_goes19: 'undefined',
+        latent_heat_flux_noaa_goes19: 'undefined',
+        shortwave_radiation_noaa_goes19: 'W/m²',
+        evapotranspiration_ncep_gfs_seamless: 'mm',
+        latent_heat_flux_ncep_gfs_seamless: 'W/m²',
+        shortwave_radiation_ncep_gfs_seamless: 'W/m²',
+      },
+      hourly: {
+        time: ['2025-06-10T12:00', '2025-06-10T13:00', '2025-06-10T14:00'],
+        evapotranspiration_noaa_goes19: [null, null, null],
+        latent_heat_flux_noaa_goes19: [null, null, null],
+        shortwave_radiation_noaa_goes19: [null, null, null],
+        evapotranspiration_ncep_gfs_seamless: [0, 0, 0.01],
+        latent_heat_flux_ncep_gfs_seamless: [50, 80, -5],
+        shortwave_radiation_ncep_gfs_seamless: [400, 600, 750],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetHistoricalTool, {
+      latitude: 39.74,
+      longitude: -104.99,
+      start_date: '2025-06-10',
+      end_date: '2025-06-10',
+      hourly_variables: ['evapotranspiration', 'shortwave_radiation'],
+      models: ['noaa_goes19', 'ncep_gfs_seamless'],
+      timezone: 'GMT',
+    });
+
+    // Piggybacked latent_heat_flux was sent upstream for NCEP ET masking and stripped from response.
+    expect(mockGetHistorical.mock.calls[0]?.[2]).toMatchObject({
+      hourly: ['evapotranspiration', 'shortwave_radiation', 'latent_heat_flux'],
+    });
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+    };
+    expect(Object.keys(structured.hourly_units)).not.toContain('latent_heat_flux_noaa_goes19');
+    expect(Object.keys(structured.hourly_units)).not.toContain(
+      'latent_heat_flux_ncep_gfs_seamless',
+    );
+    expect(structured.hourly.map((r) => r.evapotranspiration_ncep_gfs_seamless)).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    expect(structured.notice).toContain(
+      'mixed satellite radiation model (noaa_goes19) with ncep_gfs_seamless',
+    );
+    expect(structured.notice).toContain('evapotranspiration_noaa_goes19 returned no data');
+    expect(structured.notice).not.toContain('latent_heat_flux_noaa_goes19');
+    expect(structured.notice).toContain(
+      '3 of 3 hourly evapotranspiration values from ncep_gfs_seamless are withheld as null:',
     );
     expect(renderedText(trailerOf(result))).toBe(structured.notice);
   });

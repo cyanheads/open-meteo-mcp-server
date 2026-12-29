@@ -45,7 +45,7 @@
  */
 
 /** The input field a variable arrived in. */
-export type VariableField = 'current_variables' | CadenceField;
+export type VariableField = 'current_variables' | 'minutely_15_variables' | CadenceField;
 
 /** An input field with a variable set of its own, which a misplaced variable belongs in. */
 export type CadenceField =
@@ -722,30 +722,40 @@ function collect(
 
 /**
  * Every requested variable that is filed only in the opposite cadence bucket, in the
- * order the caller listed them (hourly field first, then daily, then current). A name
- * valid in the bucket it was passed in is never reported, so a variable both sets carry
- * — `weather_code`, or `temperature_2m_max` on the forecast, archive, and ensemble
- * endpoints — passes either way.
+ * order the caller listed them (hourly field first, then daily, then current, then
+ * minutely_15). A name valid in the bucket it was passed in is never reported, so a
+ * variable both sets carry — `weather_code`, or `temperature_2m_max` on the forecast,
+ * archive, and ensemble endpoints — passes either way.
  *
- * `current` takes the hourly names, so it is checked against the hourly set and a
- * daily-only name is pointed at daily_variables; the forecast and marine tools pass
- * their `current_variables` here. Upstream rejects a daily-only current name with the
- * same unknown-name HTTP 400 as at hourly cadence: on 2026-11-17 all 54 names the
- * forecast sets file under daily alone drew it at `current` on the forecast endpoint, as
- * `current=wave_height_max` did on the marine endpoint. A name both forecast sets carry
- * is served there — `current=temperature_2m_max` returns a value under a real unit — and
- * passes, like any name valid in the bucket it arrived in.
+ * `current` and `minutely_15` take the hourly names, so both are checked against the
+ * hourly set and a daily-only name is pointed at daily_variables; the forecast tool passes
+ * both `current_variables` and `minutely_15_variables` here, and the marine tool passes
+ * `current_variables`. Upstream rejects a daily-only name in either with the same
+ * unknown-name HTTP 400 as at hourly cadence: on 2026-11-17 all 54 names the forecast sets
+ * file under daily alone drew it at `current` on the forecast endpoint, as
+ * `current=wave_height_max` did on the marine endpoint, and `minutely_15=precipitation_sum`
+ * drew it on 2026-12-29. A name both forecast sets carry is served there —
+ * `current=temperature_2m_max` returns a value under a real unit — and passes, like any
+ * name valid in the bucket it arrived in.
  */
 export function findCadenceMismatches(
   catalog: CadenceCatalog,
   hourly: readonly string[] | undefined,
   daily: readonly string[] | undefined,
   current?: readonly string[],
+  minutely15?: readonly string[],
 ): CadenceMismatch[] {
   return [
     ...collect(hourly, 'hourly_variables', 'daily_variables', catalog.hourly, catalog.daily),
     ...collect(daily, 'daily_variables', 'hourly_variables', catalog.daily, catalog.hourly),
     ...collect(current, 'current_variables', 'daily_variables', catalog.hourly, catalog.daily),
+    ...collect(
+      minutely15,
+      'minutely_15_variables',
+      'daily_variables',
+      catalog.hourly,
+      catalog.daily,
+    ),
   ];
 }
 

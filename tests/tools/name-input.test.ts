@@ -59,13 +59,14 @@ type AnyTool =
 const PARAM = {
   current_variables: 'current',
   hourly_variables: 'hourly',
+  minutely_15_variables: 'minutely_15',
   daily_variables: 'daily',
 } as const;
 
 type VariableField = keyof typeof PARAM;
 
 /**
- * The 14 variable fields: each tool, the rest of an otherwise valid call, and a name its
+ * The 15 variable fields: each tool, the rest of an otherwise valid call, and a name its
  * catalog files under that field's cadence (so a misplacement check cannot fire).
  */
 const FIELDS: {
@@ -85,6 +86,12 @@ const FIELDS: {
     rest: SEATTLE,
     field: 'hourly_variables',
     name: 'temperature_2m',
+  },
+  {
+    tool: openmeteoGetForecastTool,
+    rest: SEATTLE,
+    field: 'minutely_15_variables',
+    name: 'precipitation',
   },
   {
     tool: openmeteoGetForecastTool,

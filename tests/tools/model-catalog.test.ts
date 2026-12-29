@@ -6,11 +6,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   ARCHIVE_MODELS,
+  ARCHIVED_FORECAST_MODEL_LIST,
+  ARCHIVED_FORECAST_MODEL_NAMES,
+  ARCHIVED_FORECAST_MODELS,
   CLIMATE_MODEL_LIST,
   CLIMATE_MODELS,
   DEFAULT_CLIMATE_MODEL,
   DEFAULT_ENSEMBLE_MODEL,
   DISCONTINUED_MODELS,
+  ENSEMBLE_MEAN_MODEL_LIST,
+  ENSEMBLE_MEAN_MODEL_NAMES,
+  ENSEMBLE_MEAN_MODELS,
   ENSEMBLE_MODEL_LIST,
   ENSEMBLE_MODEL_NAMES,
   ENSEMBLE_MODELS,
@@ -21,9 +27,13 @@ import {
   FLOOD_MODELS,
   FORECAST_MODEL_NAMES,
   FORECAST_MODELS,
+  HISTORICAL_MODEL_NAMES,
   MARINE_MODEL_LIST,
   MARINE_MODEL_NAMES,
   MARINE_MODELS,
+  SATELLITE_RADIATION_MODEL_LIST,
+  SATELLITE_RADIATION_MODEL_NAMES,
+  SATELLITE_RADIATION_MODELS,
 } from '@/mcp-server/tools/model-catalog.js';
 
 describe('catalog contents', () => {
@@ -68,8 +78,8 @@ describe('catalog contents', () => {
     expect(FORECAST_MODEL_NAMES.split(', ')).toEqual([...FORECAST_MODELS]);
   });
 
-  it('publishes the 54 running deterministic models of the forecast docs page (#80, #135, #141)', () => {
-    expect(FORECAST_MODELS).toHaveLength(54);
+  it('publishes the 55 running deterministic models of the forecast docs page (#80, #135, #141, #156)', () => {
+    expect(FORECAST_MODELS).toHaveLength(55);
     expect(new Set(FORECAST_MODELS).size).toBe(FORECAST_MODELS.length);
     expect(FORECAST_MODELS[0]).toBe('best_match');
     // The published, provider-prefixed spellings — the older short ones still resolve upstream.
@@ -78,6 +88,8 @@ describe('catalog contents', () => {
       'dwd_icon_seamless',
       'cmc_gem_seamless',
       'ecmwf_ifs025',
+      'ncep_hgefs025_ensemble_mean',
+      'ncep_aigefs025_ensemble_mean',
     ]) {
       expect(FORECAST_MODELS).toContain(name);
     }
@@ -100,9 +112,15 @@ describe('catalog contents', () => {
     ]);
     const advertised = [
       ...FORECAST_MODELS,
-      ...[...ENSEMBLE_MODELS, ...ARCHIVE_MODELS, ...MARINE_MODELS, ...FLOOD_MODELS].map(
-        (m) => m.name,
-      ),
+      ...[
+        ...ENSEMBLE_MODELS,
+        ...ENSEMBLE_MEAN_MODELS,
+        ...ARCHIVE_MODELS,
+        ...ARCHIVED_FORECAST_MODELS,
+        ...SATELLITE_RADIATION_MODELS,
+        ...MARINE_MODELS,
+        ...FLOOD_MODELS,
+      ].map((m) => m.name),
       ...CLIMATE_MODELS,
     ];
     expect(advertised.filter((name) => DISCONTINUED_MODELS.has(name))).toEqual([]);
@@ -193,5 +211,61 @@ describe('catalog contents', () => {
     // Every reanalysis model answers 1984-01-01 through 1996-12-31 with null.
     expect(FLOOD_DISCHARGE_START_DATE).toBe('1997-01-01');
     expect(FLOOD_MODEL_LIST).not.toContain('1984');
+  });
+
+  it('publishes the five ensemble mean models separately from ENSEMBLE_MODELS (#156)', () => {
+    expect(ENSEMBLE_MEAN_MODELS.map((m) => m.name)).toEqual([
+      'google_weathernext3_ensemble_mean',
+      'ecmwf_ifs025_ensemble_mean',
+      'ecmwf_aifs025_ensemble_mean',
+      'ncep_gefs025_ensemble_mean',
+      'dwd_icon_eps_ensemble_mean_seamless',
+    ]);
+    expect(ENSEMBLE_MEAN_MODEL_NAMES.split(', ')).toEqual(ENSEMBLE_MEAN_MODELS.map((m) => m.name));
+    expect(ENSEMBLE_MEAN_MODEL_LIST).toContain('no precipitation_spread');
+    expect(ENSEMBLE_MEAN_MODEL_LIST).toContain('_p10/_p25/_p50/_p75/_p90');
+    const memberNames = new Set(ENSEMBLE_MODELS.map((m) => m.name));
+    for (const model of ENSEMBLE_MEAN_MODELS) {
+      expect(memberNames.has(model.name)).toBe(false);
+    }
+  });
+
+  it('publishes archived forecast and satellite radiation models apart from ARCHIVE_MODELS (#153, #157)', () => {
+    expect(ARCHIVE_MODELS).toHaveLength(8);
+    expect(ARCHIVED_FORECAST_MODELS.map((m) => m.name)).toEqual([
+      'ncep_gfs_seamless',
+      'ncep_hrrr_conus',
+      'ukmo_seamless',
+      'dwd_icon_seamless',
+      'dwd_icon_d2',
+      'meteofrance_seamless',
+      'cmc_gem_seamless',
+      'ecmwf_ifs025',
+    ]);
+    expect(ARCHIVED_FORECAST_MODEL_NAMES.split(', ')).toEqual(
+      ARCHIVED_FORECAST_MODELS.map((m) => m.name),
+    );
+    expect(ARCHIVED_FORECAST_MODEL_LIST).toContain('uv_index UK/Europe only');
+    expect(ARCHIVED_FORECAST_MODEL_LIST).toContain('visibility Central Europe only from Jul 2024');
+    expect(ARCHIVED_FORECAST_MODEL_LIST).toContain('cape from Mar 2024');
+
+    expect(SATELLITE_RADIATION_MODELS.map((m) => m.name)).toEqual([
+      'eumetsat_sarah3',
+      'eumetsat_lsa_saf_msg',
+      'noaa_goes19',
+    ]);
+    expect(SATELLITE_RADIATION_MODEL_NAMES.split(', ')).toEqual(
+      SATELLITE_RADIATION_MODELS.map((m) => m.name),
+    );
+    expect(SATELLITE_RADIATION_MODEL_LIST).toContain('land only');
+    expect(SATELLITE_RADIATION_MODEL_LIST).not.toContain('jma_jaxa_himawari');
+    expect(SATELLITE_RADIATION_MODEL_LIST).not.toContain('jma_jaxa_mtg_fci');
+    expect(SATELLITE_RADIATION_MODEL_LIST).not.toContain('satellite_radiation_seamless');
+
+    expect(HISTORICAL_MODEL_NAMES.split(', ')).toEqual(
+      [...ARCHIVE_MODELS, ...ARCHIVED_FORECAST_MODELS, ...SATELLITE_RADIATION_MODELS].map(
+        (m) => m.name,
+      ),
+    );
   });
 });

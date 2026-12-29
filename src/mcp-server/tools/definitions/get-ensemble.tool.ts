@@ -33,6 +33,8 @@ import {
 } from '../member-columns.js';
 import {
   DEFAULT_ENSEMBLE_MODEL,
+  ENSEMBLE_MEAN_MODEL_LIST,
+  ENSEMBLE_MEAN_MODEL_NAMES,
   ENSEMBLE_MODEL_LIST,
   ENSEMBLE_MODEL_NAMES,
   ENSEMBLE_MODELS,
@@ -50,6 +52,7 @@ import {
   describeInstantOffsets,
   describeNullValues,
   describePolarDays,
+  isEnsembleMeanModel,
   type ModelSelection,
   renderNotice,
 } from '../response-notice.js';
@@ -146,20 +149,32 @@ function payloadNarrowing(modelsLever: string | undefined): string {
     : 'fewer forecast_days / past_days, or fewer hourly_variables / daily_variables';
 }
 
+const PERCENTILE_SUFFIXES = ['_p10', '_p25', '_p50', '_p75', '_p90'] as const;
+
+const isSpreadVariable = (variable: string): boolean =>
+  variable.length > '_spread'.length && variable.endsWith('_spread');
+
+const isPercentileVariable = (variable: string): boolean =>
+  PERCENTILE_SUFFIXES.some(
+    (suffix) => variable.length > suffix.length && variable.endsWith(suffix),
+  );
+
 /**
- * The notice for the columns upstream reported with the unit `"undefined"` across every
- * member, read from the response's unit maps: each variable named once however many
- * members carry it, with the model that does not serve it — the model its columns end in
- * when several answered, the requested model when there was one, and otherwise whichever
- * of the requested models upstream left in the response. `undefined` when there are none.
+ * The notice for the columns upstream reported with the unit `"undefined"`, read from the
+ * response's unit maps: each variable named once however many members carry it, with the
+ * model that does not serve it — the model its columns end in when several answered, the
+ * requested model when there was one, and otherwise whichever of the requested models
+ * upstream left in the response. `undefined` when there are none.
  *
  * The unit can be one model's: a name can come back as data under one requested model
  * and "undefined" under another. A name from another endpoint's family is "undefined" on
  * every model (hourly=pm2_5 on ecmwf_ifs025_ensemble and ncep_gefs025 alike), so another
  * model is offered only where this response shows one serving the name — another
  * requested model's columns for it under a real unit, with values the response does not
- * withhold as wrong — and a name none serves is sent to the tool that serves its kind. A
- * name sent under the wrong cadence draws HTTP 400 instead.
+ * withhold as wrong — or where the name carries an ensemble-mean suffix (`_spread`,
+ * `_p10`–`_p90`) that another ensemble mean model serves. Every other unserved name is
+ * sent to the tool that serves its kind. A name sent under the wrong cadence draws HTTP
+ * 400 instead.
  */
 function describeUnserved(
   { models = [], withheld }: ModelSelection,
@@ -169,10 +184,13 @@ function describeUnserved(
   const unserved = new Map<string | undefined, Set<string>>();
   /** Variable → the requested models whose columns for it carry a real unit. */
   const served = new Map<string, Set<string>>();
+  /** Models whose response columns carry `_memberNN` suffixes (absent for mean models). */
+  const hasMembers = new Set<string | undefined>();
   for (const units of unitMaps) {
     for (const [column, unit] of Object.entries(units ?? {})) {
       if (column === 'time') continue;
-      const { model, variable } = readColumn(column, models);
+      const { member, model, variable } = readColumn(column, models);
+      if (member !== undefined) hasMembers.add(model);
       if (unit === 'undefined') {
         unserved.set(model, (unserved.get(model) ?? new Set<string>()).add(variable));
       } else if (model !== undefined) {
@@ -184,10 +202,14 @@ function describeUnserved(
 
   const answered =
     models.length > 1 ? `the one of ${models.join(', ')} that answered` : models.join(', ');
-  const sentences = [...unserved].map(
-    ([model, variables]) =>
-      `${[...variables].join(', ')} returned no data on any member${model === undefined ? '' : ` of ${model}`} — Open-Meteo reported the unit as "undefined", which means ${model ?? answered} does not serve ${variables.size === 1 ? 'that name' : 'those names'}.`,
-  );
+  const sentences = [...unserved].map(([model, variables]) => {
+    const where = hasMembers.has(model)
+      ? ` on any member${model === undefined ? '' : ` of ${model}`}`
+      : model === undefined
+        ? ''
+        : ` from ${model}`;
+    return `${[...variables].join(', ')} returned no data${where} — Open-Meteo reported the unit as "undefined", which means ${model ?? answered} does not serve ${variables.size === 1 ? 'that name' : 'those names'}.`;
+  });
 
   const names = [...new Set([...unserved.values()].flatMap((set) => [...set]))];
   for (const variable of names) {
@@ -198,17 +220,40 @@ function describeUnserved(
     const from = servers.length === 1 ? servers[0] : `one of ${servers.join(', ')}`;
     sentences.push(`Read ${variable} from ${from}.`);
   }
-  const routed = names.filter((variable) => !served.has(variable));
-  if (routed.length > 0) {
+  const spreadRouted: string[] = [];
+  const percentileRouted: string[] = [];
+  const otherRouted: string[] = [];
+  for (const variable of names) {
+    if (served.has(variable)) continue;
+    if (isSpreadVariable(variable)) spreadRouted.push(variable);
+    else if (isPercentileVariable(variable)) percentileRouted.push(variable);
+    else otherRouted.push(variable);
+  }
+  if (spreadRouted.length > 0) {
+    const target = models.some(isEnsembleMeanModel)
+      ? 'another ensemble mean model'
+      : 'an ensemble mean model';
     sentences.push(
-      `Request ${routed.join(', ')} from the tool that serves that kind of variable — air-quality variables (pm2_5, …) from openmeteo_get_air_quality, marine variables (wave_height, …) from openmeteo_get_marine — or drop ${routed.length === 1 ? 'it' : 'them'}.`,
+      `Request ${spreadRouted.join(', ')} from ${target} (google_weathernext3_ensemble_mean lacks precipitation_spread — use precipitation_p10–_p90 there), or drop ${spreadRouted.length === 1 ? 'it' : 'them'}.`,
+    );
+  }
+  if (percentileRouted.length > 0) {
+    sentences.push(
+      models.includes('google_weathernext3_ensemble_mean')
+        ? `Drop ${percentileRouted.join(', ')} — google_weathernext3_ensemble_mean is the only ensemble mean model serving _p10–_p90 percentiles and does not carry ${percentileRouted.length === 1 ? 'it' : 'them'}.`
+        : `Request ${percentileRouted.join(', ')} from google_weathernext3_ensemble_mean (the only ensemble mean model serving _p10–_p90 percentiles), or drop ${percentileRouted.length === 1 ? 'it' : 'them'}.`,
+    );
+  }
+  if (otherRouted.length > 0) {
+    sentences.push(
+      `Request ${otherRouted.join(', ')} from the tool that serves that kind of variable — air-quality variables (pm2_5, …) from openmeteo_get_air_quality, marine variables (wave_height, …) from openmeteo_get_marine — or drop ${otherRouted.length === 1 ? 'it' : 'them'}.`,
     );
   }
   return sentences.join(' ');
 }
 
 export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
-  description: `Probabilistic ensemble weather forecast — up to 64 ensemble members, up to 35 days ahead with optional past_days (0–92). Most models end within 16 days; a model's columns are null past its horizon, and the response notice names where its data ends. Each member's values appear as separate columns named with a member suffix (e.g. temperature_2m_member01, temperature_2m_member02). Use the spread across members to compute exceedance probabilities, quantify forecast uncertainty, and build decision thresholds. Available models: ${ENSEMBLE_MODEL_LIST}. Omit models to use ${DEFAULT_ENSEMBLE_MODEL}. Name several models to compare them in one call: every column then also ends in its model's name (temperature_2m_member01_ncep_gefs025), and the notice gives each model's member count. A regional model returns no data outside the area it covers. Requested alone, that comes back as an input error naming the coverage gap, not a transient failure, so pick a global model or move the coordinate inside the region rather than retrying; requested beside a model that covers the coordinate, it is left out of the response and the notice says so. A model name this list does not carry is still sent upstream, so a newly added one keeps working. Large multi-member, multi-day pulls produce thousands of records and spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. At least one of hourly_variables or daily_variables is required.`,
+  description: `Probabilistic ensemble weather forecast — up to 64 ensemble members or single-column ensemble mean models, up to 35 days ahead with optional past_days (0–92). Most models end within 16 days; a model's columns are null past its horizon, and the response notice names where its data ends. Per-member models return each member as a separate column named with a member suffix (e.g. temperature_2m_member01, temperature_2m_member02); use the spread across members to compute exceedance probabilities for arbitrary thresholds and build decision thresholds. Ensemble mean models return one column per variable with no individual members (member_count is omitted when only mean models are requested), avoiding large member fan-outs for uncertainty summaries: in hourly_variables, append _spread (standard deviation; temperature spreads stay in K even under temperature_unit: "fahrenheit") on mean models, or _p10, _p25, _p50, _p75, _p90 on google_weathernext3_ensemble_mean only (google_weathernext3_ensemble_mean has no precipitation_spread — it returns unit "undefined" and nulls; use precipitation_p10–_p90 instead). Plain daily_variables (e.g. temperature_2m_max, precipitation_sum) work on mean models without suffixes; suffixed daily names are rejected upstream. Fixed percentiles cannot give exceedance probabilities for an arbitrary threshold — those still require per-member models. Per-member models: ${ENSEMBLE_MODEL_LIST}. Ensemble mean models (one column per variable, no members): ${ENSEMBLE_MEAN_MODEL_LIST}. Omit models to use ${DEFAULT_ENSEMBLE_MODEL}. Name several models to compare them in one call: every column then also ends in its model's name (temperature_2m_member01_ncep_gefs025), and the notice gives each model's member count. A regional model returns no data outside the area it covers. Requested alone, that comes back as an input error naming the coverage gap, not a transient failure, so pick a global model or move the coordinate inside the region rather than retrying; requested beside a model that covers the coordinate, it is left out of the response and the notice says so. A model name this list does not carry is still sent upstream, so a newly added one keeps working. Large multi-member, multi-day pulls produce thousands of records and spill to a DataCanvas when canvas is enabled, returning canvas_id and table_name with truncated: true — inspect the staged columns with openmeteo_dataframe_describe, then query the full set with openmeteo_dataframe_query. Pass stage: true or an existing canvas_id to stage smaller inline-sized results on a canvas too (returning all rows with truncated: false alongside canvas_id and table_name). With canvas disabled, oversized results return a bounded preview instead. At least one of hourly_variables or daily_variables is required.`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   errors: [
@@ -224,8 +269,8 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An unknown variable name or unsupported model was requested.',
       recovery: variableOrModelRecovery(
-        'Check the variable name against Open-Meteo ensemble docs. Common hourly: temperature_2m, precipitation, wind_speed_10m. Common daily: temperature_2m_max, temperature_2m_min, precipitation_sum.',
-        ENSEMBLE_MODEL_NAMES,
+        'Check the variable name against Open-Meteo ensemble docs. Common hourly: temperature_2m, precipitation, wind_speed_10m (on mean models, append _spread — or _p10/_p25/_p50/_p75/_p90 on google_weathernext3_ensemble_mean — in hourly_variables only). Common daily: temperature_2m_max, temperature_2m_min, precipitation_sum (plain names only; suffixed daily names are rejected).',
+        `${ENSEMBLE_MODEL_NAMES}, ${ENSEMBLE_MEAN_MODEL_NAMES}`,
       ),
       retryable: false,
     },
@@ -278,13 +323,13 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
     longitude: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
     elevation: elevationInput,
     hourly_variables: nameList(FORMER_VARIABLE_CAP).describe(
-      'Hourly variables to fetch across all ensemble members (e.g., ["temperature_2m", "precipitation", "wind_speed_10m"]). Each variable appears as temperature_2m_member01, temperature_2m_member02, … in the output. Hourly names only — a daily-only aggregate such as precipitation_sum or wind_speed_10m_max belongs in daily_variables and is rejected here; temperature_2m_max and temperature_2m_min are an exception, published here as 3-hourly aggregations as well as daily. At least one of hourly_variables or daily_variables required.',
+      'Hourly variables to fetch across all ensemble members (e.g., ["temperature_2m", "precipitation", "wind_speed_10m"]). On per-member models, each variable appears as temperature_2m_member01, temperature_2m_member02, … in the output. On ensemble mean models, each variable returns one column without member suffixes, and hourly_variables also accepts _spread (standard deviation; temperature spreads stay in K even under temperature_unit: "fahrenheit") on mean models plus _p10, _p25, _p50, _p75, _p90 on google_weathernext3_ensemble_mean only (google_weathernext3_ensemble_mean has no precipitation_spread — it returns unit "undefined" and nulls; use precipitation_p10–_p90 instead). Fixed percentiles cannot give exceedance odds for an arbitrary threshold — use a per-member model for threshold exceedance probabilities. Hourly names only — a daily-only aggregate such as precipitation_sum or wind_speed_10m_max belongs in daily_variables and is rejected here; temperature_2m_max and temperature_2m_min are an exception, published here as 3-hourly aggregations as well as daily. At least one of hourly_variables or daily_variables required.',
     ),
     daily_variables: nameList(FORMER_VARIABLE_CAP).describe(
-      'Daily variables to fetch across all ensemble members (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum"]). Each variable appears as temperature_2m_max_member01, … Daily names only — an hourly name such as precipitation or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary use its published aggregate (precipitation_sum, temperature_2m_max). moonrise, moonset, and moon_phase are daily names too; moon_phase runs from 0 to 1, where 0 and 1 are the new moon, 0.25 first quarter, 0.5 full, and 0.75 last quarter. At least one of hourly_variables or daily_variables required.',
+      'Daily variables to fetch across all ensemble members (e.g., ["temperature_2m_max", "temperature_2m_min", "precipitation_sum"]). On per-member models, each variable appears as temperature_2m_max_member01, … Plain daily variables also work on ensemble mean models as single columns without suffixes — _spread and _p10–_p90 suffixes are hourly only and are rejected upstream in daily_variables. Daily names only — an hourly name such as precipitation or temperature_2m belongs in hourly_variables and is rejected here; for a daily summary use its published aggregate (precipitation_sum, temperature_2m_max). moonrise, moonset, and moon_phase are daily names too; moon_phase runs from 0 to 1, where 0 and 1 are the new moon, 0.25 first quarter, 0.5 full, and 0.75 last quarter. At least one of hourly_variables or daily_variables required.',
     ),
     models: nameList().describe(
-      `Ensemble models to use: ${ENSEMBLE_MODEL_LIST}. Member counts include the control run. Omit or leave empty to use ${DEFAULT_ENSEMBLE_MODEL}. Name several (e.g. ["ecmwf_ifs025_ensemble", "ncep_gefs025"]) to compare them in one call: every column then ends in its model's name, and a regional model with no data at the coordinate is left out of the response, which the notice reports — when no named model covers the coordinate, the call fails as a coverage gap. Blank names are dropped and a repeated name counts once. A name outside this list is sent upstream rather than rejected here, so a model Open-Meteo adds later still works.`,
+      `Ensemble models to use. Per-member models (member counts include the control run): ${ENSEMBLE_MODEL_LIST}. Ensemble mean models (one column per variable, no individual members): ${ENSEMBLE_MEAN_MODEL_LIST}. Omit or leave empty to use ${DEFAULT_ENSEMBLE_MODEL}. Name several (e.g. ["ecmwf_ifs025_ensemble", "ncep_gefs025"]) to compare them in one call: every column then ends in its model's name, and a regional model with no data at the coordinate is left out of the response, which the notice reports — when no named model covers the coordinate, the call fails as a coverage gap. Blank names are dropped and a repeated name counts once. A name outside this list is sent upstream rather than rejected here, so a model Open-Meteo adds later still works.`,
     ),
     forecast_days: z
       .number()
@@ -362,7 +407,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .number()
       .optional()
       .describe(
-        'Number of distinct perturbed ensemble members in the response, counted from the _memberNN in the column names; with several models, the sum across them, and the notice gives each model its own count. A control-run column, the one without _memberNN, is not counted.',
+        'Number of distinct perturbed ensemble members in the response, counted from the _memberNN in the column names; with several models, the sum across them, and the notice gives each model its own count. A control-run column, the one without _memberNN, is not counted. Absent when no column carries individual members (such as ensemble mean models alone).',
       ),
     hourly: z
       .array(z.record(z.string(), z.unknown()))
@@ -417,7 +462,7 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
       .string()
       .optional()
       .describe(
-        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" across every member (a name the selected model does not carry); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data; evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
+        'Everything this response needs to say beyond the data, composed into one advisory: with several models, how the columns are named and how many members each model returned, and any requested model the response left out; variables the endpoint returned with the unit "undefined" (a name the selected model does not carry, with ensemble-mean hints for _spread and _p10–_p90 suffixes); recognized variables whose requested window runs past the model\'s horizon, with the timestamps that do carry values, per model when several answered; a selected model Open-Meteo lists as discontinued, with that date, when its nulls run past its last data; evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead, or left in place with a condensation caveat on named NCEP models; the plane Open-Meteo filled in for a requested global_tilted_irradiance or global_tilted_irradiance_instant (a horizontal surface when tilt was omitted, a south-facing panel when tilt was set without azimuth); the dates the sun stays up or stays down, on which daily sunrise and sunset are both 00:00 at utc_offset_seconds rather than events, per model where models differ; the dates whose moonrise or moonset is null because that event did not happen in the 24 hours that row covers, from 00:00 at utc_offset_seconds, per model where models differ; the daily dates whose aggregates do not run midnight to midnight local time, because Open-Meteo bounds every daily row at utc_offset_seconds and those dates observe another offset; that every time is given at utc_offset_seconds when this server cannot resolve the echoed time zone, or when its time-zone data gives that zone another offset at the moment Open-Meteo answered; and, when staged on a canvas (on spill or explicit stage / canvas_id), the canvas and table holding the full row set plus the two dataframe tools that read it — plus, when a truncated staged preview skipped leading rows without model data, the first shown timestamp and skipped count — that the canvas_id supplied was unknown or expired, so the rows went to a new canvas without the old one’s tables; or, when an explicit inline stage could not run (DataCanvas disabled, or no hourly/daily rows) or a spilled result had DataCanvas disabled, why nothing was staged and how to proceed.',
       ),
   },
 
@@ -766,10 +811,13 @@ export const openmeteoGetEnsembleTool = tool('openmeteo_get_ensemble', {
 
   format: (result) => {
     const models = result.model.split(',');
+    const modelLine = `**${models.length > 1 ? 'Models' : 'Model'}:** ${result.model}`;
     const lines = [
       '## Ensemble weather forecast',
       `**Location:** ${result.latitude}, ${result.longitude} | **Elevation:** ${result.elevation}m | **Timezone:** ${result.timezone} | **utc_offset_seconds:** ${result.utc_offset_seconds}`,
-      `**${models.length > 1 ? 'Models' : 'Model'}:** ${result.model} | **Members:** ${result.member_count ?? 'unknown'}`,
+      result.member_count === undefined
+        ? modelLine
+        : `${modelLine} | **Members:** ${result.member_count}`,
       `**Records:** ${result.record_count} | **Truncated:** ${result.truncated}`,
     ];
 

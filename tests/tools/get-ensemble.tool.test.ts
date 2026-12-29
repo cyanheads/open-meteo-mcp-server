@@ -1111,7 +1111,7 @@ describe('openmeteoGetEnsembleTool', () => {
     },
   );
 
-  it('formats the model line even when no member columns came back', () => {
+  it('omits the Members header segment when no member columns came back', () => {
     const blocks = openmeteoGetEnsembleTool.format!({
       latitude: 47.6,
       longitude: -122.3,
@@ -1124,7 +1124,10 @@ describe('openmeteoGetEnsembleTool', () => {
       daily: [{ time: '2026-06-03', temperature_2m_max: 18.5 }],
       daily_units: { temperature_2m_max: '°C' },
     });
-    expect(firstText(blocks)).toContain('**Model:** ecmwf_ifs025_ensemble | **Members:** unknown');
+    const text = firstText(blocks);
+    expect(text).toContain('**Model:** ecmwf_ifs025_ensemble\n');
+    expect(text).not.toContain('**Members:**');
+    expect(text).not.toContain('unknown');
   });
 
   it('renders every hourly row (non-truncated) with no cap or "…and N more" (format parity)', () => {
@@ -3259,5 +3262,661 @@ describe('openmeteoGetEnsembleTool evapotranspiration masking (#143)', () => {
     expect(openmeteoGetEnsembleTool.enrichment?.notice.description).toContain(
       'evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead',
     );
+  });
+
+  it('announces condensation-only NCEP members instead of dropping the notice when count === 0 (#151)', async () => {
+    // Live capture slice: issue-151/captures/p5-fairbanks-gefs-ensemble.json (64.84, -147.72).
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 64.75,
+      longitude: -147.75,
+      generationtime_ms: 0.32,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 136,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration: 'mm',
+        evapotranspiration_member01: 'mm',
+        latent_heat_flux: 'W/m²',
+        latent_heat_flux_member01: 'W/m²',
+      },
+      hourly: {
+        time: hourlyTimes(4, '2026-12-29T10:00Z'),
+        evapotranspiration: [0, 0, 0, 0],
+        evapotranspiration_member01: [0, 0.01, 0.01, 0.01],
+        latent_heat_flux: [0, 0, 0, 0],
+        latent_heat_flux_member01: [0, -6.9, -6.9, -6.9],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 64.84,
+      longitude: -147.72,
+      models: ['ncep_gefs025'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      notice: string;
+    };
+    expect(structured.hourly[1]).toEqual({
+      time: '2026-12-29T11:00+00:00',
+      evapotranspiration: 0,
+      evapotranspiration_member01: 0.01,
+    });
+    expect(Object.keys(structured.hourly_units)).toEqual([
+      'time',
+      'evapotranspiration',
+      'evapotranspiration_member01',
+    ]);
+    expect(structured.notice).toBe(
+      'Hourly evapotranspiration values above 0 are left in place but can be condensation rather than evaporation: Open-Meteo computes them from latent_heat_flux as if negative meant evaporation, and NCEP models send the opposite sign, so their evaporation comes back as 0 and their condensation as evaporation. Read latent_heat_flux instead (the raw flux: on NCEP models positive is evaporation, and 1 W/m² is 0.00144 mm an hour) or et0_fao_evapotranspiration (for a reference grass surface).',
+    );
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+    expect(firstText(result.content)).not.toContain('latent_heat_flux');
+  });
+
+  it('never recommends a condensation-only NCEP model as the fallback for an empty sibling model (#151)', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      ...KANSAS,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration_ncep_gefs025: 'mm',
+        latent_heat_flux_ncep_gefs025: 'W/m²',
+        evapotranspiration_dwd_icon_global_eps: 'mm',
+        latent_heat_flux_dwd_icon_global_eps: 'W/m²',
+      },
+      hourly: {
+        time: hourlyTimes(3, '2026-12-29T10:00Z'),
+        evapotranspiration_ncep_gefs025: [0, 0.01, 0],
+        latent_heat_flux_ncep_gefs025: [0, -6.9, 0],
+        evapotranspiration_dwd_icon_global_eps: [null, null, null],
+        latent_heat_flux_dwd_icon_global_eps: [null, null, null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      ...CALL,
+      models: ['ncep_gefs025', 'dwd_icon_global_eps'],
+      hourly_variables: ['evapotranspiration'],
+      forecast_days: 1,
+    });
+
+    const { notice } = result.structuredContent as unknown as { notice: string };
+    expect(notice).not.toContain('Read it from ncep_gefs025');
+    expect(notice).toContain(
+      'Hourly evapotranspiration values above 0 from ncep_gefs025 are left in place but can be condensation rather than evaporation:',
+    );
+  });
+});
+
+describe('openmeteoGetEnsembleTool ensemble mean models (#156)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCanvasInstance = undefined;
+    mockSpillover.mockResolvedValue({ spilled: false, previewRows: [] });
+  });
+
+  const MEAN_MODELS = [
+    'google_weathernext3_ensemble_mean',
+    'ecmwf_ifs025_ensemble_mean',
+    'ecmwf_aifs025_ensemble_mean',
+    'ncep_gefs025_ensemble_mean',
+    'dwd_icon_eps_ensemble_mean_seamless',
+  ] as const;
+
+  it('advertises the 5 mean models, hourly suffixes, daily behavior, and threshold-odds boundary across descriptions and recovery', () => {
+    const shape = openmeteoGetEnsembleTool.input.shape;
+    const invalidVariable = openmeteoGetEnsembleTool.errors?.find(
+      (entry) => entry.reason === 'invalid_variable',
+    );
+
+    for (const model of MEAN_MODELS) {
+      expect(openmeteoGetEnsembleTool.description).toContain(model);
+      expect(shape.models.description).toContain(model);
+      expect(invalidVariable?.recovery).toContain(model);
+    }
+
+    const combined = `${openmeteoGetEnsembleTool.description}\n${shape.hourly_variables.description}\n${shape.daily_variables.description}`;
+    expect(combined).toContain('_spread');
+    expect(combined).toContain('_p10');
+    expect(combined).toContain('_p25');
+    expect(combined).toContain('_p50');
+    expect(combined).toContain('_p75');
+    expect(combined).toContain('_p90');
+    expect(combined).toContain('precipitation_spread');
+    expect(combined).toMatch(/fahrenheit/i);
+    expect(shape.hourly_variables.description).toMatch(/\bK\b/);
+    expect(shape.hourly_variables.description).toMatch(/threshold/i);
+    expect(shape.daily_variables.description).toMatch(/without suffixes|plain daily/i);
+    expect(openmeteoGetEnsembleTool.enrichment?.notice.description).toContain(
+      'evapotranspiration values withheld as null because Open-Meteo reads NCEP models’ latent heat flux with the wrong sign, with how many and what to read instead, or left in place with a condensation caveat on named NCEP models',
+    );
+  });
+
+  it('never offers a mean model from fewerMembersLever on request_too_large', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      error: true,
+      reason:
+        'Your API call requests too much data. Please reduce the number of variables, locations and/or weather models.',
+    });
+
+    const meanErr = await wireError(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m'],
+      models: 'google_weathernext3_ensemble_mean',
+      forecast_days: 16,
+    });
+    expect(meanErr.data?.reason).toBe('request_too_large');
+    expect(meanErr.message).not.toContain('fewer members');
+
+    const memberErr = await wireError(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m'],
+      models: 'ecmwf_ifs025_ensemble',
+      forecast_days: 16,
+    });
+    expect(memberErr.message).toContain('a models value with fewer members');
+    for (const model of MEAN_MODELS) {
+      expect(memberErr.message).not.toContain(model);
+    }
+  });
+
+  it('handles WeatherNext 3 hourly mean, _spread, percentiles, omitted member_count, and targeted precipitation_spread notice', async () => {
+    // Live capture slice: issue-156/captures/weathernext3-hourly-vars.json
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.41,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m: '°C',
+        temperature_2m_spread: 'K',
+        temperature_2m_p10: '°C',
+        temperature_2m_p90: '°C',
+        precipitation: 'mm',
+        precipitation_spread: 'undefined',
+        precipitation_p90: 'mm',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00', '2026-12-29T01:00'],
+        temperature_2m: [11.1, 10.8],
+        temperature_2m_spread: [1.5, 1.2],
+        temperature_2m_p10: [9.2, 9.4],
+        temperature_2m_p90: [13.1, 12.5],
+        precipitation: [0.1, 0.2],
+        precipitation_spread: [null, null],
+        precipitation_p90: [0.4, 0.5],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: [
+        'temperature_2m',
+        'temperature_2m_spread',
+        'temperature_2m_p10',
+        'temperature_2m_p90',
+        'precipitation',
+        'precipitation_spread',
+        'precipitation_p90',
+      ],
+      models: ['google_weathernext3_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      hourly_units: Record<string, string>;
+      member_count?: number;
+      model: string;
+      notice?: string;
+    };
+    expect(structured.model).toBe('google_weathernext3_ensemble_mean');
+    expect(structured.member_count).toBeUndefined();
+    expect(structured.hourly[0]).toEqual({
+      time: '2026-12-29T00:00+00:00',
+      temperature_2m: 11.1,
+      temperature_2m_spread: 1.5,
+      temperature_2m_p10: 9.2,
+      temperature_2m_p90: 13.1,
+      precipitation: 0.1,
+      precipitation_spread: null,
+      precipitation_p90: 0.4,
+    });
+    expect(structured.hourly_units.temperature_2m_spread).toBe('K');
+    // Targeted _spread notice instead of openmeteo_get_air_quality / openmeteo_get_marine.
+    expect(structured.notice).toContain(
+      'precipitation_spread returned no data — Open-Meteo reported the unit as "undefined", which means google_weathernext3_ensemble_mean does not serve that name.',
+    );
+    expect(structured.notice).toContain('another ensemble mean model');
+    expect(structured.notice).toContain('precipitation_p10');
+    expect(structured.notice).not.toContain('openmeteo_get_air_quality');
+    expect(structured.notice).not.toContain('openmeteo_get_marine');
+    expect(structured.notice).not.toContain('on any member');
+    expect(renderedText(trailerOf(result))).toBe(structured.notice);
+
+    const text = firstText(result.content);
+    expect(text).toContain('**Model:** google_weathernext3_ensemble_mean\n');
+    expect(text).not.toContain('**Members:**');
+    expect(text).not.toContain('Members: unknown');
+    expect(text).toContain('temperature_2m_spread: K');
+  });
+
+  it('keeps temperature_2m_spread in K under temperature_unit: "fahrenheit" (weathernext3-fahrenheit.json)', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.08,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m: '°F',
+        temperature_2m_spread: 'K',
+        temperature_2m_p10: '°F',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00', '2026-12-29T01:00'],
+        temperature_2m: [52.0, 51.4],
+        temperature_2m_spread: [1.5, 1.2],
+        temperature_2m_p10: [48.6, 48.9],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m', 'temperature_2m_spread', 'temperature_2m_p10'],
+      models: ['google_weathernext3_ensemble_mean'],
+      temperature_unit: 'fahrenheit',
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as {
+      hourly_units: Record<string, string>;
+      member_count?: number;
+      notice?: string;
+    };
+    expect(structured.member_count).toBeUndefined();
+    expect(structured.notice).toBeUndefined();
+    expect(structured.hourly_units).toEqual({
+      time: 'iso8601',
+      temperature_2m: '°F',
+      temperature_2m_spread: 'K',
+      temperature_2m_p10: '°F',
+    });
+    expect(firstText(result.content)).toContain(
+      'temperature_2m: °F | temperature_2m_spread: K | temperature_2m_p10: °F',
+    );
+  });
+
+  it('serves plain daily variables on a mean model with omitted member_count and forwards suffixed daily names upstream', async () => {
+    // Live capture: issue-156/captures/weathernext3-daily-plain.json
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.1,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      daily_units: {
+        time: 'iso8601',
+        temperature_2m_max: '°C',
+        temperature_2m_min: '°C',
+        precipitation_sum: 'mm',
+      },
+      daily: {
+        time: ['2026-12-29', '2026-12-30'],
+        temperature_2m_max: [11.1, 9.1],
+        temperature_2m_min: [6.7, 4.8],
+        precipitation_sum: [6.2, 8.9],
+      },
+    });
+
+    const ok = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      daily_variables: ['temperature_2m_max', 'temperature_2m_min', 'precipitation_sum'],
+      models: ['google_weathernext3_ensemble_mean'],
+      forecast_days: 2,
+      timezone: 'GMT',
+    });
+
+    expect(ok.isError).toBeFalsy();
+    expect((ok.structuredContent as { member_count?: number }).member_count).toBeUndefined();
+    expect((ok.structuredContent as { notice?: string }).notice).toBeUndefined();
+    expect(firstText(ok.content)).not.toContain('**Members:**');
+
+    // Live capture: issue-156/captures/weathernext3-daily-p10.json
+    mockGetEnsemble.mockResolvedValue({
+      error: true,
+      reason:
+        'Invalid value: Cannot initialize ForecastVariableDaily from invalid String value temperature_2m_p10',
+    });
+
+    const err = await wireError(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      daily_variables: ['temperature_2m_p10'],
+      models: ['google_weathernext3_ensemble_mean'],
+    });
+    expect(err.data?.reason).toBe('invalid_variable');
+    expect(err.message).toContain('temperature_2m_p10');
+    expect(err.data?.recovery?.hint).toContain('google_weathernext3_ensemble_mean');
+  });
+
+  it('points unserved _p10/_p90 on a non-WeatherNext-3 mean model at google_weathernext3_ensemble_mean', async () => {
+    // Live capture slice: issue-156/captures/ecmwf-mean-hourly-daily.json
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 0.16,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m: '°C',
+        temperature_2m_spread: 'K',
+        temperature_2m_p10: 'undefined',
+        temperature_2m_p90: 'undefined',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00'],
+        temperature_2m: [9.7],
+        temperature_2m_spread: [0.8],
+        temperature_2m_p10: [null],
+        temperature_2m_p90: [null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: [
+        'temperature_2m',
+        'temperature_2m_spread',
+        'temperature_2m_p10',
+        'temperature_2m_p90',
+      ],
+      models: ['ecmwf_ifs025_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain(
+      'temperature_2m_p10, temperature_2m_p90 returned no data — Open-Meteo reported the unit as "undefined", which means ecmwf_ifs025_ensemble_mean does not serve those names.',
+    );
+    expect(notice).toContain('google_weathernext3_ensemble_mean');
+    expect(notice).not.toContain('openmeteo_get_air_quality');
+    expect(notice).not.toContain('openmeteo_get_marine');
+    expect(renderedText(trailerOf(result))).toBe(notice);
+  });
+
+  it('does not loop back to google_weathernext3_ensemble_mean when WeatherNext 3 itself lacks a percentile variable', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      hourly_units: { time: 'iso8601', temperature_2m: '°C', uv_index_p10: 'undefined' },
+      hourly: { time: ['2026-12-29T00:00'], temperature_2m: [11.1], uv_index_p10: [null] },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m', 'uv_index_p10'],
+      models: ['google_weathernext3_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('Drop uv_index_p10');
+    expect(notice).not.toContain('Request uv_index_p10 from google_weathernext3_ensemble_mean');
+    expect(notice).not.toContain('openmeteo_get_air_quality');
+  });
+
+  it('routes _spread on a member model to an ensemble mean model while keeping pm2_5 on its endpoint tool', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      ...MOCK_RESPONSE,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_member01: '°C',
+        temperature_2m_spread_member01: 'undefined',
+        pm2_5_member01: 'undefined',
+      },
+      hourly: {
+        time: ['2026-06-03T00:00'],
+        temperature_2m_member01: [14.2],
+        temperature_2m_spread_member01: [null],
+        pm2_5_member01: [null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m', 'temperature_2m_spread', 'pm2_5'],
+      models: ['ecmwf_ifs025_ensemble'],
+      forecast_days: 1,
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('Request temperature_2m_spread from an ensemble mean model');
+    expect(notice).toContain('Request pm2_5 from the tool that serves that kind of variable');
+    expect(notice).toContain('openmeteo_get_air_quality');
+  });
+
+  it('reports memberless multi-mean-model calls cleanly and points precipitation_spread at the serving mean models', async () => {
+    // Live capture slice: issue-156/captures/ensemble-5-mean-models.json
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.4,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        precipitation_spread_google_weathernext3_ensemble_mean: 'undefined',
+        precipitation_spread_ecmwf_ifs025_ensemble_mean: 'mm',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00'],
+        precipitation_spread_google_weathernext3_ensemble_mean: [null],
+        precipitation_spread_ecmwf_ifs025_ensemble_mean: [0.07],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['precipitation_spread'],
+      models: ['google_weathernext3_ensemble_mean', 'ecmwf_ifs025_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      member_count?: number;
+      notice?: string;
+    };
+    expect(structured.member_count).toBeUndefined();
+    expect(structured.notice).toContain(
+      'No column in this response carries individual members, so there is no member_count.',
+    );
+    expect(structured.notice).toContain(
+      'Read precipitation_spread from ecmwf_ifs025_ensemble_mean.',
+    );
+    expect(structured.notice).not.toContain('openmeteo_get_air_quality');
+    const text = firstText(result.content);
+    expect(text).toContain(
+      '**Models:** google_weathernext3_ensemble_mean,ecmwf_ifs025_ensemble_mean\n',
+    );
+    expect(text).not.toContain('**Members:**');
+  });
+
+  it('mixes a mean model with a member model: sums only perturbed members and routes suffixes to WeatherNext 3', async () => {
+    // Live capture slice: issue-156/captures/ensemble-mixed-mean-member.json
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.600006,
+      longitude: -122.35,
+      generationtime_ms: 0.83,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        temperature_2m_google_weathernext3_ensemble_mean: '°C',
+        temperature_2m_spread_google_weathernext3_ensemble_mean: 'K',
+        temperature_2m_p10_google_weathernext3_ensemble_mean: '°C',
+        temperature_2m_ecmwf_ifs025_ensemble: '°C',
+        temperature_2m_member01_ecmwf_ifs025_ensemble: '°C',
+        temperature_2m_member02_ecmwf_ifs025_ensemble: '°C',
+        temperature_2m_spread_ecmwf_ifs025_ensemble: 'undefined',
+        temperature_2m_spread_member01_ecmwf_ifs025_ensemble: 'undefined',
+        temperature_2m_spread_member02_ecmwf_ifs025_ensemble: 'undefined',
+        temperature_2m_p10_ecmwf_ifs025_ensemble: 'undefined',
+        temperature_2m_p10_member01_ecmwf_ifs025_ensemble: 'undefined',
+        temperature_2m_p10_member02_ecmwf_ifs025_ensemble: 'undefined',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00'],
+        temperature_2m_google_weathernext3_ensemble_mean: [11.1],
+        temperature_2m_spread_google_weathernext3_ensemble_mean: [1.5],
+        temperature_2m_p10_google_weathernext3_ensemble_mean: [9.2],
+        temperature_2m_ecmwf_ifs025_ensemble: [10.4],
+        temperature_2m_member01_ecmwf_ifs025_ensemble: [9.1],
+        temperature_2m_member02_ecmwf_ifs025_ensemble: [9.7],
+        temperature_2m_spread_ecmwf_ifs025_ensemble: [null],
+        temperature_2m_spread_member01_ecmwf_ifs025_ensemble: [null],
+        temperature_2m_spread_member02_ecmwf_ifs025_ensemble: [null],
+        temperature_2m_p10_ecmwf_ifs025_ensemble: [null],
+        temperature_2m_p10_member01_ecmwf_ifs025_ensemble: [null],
+        temperature_2m_p10_member02_ecmwf_ifs025_ensemble: [null],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m', 'temperature_2m_spread', 'temperature_2m_p10'],
+      models: ['google_weathernext3_ensemble_mean', 'ecmwf_ifs025_ensemble'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      member_count?: number;
+      notice?: string;
+    };
+    expect(structured.member_count).toBe(2);
+    expect(structured.notice).toContain(
+      'Members per model, control runs not counted: google_weathernext3_ensemble_mean 0, ecmwf_ifs025_ensemble 2; member_count is their sum.',
+    );
+    expect(structured.notice).toContain(
+      'Read temperature_2m_spread from google_weathernext3_ensemble_mean.',
+    );
+    expect(structured.notice).toContain(
+      'Read temperature_2m_p10 from google_weathernext3_ensemble_mean.',
+    );
+    expect(firstText(result.content)).toContain(
+      '**Models:** google_weathernext3_ensemble_mean,ecmwf_ifs025_ensemble | **Members:** 2',
+    );
+  });
+
+  it('never emits the forecast redirect when openmeteo_get_ensemble itself receives all-null mean data', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.6,
+      longitude: -122.35,
+      generationtime_ms: 0.1,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: { time: 'iso8601', temperature_2m: '°C' },
+      hourly: { time: ['2026-12-29T00:00', '2026-12-29T01:00'], temperature_2m: [null, null] },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['temperature_2m'],
+      models: ['google_weathernext3_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const notice = String((result.structuredContent as { notice?: string }).notice);
+    expect(notice).toContain('No hourly data for temperature_2m');
+    expect(notice).not.toContain('openmeteo_get_ensemble');
+  });
+
+  it('masks wrong-sign evapotranspiration on ncep_gefs025_ensemble_mean (ensemble-mean-evapotranspiration.json)', async () => {
+    mockGetEnsemble.mockResolvedValue({
+      latitude: 47.5,
+      longitude: -122.25,
+      generationtime_ms: 0.07,
+      utc_offset_seconds: 0,
+      timezone: 'GMT',
+      timezone_abbreviation: 'GMT',
+      elevation: 72.0,
+      hourly_units: {
+        time: 'iso8601',
+        evapotranspiration: 'mm',
+        latent_heat_flux: 'W/m²',
+      },
+      hourly: {
+        time: ['2026-12-29T00:00', '2026-12-29T01:00'],
+        evapotranspiration: [0.0, 0.0],
+        latent_heat_flux: [27.8, 20.8],
+      },
+    });
+
+    const result = await runToolContract(openmeteoGetEnsembleTool, {
+      latitude: 47.61,
+      longitude: -122.33,
+      hourly_variables: ['evapotranspiration'],
+      models: ['ncep_gefs025_ensemble_mean'],
+      forecast_days: 1,
+      timezone: 'GMT',
+    });
+
+    const structured = result.structuredContent as unknown as {
+      hourly: Record<string, unknown>[];
+      notice?: string;
+    };
+    expect(structured.hourly).toEqual([
+      { time: '2026-12-29T00:00+00:00', evapotranspiration: null },
+      { time: '2026-12-29T01:00+00:00', evapotranspiration: null },
+    ]);
+    expect(structured.notice).toContain('2 of 2 hourly evapotranspiration values');
+    expect(structured.notice).toContain('latent_heat_flux');
   });
 });

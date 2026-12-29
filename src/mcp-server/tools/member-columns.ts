@@ -12,6 +12,7 @@
  */
 
 import type { ColumnarBlock } from '@/services/open-meteo/types.js';
+import { modelSuffixes } from './model-columns.js';
 
 /** What one column of an ensemble response spells. */
 export interface EnsembleColumn {
@@ -25,19 +26,27 @@ export interface EnsembleColumn {
 /**
  * Reads `column` against the requested `models`. Beside another model upstream ends
  * every column in its model's name — `<variable>_<model>` for the control run and
- * `<variable>_memberNN_<model>` for member NN — and for one model it leaves the name off:
- * `<variable>` and `<variable>_memberNN`. A response to several models can still carry
- * plain columns, when upstream dropped every model but one. The longest requested name a
- * column ends in wins, so a requested `gefs025` never claims an `ncep_gefs025` column.
+ * `<variable>_memberNN_<model>` for member NN (with `_archive_best_match` and
+ * `_marine_best_match` also mapping to `best_match`, matching `model-columns.ts`) — and
+ * for one model it leaves the name off: `<variable>` and `<variable>_memberNN`. A
+ * response to several models can still carry plain columns, when upstream dropped every
+ * model but one. The longest matching suffix wins, so a requested `gefs025` never claims
+ * an `ncep_gefs025` column and `_archive_best_match` beats `_best_match`.
  */
 export function readColumn(column: string, models: readonly string[]): EnsembleColumn {
   let model: string | undefined;
+  let suffixLength = 0;
   if (models.length > 1) {
     for (const name of models) {
-      if (column.endsWith(`_${name}`) && name.length > (model?.length ?? 0)) model = name;
+      for (const suffix of modelSuffixes(name)) {
+        if (column.endsWith(suffix) && suffix.length > suffixLength) {
+          model = name;
+          suffixLength = suffix.length;
+        }
+      }
     }
   }
-  const rest = model === undefined ? column : column.slice(0, -(model.length + 1));
+  const rest = model === undefined ? column : column.slice(0, -suffixLength);
   const match = /_member(\d+)$/.exec(rest);
   return {
     variable: match ? rest.slice(0, match.index) : rest,
@@ -85,10 +94,10 @@ export function countMembers(
  * The sentence that makes a multi-model table readable: how upstream named its columns,
  * and how many members each model returned. `members` is {@link membersByModel} over the
  * same `models` and `blocks`. The example is the first member column the response holds,
- * never one built from a requested name: `sunrise` and the other astronomical variables
- * come back once per model, with no member columns to point to. `undefined` when no column
- * ends in a model's name — one model, or the one upstream left after dropping the rest,
- * which `describeDroppedModels` reports instead.
+ * never one built from a requested name: `sunrise`, other astronomical variables, and
+ * ensemble mean models come back once per model, with no member columns to point to.
+ * `undefined` when no column ends in a model's name — one model, or the one upstream left
+ * after dropping the rest, which `describeDroppedModels` reports instead.
  */
 export function describeModelColumns(
   members: ReadonlyMap<string | undefined, ReadonlySet<string>>,
@@ -105,5 +114,5 @@ export function describeModelColumns(
     if (member === undefined || model === undefined) continue;
     return `${lead}: ${variable}_${model} is the control run of ${model} and ${column} its member ${member}. Members per model, control runs not counted: ${perModel.join(', ')}; member_count is their sum.`;
   }
-  return `${lead}. None of the requested variables varies by member, so there is no member_count.`;
+  return `${lead}. No column in this response carries individual members, so there is no member_count.`;
 }
