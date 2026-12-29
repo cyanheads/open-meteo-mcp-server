@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-29
+
+15-minute forecasts, GloFAS 3x3 river-cell comparison, satellite solar radiation, archived forecast and ensemble mean models, plus NCEP evapotranspiration fixes.
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-27 · ⚠️ Breaking
 
 Paid Open-Meteo plans via OPEN_METEO_API_KEY, wrong evapotranspiration values returned as null, and blank optional fields read as unset on read-only tools.
