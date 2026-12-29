@@ -1,6 +1,6 @@
 # open-meteo-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 19:31:49
+Generated on: 2026-12-29 16:03:01
 
 ```text
 open-meteo-mcp-server/
@@ -202,6 +202,7 @@ open-meteo-mcp-server/
 │   │   │   ├── key-refusal.ts
 │   │   │   ├── open-meteo-service.ts
 │   │   │   ├── previous-runs.ts
+│   │   │   ├── satellite-radiation.ts
 │   │   │   └── types.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts

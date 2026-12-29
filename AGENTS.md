@@ -244,7 +244,9 @@ src/
     open-meteo/
       coverage-gap.ts                   # Coverage-gap recovery per endpoint and, on marine, per the models sent, shared by the service message and the tools' coverage_gap contract; also supplies the marine wording for all-null notices
       key-refusal.ts                    # Tells Open-Meteo's refusals of an API key or its plan from every other answer, and words them
-      open-meteo-service.ts             # HTTP client: forecast, archive, marine, air quality, geocoding, elevation, ensemble, flood, climate, seasonal
+      open-meteo-service.ts             # HTTP client: forecast, previous runs, archive, satellite radiation, marine, air quality, geocoding, elevation, ensemble, flood, climate, seasonal
+      previous-runs.ts                  # Suffix checks for Open-Meteo's Previous Runs API (_previous_day0–_previous_day7), shared by open-meteo-service.ts, get-forecast.tool.ts, and response-notice.ts
+      satellite-radiation.ts            # Model checks for Open-Meteo's Satellite Radiation API, shared by open-meteo-service.ts (host selection) and get-historical.tool.ts
       types.ts                          # API response types
     canvas-accessor.ts                  # DataCanvas accessor for the spill-capable tools (forecast / historical / marine / air quality / ensemble / flood / climate)
   mcp-server/
